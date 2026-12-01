@@ -122,6 +122,19 @@ to SPY. Both 10-session portfolios are scheduled to exit at the December 14
 open, and the 21-session portfolio at the December 30 open. Step 8 remains open
 pending a matured portfolio comparison with SPY. See the [active research handoff](docs/reviews/active_edge_rebuild_handoff.md).
 
+### Catalyst Model Lab · Overnight Earnings Options & VIX Ablation
+
+Market Predictor hosts the self-contained Catalyst Model Lab research workflow
+(`src/market_predictor/catalyst_model_lab/` and `market-predictor-research`
+`*-catalyst-lab-*` commands) for overnight earnings straddle pricing, `Arm A`
+vs `Arm C` VIX regime comparison, point-in-time S&P 500 + permanent SEC CIK
+roster manifests, and broker-disabled OPRA/SIP 20-session prospective replay.
+The `W4` prospective sample-size lock remains open (`prospective_sample_size_locked = false`),
+`W6` live capture remains on hold pending `D2` post-archive roster history and
+`D3` OPRA/SIP entitlement/retention verification, and production promotion
+remains separate. See [docs/catalyst_model_lab_experiment.md](docs/catalyst_model_lab_experiment.md)
+and the frozen protocol [docs/catalyst_model_lab/PLAN.md](docs/catalyst_model_lab/PLAN.md).
+
 ## Nightly Monitoring Registration
 
 `market-predictor-prod register-session-predictions --as-of 2026-09-28T22:05:00+00:00`

@@ -1,0 +1,85 @@
+# Catalyst Model Lab · Overnight Earnings Options & VIX Research Specification
+
+- **Canonical Source of Truth:** `C:\project\market-predictor` (`src/market_predictor/catalyst_model_lab/`, `src/market_predictor/commands/catalyst_model_lab.py`, `tests/catalyst_model_lab/`)
+- **Migrated From Reviewed Lab Commit:** `c8a80424aaad7d2947d082abb2b5125d3aebcfce` (`C:\project\catalyst-model-lab`)
+- **Frozen Protocol Authority:** [PLAN.md](catalyst_model_lab/PLAN.md) (`SHA-256 = f5f10564047690f464aaa87e6d2306c98f4a1de1d47ad2be8b38f7a62044b7d2`)
+- **Carried-Over Baseline Evidence:**
+  - Milestone 1 Archive Audit: [coverage_report.json](catalyst_model_lab/baselines/milestone1/coverage_report.json) (`report_sha256 = 50fab3d6af12ef45621f22a358f76eaf8bc1270ca7f59d0a1eeed2380f9d6eaa`), [synthetic_acceptance_output.json](catalyst_model_lab/baselines/milestone1/synthetic_acceptance_output.json) (`output_sha256 = f0029cdf584dc09b5b5000a6b849d83a3f0c520f6f5d1414ad8bbf91f68ed3fa`)
+  - Historical `2019-07-09 .. 2024-05-28` Cohort Reconciliation: [cohort_reconciliation_report.json](catalyst_model_lab/baselines/historical_dev/cohort_reconciliation_report.json) (`report_sha256 = a007409becccf754a5041a12e9320c3d88449ccc3d1da8ca49892c114dedb326`, `episodes_jsonl_sha256 = f1a7756338f564456484d0252e4a84d3e906edc46512bc691a3d506ef1d09479`)
+  - Historical Development `Arm A` vs `Arm C` Comparison: [vix_comparison_report.json](catalyst_model_lab/baselines/historical_dev/vix_comparison_report.json) (`report_sha256 = 886c35fc4a4719d7558112efc1391ae99d0cc255c59693cfa16bc120f2c88fbc`, `oof_predictions_jsonl_sha256 = a6d50dc04e159bf4150d254d5c99d33d7403c2f654c6387561448f387ce16232`)
+  - Verified S&P 500 Point-in-Time Roster Baseline (`2026-07-08`): [sp500_manifest_20260708.json](catalyst_model_lab/baselines/sp500_manifest_20260708.json) (`manifest_sha256 = e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9`)
+
+---
+
+## 1. Experiment Status & Explicit Governance Boundaries
+
+1. **Research-Only Scope:** All migrated capabilities belong strictly to Market Predictor's offline/prospective research surface (`market-predictor-research`). **Production model promotion remains a separate decision** requiring independent top-five selection, executable after-cost return, and drawdown qualification.
+2. **Existing Paper Worker Untouched:** The existing Alpaca paper worker, forward-research scoring scripts, and scheduled tasks are completely untouched by this workflow. Every prospective replay module enforces `BROKER_ENABLED = False` (`BrokerDisabledError` on any order, account, position, or competing news WebSocket endpoint).
+3. **Open Gates (`W4` Open, `W6` Live Capture On Hold):**
+   - **`W1–W3` & `W5a–W5b` (Complete Offline):** Feature builder, duplicate-quote receipt deduplication, reconciled `3,545 -> 3,230` historical cohort, causal `Arm A` vs `Arm C` diagnostics, point-in-time S&P 500 + permanent SEC CIK manifest builder, and broker-disabled OPRA/SIP prospective replay harness are verified offline.
+   - **`W4` Sample-Size Lock (`OPEN_PENDING_REVIEW`, `prospective_sample_size_locked = false`):** Historical daily-bar `Arm C − Arm A` lift is near zero (`+0.02 bps/d` linear, `-0.33 bps/d` boosted at `20 bps`) with negative one-sided 95% lower bounds (`-0.08` and `-0.68 bps/d`) and low top-5 swap frequency (`9 / 718` linear sessions, `109 / 718` boosted sessions). Prospective `Arm B − Arm A` sample size is **not** locked from `C − A` and awaits empirical usable-straddle coverage from the `20`-session S&P 500 check (`W6`, outcomes unread).
+   - **`W6` Live Prospective Capture (`ON HOLD`):** Remains gated on:
+     1. **`D2` Post-Archive Roster History:** Verified dated S&P 500 constituent changes covering `2026-07-09` through the target entry session with `verified_at_utc <= freeze_cutoff_utc`.
+     2. **`D3-1` Technical Feed Entitlement:** Confirmed HTTP `200` live two-sided option quotes on `feed=opra` (never `indicative`) and equity NBBO on `feed=sip`.
+     3. **`D3-2` Retention & Replay Rights:** Confirmed account terms permitting automated local workstation retention and research replay of raw quotes (with documented retention-day limit).
+
+---
+
+## 2. Architecture & Reuse Map Inside Market Predictor
+
+| Capability | Destination Module | Reused Market Predictor Primitives | Material Differences Requiring Dedicated Lab Logic |
+| --- | --- | --- | --- |
+| **XNYS Calendar & Overnight Windows** | `src/market_predictor/catalyst_model_lab/calendar_clock.py` | `market_predictor.core.time.utc_datetime`, `exchange_calendars` (`XNYS`) | Enforces frozen `PLAN.md` §1 `[prior_close - 5m, prior_close]` closing window, `<= 60s` predetermined XNYS close anchor (including `13:00 NY` early closes), and `entry_open + 5m` (`09:35 NY`) decision cutoff (`research_lane/opra_options.py` uses a 15-minute `5Min`-bar window). |
+| **Canonical Hashing & File Integrity** | `src/market_predictor/catalyst_model_lab/hashing.py` | `market_predictor.canonical.store.file_sha256` | Adds `canonical_json_bytes` with `allow_nan=False` so non-finite floats fail closed during JSONL/manifest hashing. |
+| **Pre-Release Straddle, Gap & VIX Features** | `src/market_predictor/catalyst_model_lab/straddle_features.py`, `schemas.py`, `fixtures.py` | `data/research/research_lane/cboe_vol_indices/cboe_daily.parquet` | Requires raw two-sided `feed=opra` quotes (`1 <= DTE <= 14`, `<= 20%` spread, `<= 60s` leg skew, `<= 5s` SIP spot skew, earliest-valid-receipt duplicate resolution, share-unit corporate-action reconciliation) rather than `1Day`/`5Min` option bars or Black-Scholes IV. |
+| **Offline Archive Coverage Audit** | `src/market_predictor/catalyst_model_lab/archive_audit.py` | Canonical `swing_memberships_verified_20190709_20260708_v2.parquet`, `sec_identity_relations.parquet`, `wider_8k_events.parquet` | Audits `15,425` local Market Predictor + read-only TradingFlow events (`0` eligible across executable Arms `A/B/C/D` due to absent historical raw option bid/ask archives). |
+| **Historical Cohort Reconciliation (`W2–W3`)** | `src/market_predictor/catalyst_model_lab/historical_cohort.py` | `return_validation.security_transfer_mask`, `canonical.store.file_sha256`, `swing_backtest_reviewed_action_record_dispositions.json`, `swing_backtest_reviewed_spin_offs.json`, `swing_initial_fit_sec_form_inventory_corrected_clock` | Reconciles `3,545` overnight 8-K Item `2.02` candidates across `696` sessions to `3,230` causal `decision_eligible` episodes across `661` sessions, separating `119` verified pre-close releases from `75` untimestamped earlier `report_date` filings and cross-reconciling splits, ordinary/special USD dividends, `1:1` reorganizations, and spin-offs (`O -> ONL`, `BDX -> EMBC`, `DHR -> VLTO`) with read-only TradingFlow `catalog.db`. |
+| **Development `Arm A` vs `Arm C` Comparison (`W4`)** | `src/market_predictor/catalyst_model_lab/historical_comparison.py` | `return_validation.{return_folds, date_balanced_weights}`, `return_estimators.{fit_return_regressor, predict_return}` | Pairs causal `09:35 NY` top-5 selection (`0` future-outcome filtering) with dividend-consistent funded daily NAV against buy-and-hold `SPY` and exposure-matched `SPY`, top-5 swap attribution, and `20,000`-resample `20d`/`40d` moving-block percentile bootstrap. |
+| **Point-in-Time S&P 500 Roster Manifest (`W5a`)** | `src/market_predictor/catalyst_model_lab/prospective_manifest.py` | `canonical.store.file_sha256`, canonical S&P 500 membership & SEC identity archives | Freezes per-session S&P 500 + permanent SEC CIK roster before `[close - 20m]`, deduplicates dual-class share lines (`497` issuers / `500` lines on `2026-07-08`), validates positive `<= 10`-digit CIKs prior to zero-padding, enforces `verified_at_utc <= freeze_cutoff_utc`, and distinguishes sourced zero-change attestations from dated delta lists. |
+| **Broker-Disabled Collector & `20`-Session Replay (`W5b`)** | `src/market_predictor/catalyst_model_lab/prospective_collector.py` | `market_predictor.catalyst_model_lab` schemas & straddle evaluator | Enforces `BROKER_ENABLED = False`, `D3-1`/`D3-2` live-capture gates, per-session manifest binding across contiguous XNYS grids, explicit parsed SEC Item `2.02`, strict OPRA contract metadata agreement across outer/nested/master fields, earnings-only wire release clocks, bounded `[0%, 100%]` confirmed-quote overlap, and `OutcomeBlindnessViolationError`. |
+
+---
+
+## 3. Pinned External & Local Data Inputs
+
+| Input Category | Default Path (Relative to `--root` or `--trading-flow-root`) | Verified Span / Identity |
+| --- | --- | --- |
+| Point-in-time S&P 500 memberships | `data/canonical/swing_memberships_verified_20190709_20260708_v2.parquet` | `2019-07-09 .. 2026-07-08` (`723` spans) |
+| Permanent SEC CIK relations | `data/canonical/sec_identity/sec_identity_20190709_20260708_v2/sec_identity_relations.parquet` | `2019-07-09 .. 2026-07-08` (`629` spans) |
+| Per-issuer clock-corrected 8-K inventory | `data/raw/swing_initial_fit_sec_form_inventory_corrected_clock/filings.parquet` | `2019-07-09 .. 2024-05-28` |
+| Raw SIP daily stock & benchmark bars | `data/raw/swing_initial_fit_raw_share_daily/` & `data/raw/swing_holding_raw_sources/` | `2019-05-29 .. 2024-06-11` (`SPY`, `QQQ`, `XL*`, `551` stock units) |
+| CBOE `VIX` & `VIX3M` daily closes | `data/research/research_lane/cboe_vol_indices/cboe_daily.parquet` | `2014-01-02 .. 2024-05-28` |
+| Reviewed corporate-action dispositions | `configs/swing_backtest_reviewed_action_record_dispositions.json`, `configs/swing_backtest_reviewed_spin_offs.json` | Refuted `RJF` stock dividend; `BDX -> EMBC` spin-off |
+| External TradingFlow evidence catalog *(read-only, configurable via `--trading-flow-root` or `TRADING_FLOW_ROOT`)* | `../trading_flow/data/research/evidence/catalog.db` & `../trading_flow/data/tradingflow.db` | Datasets `864016f2b8` (corporate actions), `64ac6058b5` (spin-off daughter bars), `6720a7d927` (`security_master`); opened strictly `?mode=ro&immutable=1` |
+
+---
+
+## 4. Self-Contained `market-predictor-research` Operating Commands
+
+Run all workflows directly from `C:\project\market-predictor` (no `C:\project\catalyst-model-lab` checkout or `PYTHONPATH` entry is required; modeling libraries are lazy-loaded only when `compare-catalyst-lab-historical-vix` runs):
+
+```powershell
+# 1. Run migrated Catalyst Model Lab regression suite (and existing Market Predictor CLI surface checks)
+.venv\Scripts\python.exe -m pytest tests/catalyst_model_lab tests/test_cli_surfaces.py -v
+
+# 2. Verify frozen PLAN.md SHA-256 (must equal f5f10564047690f464aaa87e6d2306c98f4a1de1d47ad2be8b38f7a62044b7d2)
+Get-FileHash docs/catalyst_model_lab/PLAN.md -Algorithm SHA256
+
+# 3. Verify the 21 deterministic synthetic straddle/gap/VIX acceptance fixtures (output_sha256 = f0029cdf584dc09b5b5000a6b849d83a3f0c520f6f5d1414ad8bbf91f68ed3fa)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli verify-catalyst-lab-fixtures
+
+# 4. Run Milestone 1 strictly read-only archive coverage audit (report_sha256 = 50fab3d6af12ef45621f22a358f76eaf8bc1270ca7f59d0a1eeed2380f9d6eaa)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli audit-catalyst-lab-coverage --root . --trading-flow-root ..\trading_flow --output-dir data\reports\catalyst_model_lab\milestone1
+
+# 5. Reproduce historical cohort reconciliation: 3,545 candidates / 696 sessions -> 3,230 causal decision-eligible / 661 sessions, 111 train-fold-imputed 20d warmup rows (report_sha256 = a007409becccf754a5041a12e9320c3d88449ccc3d1da8ca49892c114dedb326)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli reconcile-catalyst-lab-historical --root . --trading-flow-root ..\trading_flow --output-dir data\reports\catalyst_model_lab\historical_dev
+
+# 6. Reproduce development Arm A vs Arm C walk-forward & moving-block bootstrap comparison (comparison_report_sha256 = 886c35fc4a4719d7558112efc1391ae99d0cc255c59693cfa16bc120f2c88fbc)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli compare-catalyst-lab-historical-vix --root . --trading-flow-root ..\trading_flow --output-dir data\reports\catalyst_model_lab\historical_dev
+
+# 7. Build dated point-in-time S&P 500 + permanent SEC CIK manifest (manifest_sha256 = e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9 on 2026-07-08)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli build-catalyst-lab-sp500-manifest --root . --trading-flow-root ..\trading_flow --entry-session-date 2026-07-08 --output data\reports\catalyst_model_lab\sp500_manifest_20260708.json
+
+# 8. Replay an offline 20-session prospective capture bundle (outcomes unread, broker disabled)
+.venv\Scripts\python.exe -B -m market_predictor.research_cli replay-catalyst-lab-prospective --root . --trading-flow-root ..\trading_flow --input <bundle.json> --expected-sessions 20 --output-dir data\reports\catalyst_model_lab\prospective_check
+```
