@@ -12,6 +12,7 @@ import pytest
 import requests
 
 from market_predictor.canonical.store import file_sha256
+from market_predictor.catalysts.sec_filings import collection as sec_collection
 from market_predictor.catalysts.sec_filings.collection import (
     SecFilingCollectionConfig,
     collect_historical_sec_filings,
@@ -157,8 +158,42 @@ def test_max_issuers_counts_attempts_not_verified_skips_and_offline_is_read_only
     assert replay["status"] == "complete"
     assert replay["coverage_complete"] is False and replay["current_ownership_claimed"] is False
     assert not fixture.source.calls
-    assert all(file_sha256(path) == digest for path, digest in saved.items() if path.name != "latest_status.json")
+    assert {path: file_sha256(path) for path in fixture.config.output_root.rglob("*") if path.is_file()} == saved
     assert _run(fixture, through=date(2026, 7, 11), offline=True)["status"] == "partial"
+
+
+@pytest.mark.parametrize("receipt_state", ["missing", "corrupt", "inconsistent", "valid"])
+def test_offline_legacy_receipt_verification_is_read_only(fixture, monkeypatch, tmp_path, receipt_state):
+    with monkeypatch.context() as legacy:
+        legacy.setattr(inc, "SCHEMA", "market_predictor.sec_incremental.v1")
+        legacy.setattr(inc, "SEC_COLLECTION_SCHEMA", "edge_rebuild.sec_filing_collection.v2")
+        legacy.setattr(sec_collection, "SEC_COLLECTION_SCHEMA", "edge_rebuild.sec_filing_collection.v2")
+        legacy.setattr(sec_collection, "SEC_COLLECTION_MANIFEST_SCHEMA", "edge_rebuild.sec_filing_collection_manifest.v2")
+        _run(fixture, through=date(2026, 7, 10))
+
+    copied = tmp_path / "legacy_copy"
+    copytree(fixture.config.output_root, copied)
+    config = tmp_path / "legacy_copy.toml"
+    config.write_text(fixture.path.read_text().replace('output_root = "extension"', 'output_root = "legacy_copy"'))
+    receipt = next(copied.glob("*/*/result.*.json"))
+    if receipt_state == "missing":
+        receipt.unlink()
+    elif receipt_state == "corrupt":
+        receipt.write_bytes(b"corrupt")
+    elif receipt_state == "inconsistent":
+        payload = inc._read_pinned(receipt)
+        receipt.unlink()
+        inc._write_pinned(receipt.parent, "result", {**payload, "status": "failed"})
+
+    def tree():
+        return {path.relative_to(copied): path.read_bytes() if path.is_file() else None for path in copied.rglob("*")}
+
+    saved = tree()
+    fixture.source.calls.clear()
+    args = ["--config", str(config), "--root", str(fixture.root), "--through", "2026-07-10", "--offline"]
+    assert inc.main(args) == (0 if receipt_state == "valid" else 2)
+    assert tree() == saved
+    assert not fixture.source.calls
 
 
 def test_current_day_snapshot_is_partial_and_never_advances_closed_checkpoint(fixture):
@@ -221,12 +256,17 @@ def test_cli_snapshot_success_exits_zero_but_missing_and_failed_snapshots_exit_t
     assert complete["current_day_collected"] is True and complete["requested_window_fully_collected"] is False
 
 
-def test_snapshot_zip_tamper_fails_offline(fixture):
+@pytest.mark.parametrize("broken_file", ["raw_archive", "manifest"])
+def test_snapshot_tamper_fails_offline(fixture, broken_file):
     _run(fixture, through=NOW.date())
-    path = next(fixture.config.output_root.glob("snapshots/*/*/*/raw_responses.zip"))
-    with path.open("ab") as handle:
-        handle.write(b"poison")
-    with pytest.raises(DataReadinessError, match="pin mismatch"):
+    snapshot_root = fixture.config.output_root / "snapshots"
+    if broken_file == "manifest":
+        next(snapshot_root.glob("*/*/*/manifest.*.json")).unlink()
+    else:
+        archive = next(snapshot_root.glob("*/*/*/raw_responses.zip"))
+        with archive.open("ab") as handle:
+            handle.write(b"poison")
+    with pytest.raises(DataReadinessError, match="pin mismatch|missing manifest"):
         _run(fixture, through=NOW.date(), offline=True)
 
 
@@ -346,7 +386,7 @@ def test_pinned_json_roundtrip_uses_exact_bytes_on_host_platform(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["request", "result"])
-def test_atomic_publish_crash_leaves_no_truncated_final_and_resume_recovers(fixture, monkeypatch, stage):
+def test_atomic_publish_crash_never_verifies_an_unreceipted_collection(fixture, monkeypatch, stage):
     original = inc.publish_new_file
     crashed = False
 
@@ -364,21 +404,27 @@ def test_atomic_publish_crash_leaves_no_truncated_final_and_resume_recovers(fixt
     fixture.source.calls.clear()
     if stage == "result":
         assert list(fixture.config.output_root.glob("*/*/collection/_manifest.json"))
-        recovered = _run(fixture, through=date(2026, 7, 10), offline=True)
-        assert recovered["issuers"][0]["fully_successful_through"] == "2026-07-10"
+        with pytest.raises(DataReadinessError, match="missing result receipt"):
+            _run(fixture, through=date(2026, 7, 10), offline=True)
+        assert not list(fixture.config.output_root.glob("*/*/result.*.json"))
         assert not fixture.source.calls
     else:
         assert _run(fixture, through=date(2026, 7, 10), max_issuers=1)["attempted_issuers"] == 1
 
 
 def test_console_is_compact_and_persistent_status_contains_issuers(fixture, capsys):
+    _run(fixture, through=date(2026, 7, 8))
+    status_path = fixture.config.output_root / "latest_status.json"
+    saved = status_path.read_bytes()
     result = inc.main([
         "--root", str(fixture.root), "--config", "config.toml", "--through", "2026-07-08", "--offline",
     ])
     assert result == 0
     console = json.loads(capsys.readouterr().out)
     assert "issuers" not in console
-    latest = inc._read(fixture.config.output_root / "latest_status.json")
+    assert console["offline"] and "report_path" not in console
+    assert status_path.read_bytes() == saved
+    latest = inc._read(status_path)
     assert len(latest["issuers"]) == 2
     assert latest["requested_through"] == "2026-07-08"
 

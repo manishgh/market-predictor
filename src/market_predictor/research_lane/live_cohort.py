@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import shutil
 import time as time_mod
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, cast
 from uuid import uuid4
@@ -75,7 +77,7 @@ from market_predictor.research_lane.wider_universe import (
 )
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.http import HttpClient
-from market_predictor.sources.sec import SecSource
+from market_predictor.sources.sec import SecSource, validated_submission_columns
 from market_predictor.sources.spglobal import observed_membership_collection as observed_source
 from market_predictor.universe.sp500 import observed_membership_authority as oma
 from market_predictor.universe.sp500.membership_authority import verify_membership_namespace_extension
@@ -829,44 +831,86 @@ def _fetch_name_change_transitions(
             raise DataReadinessError(f"incomplete Alpaca name-change page {page} for {start_day}..{end_day}: {exc}") from exc
 
 
-SEC_DELISTING_FORMS: Final = frozenset({"25", "25-NSE", "25/A", "25-NSE/A", "15-12B", "15-12G", "15-15D"})
+SEC_DELISTING_FORMS: Final = frozenset({"25", "25-NSE", "25/A", "25-NSE/A", "8-K", "8-K/A", "6-K", "6-K/A"})
 
 
 def _extract_sec_delisting_evidence(
     submissions: dict[str, Any], *, cik: str, ticker: str, through_day: date,
+    review: dict[str, Any] | None = None, filing_bytes: bytes | None = None,
 ) -> dict[str, Any] | None:
-    """Return dated SEC Form 25 / Form 15 delisting evidence for `cik` on or before `through_day`, else None."""
-    if str(submissions.get("cik", "")).zfill(10) != cik:
+    """Verify a reviewed first unlisted date against an explicit security-level statement in a pinned EDGAR filing.
+
+    The review excerpt must be a complete statement naming the share class and ticker, an affirmative removal or
+    cessation of trading, and the date governing that action. A filing signature, unrelated date or quoted fragment is insufficient.
+    """
+    if review is None or filing_bytes is None or (review.get("cik"), review.get("ticker")) != (cik, ticker):
         return None
-    recent = ((submissions.get("filings") or {}).get("recent")) if isinstance(submissions.get("filings"), dict) else None
+    if str(submissions.get("cik", "")).zfill(10) != cik or sha256(filing_bytes).hexdigest() != review.get("filing_sha256"):
+        return None
+    accession, share_class, excerpt = (review.get(key) for key in ("accession_number", "share_class", "filing_excerpt"))
+    if not isinstance(accession, str) or re.fullmatch(r"[0-9]{10}-[0-9]{2}-[0-9]{6}", accession) is None:
+        return None
+    if not isinstance(share_class, str) or not share_class.strip() or not isinstance(excerpt, str) or not excerpt.strip():
+        return None
+    try:
+        effective = date.fromisoformat(str(review.get("effective_date")))
+    except ValueError:
+        return None
+    if not date.min < effective <= through_day:
+        return None
+    filings = submissions.get("filings")
+    recent = filings.get("recent") if isinstance(filings, dict) else None
     if not isinstance(recent, dict):
         return None
-    forms = recent.get("form") or []
-    f_dates = recent.get("filingDate") or []
-    accs = recent.get("accessionNumber") or []
-    matches: list[tuple[date, str, str]] = []
-    for frm, fd_s, acc in zip(forms, f_dates, accs, strict=False):
-        frm_up = str(frm or "").strip().upper()
-        if frm_up not in SEC_DELISTING_FORMS:
-            continue
-        try:
-            fd = date.fromisoformat(str(fd_s))
-        except ValueError:
-            continue
-        if fd <= through_day:
-            matches.append((fd, frm_up, str(acc or "")))
-    if not matches:
+    try:
+        columns = validated_submission_columns(
+            recent, {"accessionNumber", "form", "filingDate", "primaryDocument"}, expected_count=None, source_name=f"CIK{cik}",
+        )
+        matches = [index for index, value in enumerate(columns["accessionNumber"]) if value == accession]
+        if len(matches) != 1:
+            return None
+        index = matches[0]
+        filing_date = date.fromisoformat(str(columns["filingDate"][index]))
+    except (RuntimeError, ValueError):
         return None
-    # Select earliest Form 25 / 25-NSE exchange removal date when present, otherwise earliest Form 15
-    form25 = [m for m in matches if m[1].startswith("25")]
-    chosen = min(form25) if form25 else min(matches)
+    form, document = columns["form"][index], columns["primaryDocument"][index]
+    if (
+        not isinstance(form, str) or form not in SEC_DELISTING_FORMS or filing_date > through_day
+        or not isinstance(document, str) or re.fullmatch(r"(?:[A-Za-z0-9_-]+/)?[A-Za-z0-9_-]+\.[A-Za-z0-9]+", document) is None
+    ):
+        return None
+    url = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession.replace('-', '')}/{document}"
+    if review.get("filing_url") != url:
+        return None
+
+    quote = " ".join(excerpt.split()).casefold()
+    title = re.escape(" ".join(share_class.split()).casefold())
+    symbol = re.escape(ticker.casefold())
+    date_texts = (effective.isoformat(), f"{effective:%B} {effective.day}, {effective.year}")
+    date_pattern = "|".join(re.escape(value.casefold()) for value in date_texts)
+    action = r"was delisted|was removed from (?:exchange )?listing|ceased trading|was permanently suspended from trading"
+    claim = rf"(?:the )?{title} ?\( ?{symbol} ?\) (?:{action}) (?:effective|as of|on) (?:{date_pattern}) ?\.?"
+    if re.fullmatch(claim, quote) is None:
+        return None
+
+    from bs4 import BeautifulSoup
+
+    filing = BeautifulSoup(filing_bytes, "html.parser")
+    paragraphs = filing.find_all(("p", "div", "body"))
+    if not any(" ".join(paragraph.get_text(" ", strip=True).split()).casefold() == quote for paragraph in paragraphs):
+        return None
     return {
         "cik": cik,
         "ticker": ticker,
-        "delisting_filing_date": chosen[0].isoformat(),
-        "delisting_form": chosen[1],
-        "accession_number": chosen[2],
-        "terminal_valid_to": (chosen[0] - timedelta(days=1)).isoformat(),
+        "share_class": share_class,
+        "delisting_filing_date": filing_date.isoformat(),
+        "delisting_effective_date": effective.isoformat(),
+        "delisting_form": form,
+        "accession_number": accession,
+        "filing_url": url,
+        "filing_sha256": review["filing_sha256"],
+        "filing_excerpt": excerpt,
+        "terminal_valid_to": (effective - timedelta(days=1)).isoformat(),
         "submissions_sha256": json_sha256(submissions),
     }
 
@@ -916,8 +960,10 @@ def _extend_roster_spans(
                 rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": target})
             elif (cik, symbol) in delisted_caps:
                 cap_to = min(target, delisted_caps[(cik, symbol)])
-                if cap_to >= start:
-                    rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": cap_to})
+                if cap_to < start:
+                    unresolved.append(f"{cik}/{symbol} delisting precedes its current span")
+                    continue
+                rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": cap_to})
             else:
                 unresolved.append(f"{cik}/{symbol}")
     if unresolved:
@@ -1590,33 +1636,46 @@ def refresh_live_mid_small_authorities(
                     renewed = owner
                 supplemental_owners.append(renewed)
                 sec_owners[ticker] = {cik}
-        # Corroborate any terminal symbol absent from current company_tickers.json against primary SEC Form 25 / 15 filings
+        # The reviewed roster ledger names each SEC filing and its pinned copy relative to the review directory.
         delisted_owners: list[dict[str, Any]] = []
         delisted_caps: dict[tuple[str, str], date] = {}
-        last_base_day = max(base_roster_df["valid_to"])
         sel_set = set(selected_ciks)
-        candidate_missing: set[tuple[str, str]] = set()
-        for r_chk in base_roster_df.to_dict(orient="records"):
-            c_chk, sym_chk = str(r_chk["cik"]), str(r_chk["ticker"])
-            if r_chk["valid_to"] == last_base_day and c_chk in sel_set:
-                cur_sym = sym_chk
-                for _d_tr, old_tr, new_tr in sorted(transitions):
-                    if old_tr == cur_sym and old_tr != new_tr:
-                        cur_sym = new_tr
-                if sec_owners.get(cur_sym) != {c_chk}:
-                    candidate_missing.add((c_chk, cur_sym))
-        for c_miss, sym_miss in sorted(candidate_missing):
-            try:
-                sub_payload = sec_client.client.get_json(sec_client.submissions_url.format(cik=c_miss))
-            except Exception:
-                continue
-            if isinstance(sub_payload, dict):
-                ev_del = _extract_sec_delisting_evidence(
-                    sub_payload, cik=c_miss, ticker=sym_miss, through_day=target_day,
-                )
-                if ev_del is not None:
-                    delisted_owners.append(ev_del)
-                    delisted_caps[(c_miss, sym_miss)] = date.fromisoformat(str(ev_del["terminal_valid_to"]))
+        if reviewed is not None:
+            reviews = review.get("terminal_delisting_evidence", [])
+            if not isinstance(reviews, list) or not all(isinstance(item, dict) for item in reviews):
+                raise DataReadinessError("reviewed delisting evidence must be a list of filing records")
+            reviewed_by_security: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for record in reviews:
+                key = str(record.get("cik")), str(record.get("ticker"))
+                reviewed_by_security.setdefault(key, []).append(record)
+            missing: set[tuple[str, str]] = set()
+            for span in base_roster_df.to_dict(orient="records"):
+                cik, symbol = str(span["cik"]), str(span["ticker"])
+                if span["valid_to"] == base_max_to and cik in sel_set:
+                    for _, old, new in transitions:
+                        if old == symbol:
+                            symbol = new
+                    if sec_owners.get(symbol) != {cik}:
+                        missing.add((cik, symbol))
+            review_directory = reviewed[1].parent
+            for cik, ticker in sorted(missing):
+                records = reviewed_by_security.get((cik, ticker), [])
+                if len(records) != 1 or not isinstance(records[0].get("filing_path"), str):
+                    continue
+                record = records[0]
+                try:
+                    filing = paths.read_child(review_directory, record["filing_path"])
+                    submissions = sec_client.client.get_json(sec_client.submissions_url.format(cik=cik))
+                    filing_bytes = filing.read_bytes()
+                except Exception:
+                    continue
+                if isinstance(submissions, dict):
+                    verified = _extract_sec_delisting_evidence(
+                        submissions, cik=cik, ticker=ticker, through_day=target_day, review=record, filing_bytes=filing_bytes,
+                    )
+                    if verified is not None:
+                        delisted_caps[(cik, ticker)] = date.fromisoformat(verified["terminal_valid_to"])
+                        delisted_owners.append({**verified, "filing_path": (review_directory / record["filing_path"]).as_posix()})
 
         live_roster_df, rename_spans_added = _extend_roster_spans(
             base_roster_df, sel_set, target_day, transitions, sec_owners, delisted_caps,
