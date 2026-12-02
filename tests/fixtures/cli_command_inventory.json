@@ -70,6 +70,7 @@
     "audit-swing-training-readiness",
     "build-canonical-decisions",
     "build-catalyst-lab-features",
+    "build-catalyst-lab-sp500-deltas",
     "build-catalyst-lab-sp500-manifest",
     "build-catalyst-lineage",
     "build-investment-dataset",

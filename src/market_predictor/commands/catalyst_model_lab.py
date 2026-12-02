@@ -352,3 +352,65 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
             "report_sha256": report["report_sha256"],
         }
         typer.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+    @app.command("build-catalyst-lab-sp500-deltas")
+    def build_catalyst_lab_sp500_deltas(
+        entry_session_date: list[str] = typer.Option(..., "--entry-session-date", help="Target XNYS entry session date(s) (YYYY-MM-DD)."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
+        trading_flow_root: Path | None = typer.Option(
+            None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
+        ),
+        observed_root: Path | None = typer.Option(None, help="Optional override directory for sp500_observed snapshots."),
+        timely_proof: Path | None = typer.Option(None, help="Optional timestamped timely proof JSON."),
+        delta_output_dir: Path = typer.Option(
+            Path("data/research/research_lane/live_cohort_authorities/catalyst_sp500_deltas"),
+            help="Output directory for proposed YYYY-MM-DD.json S&P 500 delta files.",
+        ),
+        verified_roster_dir: Path | None = typer.Option(
+            None, help="Optional output directory where verified per-session manifests are written ONLY if all gates pass."
+        ),
+    ) -> None:
+        """Build proposed D2 per-session S&P 500 deltas and verify fail-closed roster eligibility."""
+        from market_predictor.catalyst_model_lab.d2_roster_adapter import build_proposed_sp500_session_delta
+
+        mp_root = _resolve_mp_root(root)
+        tf_root = _resolve_tf_root(mp_root, trading_flow_root)
+        results_summary: list[dict[str, Any]] = []
+        any_blocked = False
+        try:
+            for ds_raw in entry_session_date:
+                res = build_proposed_sp500_session_delta(
+                    entry_session_date=date.fromisoformat(ds_raw.strip()),
+                    mp_root=mp_root,
+                    tf_root=tf_root,
+                    observed_root=observed_root,
+                    timely_proof_path=timely_proof,
+                    delta_output_dir=delta_output_dir,
+                    verified_roster_output_dir=verified_roster_dir,
+                )
+                if not res.manifest.eligible_for_live_capture:
+                    any_blocked = True
+                results_summary.append(
+                    {
+                        "entry_session_date": res.entry_session_date,
+                        "freeze_cutoff_utc": res.freeze_cutoff_utc,
+                        "delta_path": str(res.delta_path),
+                        "delta_sha256": res.delta_sha256,
+                        "verified_at_utc": res.delta_document["verified_at_utc"],
+                        "manifest_status": res.manifest.manifest_status,
+                        "eligible_for_live_capture": res.manifest.eligible_for_live_capture,
+                        "constituent_issuer_count": res.manifest.constituent_issuer_count,
+                        "total_active_share_lines": res.manifest.total_active_share_lines,
+                        "status_reason": res.manifest.status_reason,
+                        "verified_roster_path": str(res.verified_roster_path) if res.verified_roster_path else None,
+                    }
+                )
+        except (OSError, ValueError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=2) from error
+
+        typer.echo(json.dumps({"sessions": results_summary}, indent=2, sort_keys=True))
+        if any_blocked:
+            raise typer.Exit(code=2)

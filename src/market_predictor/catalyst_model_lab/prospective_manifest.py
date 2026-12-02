@@ -114,8 +114,14 @@ class ProspectiveSp500Manifest:
         if not self.eligible_for_live_capture:
             return None, "missing_identity_mapping", "unverified_membership"
         t_up = ticker.strip().upper()
+        t_canon = t_up.replace(".", "-")
         for c in self.constituents:
-            if c.primary_ticker == t_up or t_up in c.secondary_tickers:
+            if (
+                c.primary_ticker == t_up
+                or t_up in c.secondary_tickers
+                or c.primary_ticker.replace(".", "-") == t_canon
+                or any(st.replace(".", "-") == t_canon for st in c.secondary_tickers)
+            ):
                 return c, "verified_permanent_id", "verified_member"
         return None, "missing_identity_mapping", "not_member"
 
@@ -548,14 +554,16 @@ def _build_single_manifest_from_loaded(
                         0,
                         f"Change index {idx_c} missing valid UTC effective_from_utc or announced_at_utc",
                     )
+                is_hist_catchup = ch.get("historical_catchup_observed_after_effective") is True
                 if ann_utc > eff_utc:
-                    return _finalize(
-                        "BLOCKED_RETROACTIVE_DELTA_ANNOUNCEMENT",
-                        False,
-                        [],
-                        0,
-                        f"Change index {idx_c} has announced_at_utc > effective_from_utc",
-                    )
+                    if not is_hist_catchup or max(eff_utc, ann_utc) > effective_freeze_utc:
+                        return _finalize(
+                            "BLOCKED_RETROACTIVE_DELTA_ANNOUNCEMENT",
+                            False,
+                            [],
+                            0,
+                            f"Change index {idx_c} has announced_at_utc > effective_from_utc without prior catchup clearance",
+                        )
 
                 action_pre = str(ch.get("action") or "").strip().lower()
                 if action_pre == "add":
@@ -628,8 +636,8 @@ def _build_single_manifest_from_loaded(
                         "sector_etf": str(ch.get("sector_etf") or SECTOR_TO_ETF[sector_s]),
                         "liquidity_bucket": str(ch.get("liquidity_bucket") or "sp500_constituent"),
                         "market_cap_bucket": str(ch.get("market_cap_bucket") or "large_cap_sp500"),
-                        "membership_effective_from_utc": eff_utc.isoformat(),
-                        "identity_effective_from_utc": eff_utc.isoformat(),
+                        "membership_effective_from_utc": max(eff_utc, ann_utc).isoformat(),
+                        "identity_effective_from_utc": max(eff_utc, ann_utc).isoformat(),
                     }
                 elif action == "rename":
                     old_tkr = str(ch.get("old_ticker") or "").strip().upper()
