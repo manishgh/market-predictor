@@ -53,6 +53,7 @@ from market_predictor.catalyst_model_lab.prospective_manifest import (
     build_sp500_prospective_manifest,
     normalize_positive_sec_cik10,
 )
+from market_predictor.locking import LockTimeout, file_lock
 
 DEFAULT_JULY_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260708_v1")
 DEFAULT_AUG15_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260815_v2")
@@ -403,25 +404,29 @@ def build_proposed_sp500_session_delta(
         )
     decision_path = out_deltas_dir / f"{entry_session_date.isoformat()}.json"
     try:
-        return _build_session_generation(
-            entry_session_date=entry_session_date, resolved_mp=resolved_mp, resolved_tf=resolved_tf,
-            obs_dir=obs_dir, timely_proof_path=timely_proof_path, decision_path=decision_path,
-            verified_roster_output_dir=verified_roster_output_dir,
-        )
-    except (ValueError, KeyError, TypeError, OSError) as exc:
-        generation = uuid4().hex
-        generation_dir = decision_generation_dir(decision_path, generation)
-        generation_dir.mkdir(parents=True, exist_ok=False)
-        sha = write_artifact(generation_dir / "delta.json", {
-            "schema_version": D2_DELTA_SCHEMA_VERSION,
-            "target_entry_session_date": entry_session_date.isoformat(),
-            "evidence_error": str(exc),
-        })
-        publish_session_decision(
-            decision_path, generation=generation, delta_sha256=sha, manifest=None,
-            manifest_file_sha256=None, error=str(exc),
-        )
-        raise
+        with file_lock(decision_path.parent.resolve() / decision_path.name, timeout=0.0):
+            try:
+                return _build_session_generation(
+                    entry_session_date=entry_session_date, resolved_mp=resolved_mp, resolved_tf=resolved_tf,
+                    obs_dir=obs_dir, timely_proof_path=timely_proof_path, decision_path=decision_path,
+                    verified_roster_output_dir=verified_roster_output_dir,
+                )
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                generation = uuid4().hex
+                generation_dir = decision_generation_dir(decision_path, generation)
+                generation_dir.mkdir(parents=True, exist_ok=False)
+                sha = write_artifact(generation_dir / "delta.json", {
+                    "schema_version": D2_DELTA_SCHEMA_VERSION,
+                    "target_entry_session_date": entry_session_date.isoformat(),
+                    "evidence_error": str(exc),
+                })
+                publish_session_decision(
+                    decision_path, generation=generation, delta_sha256=sha, manifest=None,
+                    manifest_file_sha256=None, error=str(exc),
+                )
+                raise
+    except LockTimeout as exc:
+        raise ValueError(f"Another writer owns D2 session {entry_session_date} at {decision_path}") from exc
 
 
 def _build_session_generation(

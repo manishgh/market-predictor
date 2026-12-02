@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from html import escape
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pandas as pd
@@ -718,6 +720,57 @@ def test_d2_adapter_retry_revokes_the_published_roster(tmp_path: Path, monkeypat
         entry_session_date=date(2026, 12, 1), mp_root=mp_root, tf_root=tf_root, delta_output_dir=deltas,
     )
     assert prior_session.manifest.eligible_for_live_capture
+
+
+def test_d2_adapter_serializes_overlapping_session_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    late_observed = tmp_path / "late-observed"
+    observed = mp_root / DEFAULT_SP500_OBSERVED_REL
+    shutil.copytree(observed, late_observed)
+    _add_timely_december_snapshots(mp_root)
+    session = date(2026, 12, 2)
+    deltas = tmp_path / "deltas"
+
+    def publish(source: Path, day: date = session) -> d2_roster_adapter.D2SessionBuildResult:
+        return build_proposed_sp500_session_delta(
+            entry_session_date=day, mp_root=mp_root, tf_root=tf_root, observed_root=source, delta_output_dir=deltas,
+        )
+
+    first = publish(observed)
+    original_pointer = first.decision_path.read_bytes()
+    held = Event()
+    release = Event()
+    build_manifest = d2_roster_adapter._build_unpublished_d2_manifest
+
+    def hold_first_eligible_writer(**kwargs: Any) -> Any:
+        manifest = build_manifest(**kwargs)
+        if kwargs["entry_session_date"] == session and manifest.eligible_for_live_capture and not held.is_set():
+            held.set()
+            assert release.wait(25), "test did not release the session writer"
+        return manifest
+
+    monkeypatch.setattr(d2_roster_adapter, "_build_unpublished_d2_manifest", hold_first_eligible_writer)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(publish, observed)
+        try:
+            assert held.wait(25), "writer did not reach manifest staging"
+            generations = first.delta_path.parent.parent
+            existing_generations = set(generations.iterdir())
+            with pytest.raises(ValueError, match="Another writer owns D2 session"):
+                publish(late_observed)
+            assert first.decision_path.read_bytes() == original_pointer
+            assert set(generations.iterdir()) == existing_generations
+            independent = publish(observed, date(2026, 12, 1))
+            assert independent.manifest.eligible_for_live_capture
+        finally:
+            release.set()
+        assert writer.result(timeout=25).manifest.eligible_for_live_capture
+
+    late = publish(late_observed)
+    assert late.manifest.manifest_status == "BLOCKED_LATE_DELTA_VERIFICATION_AFTER_FREEZE"
+    current = build_sp500_prospective_manifests_for_sessions(session_dates=[session], constituent_changes_path=deltas)
+    assert current[session] == late.manifest
+    assert not current[session].eligible_for_live_capture
 
 
 def test_d2_adapter_sn_addition_aes_deletion_dec2_and_expired_sn_cik_rejection(
