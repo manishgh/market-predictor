@@ -1311,7 +1311,10 @@ def _collect_research_lane_observed_sp500_membership(
         )
     closed_changes = tuple(closed_changes_list)
 
-    output_directory.mkdir(parents=True, exist_ok=True)
+    try:
+        output_directory.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise DataReadinessError(f"observed S&P membership output already exists: {output_directory}") from exc
     req_payload = {
         "schema": "market_predictor.research_lane.sp500_observed_request.v1",
         "base_membership_directory": str(base_membership_directory),
@@ -1320,7 +1323,9 @@ def _collect_research_lane_observed_sp500_membership(
         "closed_events_sha256": expected_ev_sha,
         "maximum_pages": config.maximum_pages,
     }
-    request_sha256 = oma._json_sha256(req_payload)
+    request_sha256 = sha256(
+        json.dumps(req_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
     oma._atomic_json(output_directory / "_request.json", {**req_payload, "request_sha256": request_sha256})
 
     ua = (user_agent or "").strip() or "market-predictor/0.1 observed-sp500-membership"
@@ -1400,11 +1405,15 @@ def _collect_research_lane_observed_sp500_membership(
         base_cutoff_date=base_cutoff.isoformat(),
         current_cutoff_date=horizon_date.isoformat(),
     )
-    anchor.to_csv(output_directory / oma.ANCHOR_FILE, index=False, lineterminator="\n")
-    oma._atomic_json(output_directory / oma.EVENT_FILE, [oma._change_record(c) for c in observed_changes])
-    oma._atomic_json(output_directory / oma.OUTCOME_FILE, release_outcomes)
+    anchor_path = output_directory / oma.ANCHOR_FILE
+    event_path = output_directory / oma.EVENT_FILE
+    outcome_path = output_directory / oma.OUTCOME_FILE
+    pending_path = output_directory / oma.PENDING_FILE
+    anchor.to_csv(anchor_path, index=False, lineterminator="\n")
+    oma._atomic_json(event_path, [oma._change_record(c) for c in observed_changes])
+    oma._atomic_json(outcome_path, release_outcomes)
     pending_changes = oma._pending_changes(closed_changes, observed_changes, observed_at=observed_at)
-    oma._atomic_json(output_directory / oma.PENDING_FILE, [oma._change_record(c) for c in pending_changes])
+    oma._atomic_json(pending_path, [oma._change_record(c) for c in pending_changes])
 
     membership_path = output_directory / oma.MEMBERSHIP_FILE
     checks = audit_universe_memberships(memberships, require_observed=False)
@@ -1424,6 +1433,7 @@ def _collect_research_lane_observed_sp500_membership(
         },
         production_ready=False,
     )
+    membership_artifact = oma._artifact_record(membership_path)
     manifest_out: dict[str, Any] = {
         "schema": "market_predictor.research_lane.sp500_observed_manifest.v1",
         "status": "complete",
@@ -1439,12 +1449,39 @@ def _collect_research_lane_observed_sp500_membership(
         "membership_intervals": len(memberships),
         "security_count": int(memberships["security_id"].nunique()),
         "ticker_count": int(memberships["ticker"].nunique()),
-        "membership_sha256": file_sha256(membership_path),
+        "membership_sha256": membership_artifact["sha256"],
+        "membership_artifact": membership_artifact,
+        "anchor_artifact": oma._artifact_record(anchor_path),
+        "event_artifact": oma._artifact_record(event_path),
+        "outcome_artifact": oma._artifact_record(outcome_path),
+        "pending_artifact": oma._artifact_record(pending_path),
         "production_ready": False,
         "training_eligible": False,
         "serving_eligible": False,
     }
-    oma._atomic_json(output_directory / "_manifest.json", manifest_out)
+    manifest_path = output_directory / "_manifest.json"
+    oma._atomic_json(manifest_path, manifest_out)
+
+    # The retained D2 reader strictly replays the raw release and anchor data.
+    # Operational fallback choices can complete the wider roster without that authority.
+    identity_columns = ["ticker", "company", "sector", "industry", "cik"]
+    normalized_anchor = anchor[identity_columns].assign(ticker=anchor["ticker"].str.replace("-", ".", regex=False))
+    if (
+        base_cutoff == date(2026, 8, 15)
+        and not identity_fallback_units
+        and not any(outcome["disposition"] == "no_membership_event_verified_by_anchor" for outcome in release_outcomes)
+        and pending_changes == oma._pending_changes((), observed_changes, observed_at=observed_at)
+        and anchor_source[identity_columns].equals(
+            normalized_anchor.sort_values("ticker", kind="stable").reset_index(drop=True)
+        )
+    ):
+        oma._atomic_json(output_directory / "_authority.json", {
+            "schema": "market_predictor.research_lane.sp500_observed_authority.v1",
+            "state": "observed_membership_complete",
+            "artifact": manifest_path.name,
+            "artifact_sha256": file_sha256(manifest_path),
+            "request_sha256": request_sha256,
+        })
     return manifest_out
 
 

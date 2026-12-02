@@ -12,8 +12,11 @@ from urllib.parse import urlencode
 import pandas as pd
 import pytest
 
+from market_predictor.canonical.store import file_sha256
+from market_predictor.catalyst_model_lab.d2_observed_evidence import load_observed_evidence
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.locking import file_lock
+from market_predictor.research_lane import live_cohort
 from market_predictor.sources.spglobal import observed_membership_collection as source
 from market_predictor.sources.spglobal.archive import SEARCH_PAGE_SIZE, SpGlobalAnnouncement
 from market_predictor.universe.sp500 import observed_membership_authority as observed
@@ -817,6 +820,70 @@ def _quiet_official_search_page() -> bytes:
         for number in range(SEARCH_PAGE_SIZE)
     )
     return f"<html><body>{links}</body></html>".encode()
+
+
+@pytest.mark.parametrize("anchor_disagrees", [False, True])
+def test_retained_research_lane_producer_publishes_only_replayable_d2_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor_disagrees: bool,
+) -> None:
+    base, anchor_body, sec_body = _large_observed_membership_fixture()
+    if anchor_disagrees:
+        anchor_body = anchor_body.replace(b"0000100000", b"0000200000", 1)
+    base_root, event_root, output = tmp_path / "rétained-base", tmp_path / "events", tmp_path / "observed"
+    base_root.mkdir()
+    event_root.mkdir()
+    base_path, events_path = base_root / "memberships.parquet", event_root / "events.json"
+    base.to_parquet(base_path, index=False)
+    events_path.write_text("[]", encoding="utf-8")
+    base_sha, events_sha = file_sha256(base_path), file_sha256(events_path)
+    observed._atomic_json(base_root / "_manifest.json", {
+        "status": "complete", "cutoff_date": "2026-08-15", "membership_artifact": {"sha256": base_sha},
+    })
+    observed._atomic_json(event_root / "_manifest.json", {
+        "status": "complete", "artifacts": {"events": {"sha256": events_sha}},
+    })
+    client = _ObservedMembershipHttpClient(
+        {
+            source.SP_GLOBAL_ARCHIVE_URL: _quiet_official_search_page(),
+            source.ANCHOR_URL: anchor_body,
+            source.SEC_IDENTITY_URL: sec_body,
+        },
+        datetime(2026, 8, 17, 15, tzinfo=UTC),
+    )
+    monkeypatch.setattr(live_cohort, "HttpClient", lambda **_: client)
+    collect = {
+        "base_membership_directory": base_root,
+        "closed_event_directory": event_root,
+        "output_directory": output,
+        "config": observed.ObservedMembershipConfig(maximum_pages=1),
+    }
+    manifest = live_cohort._collect_research_lane_observed_sp500_membership(**collect)
+    parents = {"base_membership_sha256": base_sha, "closed_events_sha256": events_sha}
+    evidence = load_observed_evidence(output, **parents)
+    assert evidence["artifacts_bound"] is not anchor_disagrees
+    authority_path = output / "_authority.json"
+    assert authority_path.is_file() is not anchor_disagrees
+    assert len(evidence["memberships_df"]) == 500
+
+    before = (output / "_manifest.json").read_bytes()
+    with pytest.raises(DataReadinessError, match="output already exists"):
+        live_cohort._collect_research_lane_observed_sp500_membership(**collect)
+    assert (output / "_manifest.json").read_bytes() == before
+
+    if not anchor_disagrees:
+        for key in ("membership_artifact", "anchor_artifact", "event_artifact", "outcome_artifact", "pending_artifact"):
+            artifact = output / manifest[key]["path"]
+            original = artifact.read_bytes()
+            artifact.write_bytes(original + b"\n")
+            with pytest.raises(ValueError, match="SHA-256 differs from the snapshot manifest"):
+                load_observed_evidence(output, **parents)
+            artifact.write_bytes(original)
+        # Replace the manifest digest, which is covered even if all child files still match.
+        authority = json.loads(authority_path.read_bytes())
+        authority["artifact_sha256"] = "0" * 64
+        authority_path.write_text(json.dumps(authority), encoding="utf-8")
+        with pytest.raises(ValueError, match="authority does not bind its manifest and request"):
+            load_observed_evidence(output, **parents)
 
 
 def test_public_collect_load_round_trip_and_inventory_poison(
