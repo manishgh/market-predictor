@@ -185,16 +185,22 @@ def _fit_and_predict_fold(
     x_train_df = _rows_to_feature_frame(train_rows, feature_names)
     x_test_df = _rows_to_feature_frame(test_rows, feature_names)
 
+    fitted = fit_return_regressor(family, x_train_df, y_train, w_train, historical_learner_parameters(family))
+    return predict_return(fitted, x_test_df)
+
+
+def historical_learner_parameters(family: str) -> dict[str, Any]:
+    """Return a fresh copy of the frozen historical development learner settings."""
     if family == "regularized_linear_return":
-        params: dict[str, Any] = {
+        return {
             "alpha": 1.0,
             "fit_intercept": True,
             "solver": "lsqr",
             "tol": 1e-6,
             "max_iter": 10000,
         }
-    elif family == "shallow_boosted_return":
-        params = {
+    if family == "shallow_boosted_return":
+        return {
             "objective": "reg:squarederror",
             "tree_method": "hist",
             "max_depth": 3,
@@ -208,11 +214,7 @@ def _fit_and_predict_fold(
             "n_jobs": 1,
             "random_state": 42,
         }
-    else:
-        raise ValueError(f"Unsupported learner family: {family}")
-
-    fitted = fit_return_regressor(family, x_train_df, y_train, w_train, params)
-    return predict_return(fitted, x_test_df)
+    raise ValueError(f"Unsupported learner family: {family}")
 
 
 def moving_block_bootstrap(

@@ -245,6 +245,41 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         }
         typer.echo(json.dumps(summary, indent=2, sort_keys=True))
 
+    @app.command("compare-catalyst-lab-four-way")
+    def compare_catalyst_lab_four_way(
+        input_path: Path = typer.Option(..., "--input", help="Path to the local four-way evidence manifest."),
+        output_dir: Path = typer.Option(..., help="New directory for the four-way report and JSONL ledgers."),
+    ) -> None:
+        """Compare market, stock-options and VIX rankings on matched offline cohorts."""
+        from market_predictor.catalyst_model_lab.four_way import run_four_way_comparison
+        from market_predictor.catalyst_model_lab.four_way_inputs import load_inputs
+        from market_predictor.core.errors import MarketPredictorError
+        from market_predictor.core.runtime_memory import guard
+        from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError, heavy_job_lease
+
+        try:
+            with heavy_job_lease("compare-catalyst-lab-four-way", config_path=input_path):
+                guard(stage="offline catalyst comparisons")
+                panel, sessions, metadata = load_inputs(input_path)
+                report = run_four_way_comparison(panel, sessions, metadata=metadata, output_dir=output_dir)
+        except HeavyJobBusyError as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from error
+        except (OSError, ValueError, RuntimeError, MarketPredictorError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=2) from error
+
+        summary = {
+            "output_dir": str(output_dir),
+            "status": report["status"],
+            "input_mode": metadata["mode"],
+            "options_result_status": report["options_result_status"],
+            "oof_ranked_candidate_rows": report["oof_ranked_candidate_rows"],
+            "membership_swap_rows": report["membership_swap_rows"],
+            "report_sha256": report["report_sha256"],
+        }
+        typer.echo(json.dumps(summary, indent=2, sort_keys=True))
+
     @app.command("compare-catalyst-lab-historical-vix")
     def compare_catalyst_lab_historical_vix(
         root: Path | None = typer.Option(

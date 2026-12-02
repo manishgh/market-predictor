@@ -58,7 +58,7 @@
 
 ## 4. Self-Contained `market-predictor-research` Operating Commands
 
-Run all workflows directly from `C:\project\market-predictor` (no `C:\project\catalyst-model-lab` checkout or `PYTHONPATH` entry is required; modeling libraries are lazy-loaded only when `compare-catalyst-lab-historical-vix` runs):
+Run the workflows directly from `C:\project\market-predictor`. See the separate instructions for the local four-arm rankings, coverage checks and swap ledger. [Offline four-way comparison](catalyst_model_lab/offline_four_way.md)
 
 ```powershell
 # 1. Run migrated Catalyst Model Lab regression suite (and existing Market Predictor CLI surface checks)
