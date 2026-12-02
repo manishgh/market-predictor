@@ -16,6 +16,8 @@ from market_predictor.core.errors import DataReadinessError
 from market_predictor.locking import file_lock
 
 CANONICAL_MANIFEST_SCHEMA = "market_data.artifact_manifest"
+ACCEPTED_CANONICAL_MANIFEST_SCHEMAS = frozenset({CANONICAL_MANIFEST_SCHEMA, "market_data.artifact_manifest.v1"})
+ACCEPTED_CANONICAL_SCHEMA_VERSIONS = frozenset({CANONICAL_SCHEMA_VERSION, "market_data.v1"})
 
 
 def manifest_path_for(path: Path) -> Path:
@@ -94,9 +96,9 @@ def load_canonical_artifact(
     if not isinstance(loaded, dict):
         raise DataReadinessError(f"canonical manifest must contain an object: {manifest_path}")
     manifest = {str(key): value for key, value in loaded.items()}
-    if manifest.get("schema") != CANONICAL_MANIFEST_SCHEMA:
+    if manifest.get("schema") not in ACCEPTED_CANONICAL_MANIFEST_SCHEMAS:
         raise DataReadinessError(f"unsupported canonical manifest schema: {manifest_path}")
-    if manifest.get("canonical_schema_version") != CANONICAL_SCHEMA_VERSION:
+    if manifest.get("canonical_schema_version") not in ACCEPTED_CANONICAL_SCHEMA_VERSIONS:
         raise DataReadinessError(f"canonical schema version mismatch: {manifest_path}")
     if expected_type is not None and manifest.get("artifact_type") != expected_type.strip().lower():
         raise DataReadinessError(f"canonical artifact type mismatch: expected {expected_type}")
@@ -134,7 +136,7 @@ def canonical_artifact_columns(path: Path) -> tuple[str, ...]:
     if not manifest_path.exists():
         raise FileNotFoundError(f"canonical artifact manifest is missing: {manifest_path}")
     loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict) or loaded.get("schema") != CANONICAL_MANIFEST_SCHEMA:
+    if not isinstance(loaded, dict) or loaded.get("schema") not in ACCEPTED_CANONICAL_MANIFEST_SCHEMAS:
         raise DataReadinessError(f"unsupported canonical manifest schema: {manifest_path}")
     columns = loaded.get("columns")
     if (

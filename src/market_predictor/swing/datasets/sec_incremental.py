@@ -30,7 +30,8 @@ import pandas as pd
 
 from market_predictor.canonical.store import file_sha256
 from market_predictor.catalysts.sec_filings.collection import (
-    SEC_COLLECTION_MANIFEST_SCHEMA,
+    ACCEPTED_SEC_COLLECTION_MANIFEST_SCHEMAS,
+    ACCEPTED_SEC_COLLECTION_SCHEMAS,
     SEC_COLLECTION_SCHEMA,
     SecFilingCollectionConfig,
     _json_sha256,
@@ -52,6 +53,7 @@ from market_predictor.sources.http import HttpClient
 from market_predictor.sources.sec import SecRawResponse, SecRequestGovernor, SecSource, SecSourceResponseError, validate_sec_user_agent
 
 SCHEMA = "market_predictor.sec_incremental"
+ACCEPTED_INCREMENTAL_SCHEMAS = frozenset({SCHEMA, "market_predictor.sec_incremental.v1"})
 _DAY = timedelta(days=1)
 _FILES = {
     "events": "filing_events.parquet",
@@ -188,9 +190,9 @@ def verify_archive(config: SecIncrementalConfig, *, guard: Callable[[], None] = 
     authority = _read(directory / "_authority.json")
     request = _object(manifest.get("request"))
     if (
-        manifest.get("schema") != SEC_COLLECTION_MANIFEST_SCHEMA or manifest.get("state") != "complete"
+        manifest.get("schema") not in ACCEPTED_SEC_COLLECTION_MANIFEST_SCHEMAS or manifest.get("state") != "complete"
         or manifest.get("failed_issuers") != 0 or manifest.get("production_ready") is not False
-        or authority.get("schema") != SEC_COLLECTION_SCHEMA
+        or authority.get("schema") not in ACCEPTED_SEC_COLLECTION_SCHEMAS
         or authority.get("manifest_sha256") != config.archive_manifest_sha256
         or authority.get("production_ready") is not False
         or _json_sha256(request) != manifest.get("request_sha256")
@@ -269,10 +271,16 @@ def _binding(config: SecIncrementalConfig) -> dict[str, object]:
     }
 
 
+def _compatible_schema_dict(actual: object, expected: Mapping[str, object], allowed_schemas: frozenset[str]) -> bool:
+    if not isinstance(actual, Mapping) or actual.get("schema") not in allowed_schemas:
+        return False
+    return {k: v for k, v in actual.items() if k != "schema"} == {k: v for k, v in expected.items() if k != "schema"}
+
+
 def _replay(
     attempt: Path, request: Mapping[str, Any], expected: Mapping[str, object],
 ) -> bool:
-    if request.get("collection_request") != expected:
+    if not _compatible_schema_dict(request.get("collection_request"), expected, ACCEPTED_SEC_COLLECTION_SCHEMAS):
         raise DataReadinessError("SEC completed request differs from current pinned request")
     receipts = list(attempt.glob("result.*.json"))
     if len(receipts) > 1:
@@ -291,7 +299,7 @@ def _replay(
         return False
     collection_path = verify_tree_containment(attempt / "collection", label="SEC attempt collection")
     collection = load_sec_filing_collection(collection_path)
-    if collection.manifest.get("request") != expected:
+    if not _compatible_schema_dict(collection.manifest.get("request"), expected, ACCEPTED_SEC_COLLECTION_SCHEMAS):
         raise DataReadinessError("SEC replay collection request mismatch")
     success = (
         collection.manifest.get("failed_issuers") == 0
@@ -329,7 +337,7 @@ def _checkpoint(
                 raise DataReadinessError("SEC attempt missing request")
             continue
         request = _read(attempt / "request.json")
-        if request.get("binding") != _binding(config):
+        if not _compatible_schema_dict(request.get("binding"), _binding(config), ACCEPTED_INCREMENTAL_SCHEMAS):
             raise DataReadinessError("SEC attempt belongs to different pinned inputs")
         canonical = _object(request.get("collection_request"))
         start = datetime.fromisoformat(str(canonical.get("requested_start_utc"))).date()
@@ -399,7 +407,7 @@ def _snapshot_request(config: SecIncrementalConfig, now: datetime, *, offline: b
     if requests:
         request = _read_pinned(requests[0])
         cutoff = datetime.fromisoformat(str(request.get("capture_cutoff_utc")))
-        if (request.get("binding") != _binding(config) or cutoff.tzinfo is None
+        if (not _compatible_schema_dict(request.get("binding"), _binding(config), ACCEPTED_INCREMENTAL_SCHEMAS) or cutoff.tzinfo is None
                 or cutoff.date() != now.date() or cutoff > now
                 or request.get("partial_current_day") is not True
                 or request.get("coverage_complete") is not False

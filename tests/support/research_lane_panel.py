@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -81,13 +82,13 @@ def write_panel_files(panel_root: Path, *, end: date = date(2024, 5, 28)) -> dic
     bars_directory.mkdir(parents=True)
     artifacts = []
     for ticker, base in (("SPY", 400.0), ("QQQ", 300.0)):
-        pq.write_table(bar_table(ticker, days, base, end), bars_directory / f"{ticker}.parquet")
+        cast(Any, pq).write_table(bar_table(ticker, days, base, end), bars_directory / f"{ticker}.parquet")
         artifacts.append({"ticker": ticker, "path": f"bars/{ticker}.parquet"})
     (bars_directory / "XLK.parquet").write_bytes(b"not parquet")
     artifacts.append({"ticker": "XLK", "path": "bars/XLK.parquet"})
     rows = []
     for offset, (ticker, entries) in enumerate(plan.items()):
-        pq.write_table(bar_table(ticker, [day for _, _, day in entries], 10.0 * (offset + 1), end),
+        cast(Any, pq).write_table(bar_table(ticker, [day for _, _, day in entries], 10.0 * (offset + 1), end),
                        bars_directory / f"{ticker}.parquet")
         artifacts.append({"ticker": ticker, "path": f"bars/{ticker}.parquet"})
         for security, sector, day in entries:
@@ -101,6 +102,6 @@ def write_panel_files(panel_root: Path, *, end: date = date(2024, 5, 28)) -> dic
     (final / "panel" / "feature_profile=technical_market" / "year=2025").mkdir(parents=True)
     (final / "_manifest.json").write_text(json.dumps({"schema": "synthetic"}), encoding="utf-8")
     table = pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False)
-    pq.write_table(table, final / "panel" / "feature_profile=technical_market" / "year=2024" / "part.parquet")
+    cast(Any, pq).write_table(table, final / "panel" / "feature_profile=technical_market" / "year=2024" / "part.parquet")
     (final / "panel" / "feature_profile=technical_market" / "year=2025" / "part.parquet").write_bytes(b"not parquet")
     return {"days": days, "middle": [middle]}

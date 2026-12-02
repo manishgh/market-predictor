@@ -56,6 +56,10 @@ from market_predictor.sources.sec import (
 
 SEC_COLLECTION_SCHEMA: Final = "edge_rebuild.sec_filing_collection"
 SEC_COLLECTION_MANIFEST_SCHEMA: Final = "edge_rebuild.sec_filing_collection_manifest"
+ACCEPTED_SEC_COLLECTION_SCHEMAS: Final = frozenset({SEC_COLLECTION_SCHEMA, "edge_rebuild.sec_filing_collection.v2"})
+ACCEPTED_SEC_COLLECTION_MANIFEST_SCHEMAS: Final = frozenset(
+    {SEC_COLLECTION_MANIFEST_SCHEMA, "edge_rebuild.sec_filing_collection_manifest.v2"}
+)
 SEC_SOURCE_FAMILY: Final = "sec"
 SEC_EVENT_ARTIFACT_TYPE: Final = "sec_issuer_filing_events"
 SEC_COVERAGE_ARTIFACT_TYPE: Final = "sec_issuer_source_collections"
@@ -477,11 +481,11 @@ def load_sec_filing_collection(directory: Path) -> SecFilingCollection:
     manifest_path = directory / "_manifest.json"
     manifest = _json_object(manifest_path)
     authority = _json_object(directory / "_authority.json")
-    if manifest.get("schema") != SEC_COLLECTION_MANIFEST_SCHEMA or manifest.get("state") != "complete":
+    if manifest.get("schema") not in ACCEPTED_SEC_COLLECTION_MANIFEST_SCHEMAS or manifest.get("state") != "complete":
         raise DataReadinessError("SEC filing collection manifest is incomplete")
     if bool(manifest.get("production_ready")) or bool(authority.get("production_ready")):
         raise DataReadinessError("retrospective SEC collection cannot claim production readiness")
-    if authority.get("schema") != SEC_COLLECTION_SCHEMA or authority.get("manifest_sha256") != file_sha256(manifest_path):
+    if authority.get("schema") not in ACCEPTED_SEC_COLLECTION_SCHEMAS or authority.get("manifest_sha256") != file_sha256(manifest_path):
         raise DataReadinessError("SEC filing collection authority does not verify")
     request = manifest.get("request")
     if not isinstance(request, dict) or _json_sha256(request) != manifest.get("request_sha256"):
@@ -525,7 +529,7 @@ def load_sec_filing_collection(directory: Path) -> SecFilingCollection:
             or inputs.get("collection_request_sha256") != manifest.get("request_sha256")
             or inputs.get("source_policy_sha256") != manifest.get("source_policy_sha256")
             or inputs.get("source_response_sha256") != manifest.get("source_response_sha256")
-            or inputs.get("collector_schema") != SEC_COLLECTION_SCHEMA
+            or inputs.get("collector_schema") not in ACCEPTED_SEC_COLLECTION_SCHEMAS
         ):
             raise DataReadinessError("SEC child artifact lineage does not verify")
     ciks = tuple(str(value) for value in request.get("issuer_ciks", []))

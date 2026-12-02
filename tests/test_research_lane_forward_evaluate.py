@@ -21,6 +21,163 @@ from market_predictor.research_lane.forward_record import FORWARD_RECORD_DIRECTO
 from market_predictor.research_lane.panel import ResearchPanel, SealedPeriodError, file_sha256
 
 
+def _write_roster(root: Path, spans: list[tuple[str, str, str, str]]) -> None:
+    path = root / "data/research/research_lane/wider_us_universe/roster_spans.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(spans, columns=["cik", "ticker", "valid_from", "valid_to"]).to_parquet(path, index=False)
+
+
+def _publish_base_candidate(root: Path, days: list[str], idx: int, tickers: list[str]) -> None:
+    import numpy as np
+
+    from market_predictor.research_lane.prospective_contracts import (
+        FROZEN_PROSPECTIVE_CANDIDATE_SPECS,
+        build_payload_artifacts_manifest,
+    )
+
+    spec = next(s for s in FROZEN_PROSPECTIVE_CANDIDATE_SPECS if s.candidate_id == "mid_small_bn_sec_xgb_10d")
+    source = {"sec_xgb_model": {
+        "model_scored": True, "manifest_sha256": spec.expected_model_manifest_sha256,
+        "feature_contract_sha256": spec.expected_feature_contract_sha256,
+    }}
+    parent = root / FORWARD_RECORD_DIRECTORY
+    day = days[idx]
+    scores = pd.DataFrame({
+        "security_id": [f"cik:{i + 1:010d}" for i in range(30)], "ticker": tickers,
+        "sector": "Tech", "session_date": day, spec.score_column: range(30), "sec_submissions_sha256": "a" * 64,
+    })
+    holdings, summary = forward_record.build_snapshot_decision_holdings(
+        scores, panel_sessions=np.asarray(days[:idx + 1], dtype="datetime64[D]"), dest_parent=parent,
+        candidate_specs=(spec,), catalyst_summary=source,
+    )
+    folder = parent / day
+    folder.mkdir(parents=True)
+    scores.to_parquet(folder / "scores.parquet", index=False)
+    holdings.to_parquet(folder / "holdings.parquet", index=False)
+    (folder / "_manifest.json").write_text(json.dumps({
+        "scored_session": day, "record_mode": "prospective", "published_at_utc": f"{day}T22:00:00Z",
+        "payload_artifacts": build_payload_artifacts_manifest(folder), "decision_holdings_summary": summary,
+        "frozen_prospective_candidates": [spec.to_dict()], "catalyst_summary": source,
+    }), encoding="utf-8")
+
+
+def test_dated_holding_prices_survive_rename_reuse_and_later_rebalance(tmp_path: Path) -> None:
+    days = pd.bdate_range("2026-07-13", periods=22).strftime("%Y-%m-%d").tolist()
+    symbols = [f"T{i:02d}" for i in range(29)] + ["OLD"]
+    stable = [(str(i + 1), ticker, days[0], days[-1]) for i, ticker in enumerate(symbols[:-1])]
+    old_span = ("30", "OLD", days[0], days[5])
+    new_span = ("30", "NEW", days[6], days[-1])
+    reused = ("31", "OLD", days[6], days[-1])
+    _write_roster(tmp_path, [*stable, old_span, new_span, reused])
+
+    def fetch(tickers: tuple[str, ...], *args: Any, **kwargs: Any) -> pd.DataFrame:
+        rows = []
+        for i, day in enumerate(days):
+            prices = {"OLD": 100 if i < 6 else 700, "NEW": 900 if i < 6 else 120}
+            for ticker in sorted(set(tickers) | {"SPY"}):
+                price = prices.get(ticker, 100)
+                rows.append((day, ticker, price, price))
+        return pd.DataFrame(rows, columns=["session", "ticker", "open", "close"])
+
+    def grade(label: str) -> dict[str, Any]:
+        cfg = Settings(_env_file=None, ALPACA_API_KEY_ID="k", ALPACA_API_SECRET_KEY=SecretStr("s"))
+        with patch("market_predictor.research_lane.forward_evaluate._fetch_post_holdout_bars", side_effect=fetch), patch(
+            "market_predictor.research_lane.forward_evaluate.guard"
+        ), patch.dict("os.environ", {"MARKET_PREDICTOR_RUNTIME_DIR": str(tmp_path / "rt")}):
+            result = evaluate_forward_scores(root=tmp_path, output=Path(label), as_of_date=date.fromisoformat(days[-1]),
+                                             horizons=(10,), settings=cfg)
+        report = json.loads((tmp_path / result["output"] / "report.json").read_text(encoding="utf-8"))
+        return report["pooled_candidates_by_horizon"]["10"]["mid_small_bn_sec_xgb_10d"]
+
+    _publish_base_candidate(tmp_path, days, 0, symbols)
+    first = grade("first")["by_snapshot"][0]
+    assert first["portfolio_gross_return"] == pytest.approx(0.20 / 3)
+    assert first["holding_prices"]["cik:0000000030"] == {
+        "entry_ticker": "OLD", "entry_open": 100, "exit_ticker": "NEW", "exit_open": 120,
+    }
+    _publish_base_candidate(tmp_path, days, 10, [*symbols[:-1], "NEW"])
+    both = grade("both")["by_snapshot"]
+    assert len(both) == 2
+    assert both[0] == first
+    assert both[1]["portfolio_gross_return"] == pytest.approx(0.0)
+
+    for label, spans, leg in [
+        ("missing", [old_span, reused], "exit"),
+        ("two_owners", [old_span, new_span, reused, ("31", "NEW", days[6], days[-1])], "exit"),
+        ("two_tickers", [old_span, new_span, reused, ("30", "EXTRA", days[0], days[5])], "entry"),
+    ]:
+        _write_roster(tmp_path, [*stable, *spans])
+        candidate = grade(label)
+        period = candidate["by_snapshot"][0]
+        assert not period["period_complete"]
+        assert candidate["compounded_net_20bps"] is None
+        assert period["portfolio_gross_return"] is None
+        assert period["unresolved_identity_legs"] == [
+            {"security_id": "cik:0000000030", "leg": leg, "session": days[1 if leg == "entry" else 11]}
+        ]
+
+
+def test_xnys_holding_dates_and_missing_spy_opens(tmp_path: Path) -> None:
+    # Labor Day (Monday) and two weekends fall in the September 4 decision window.
+    decision, entry, exit_day = "2026-09-04", "2026-09-08", "2026-09-22"
+    days = pd.bdate_range(decision, "2026-09-23").strftime("%Y-%m-%d").tolist()
+    tickers = [f"T{i:02d}" for i in range(30)]
+    _write_roster(tmp_path, [(str(i + 1), tk, decision, days[-1]) for i, tk in enumerate(tickers)])
+    _publish_base_candidate(tmp_path, days, 0, tickers)
+    bars = pd.DataFrame([
+        (day, tk, price, price + 1)
+        for i, day in enumerate(days) if day != "2026-09-07" for tk in ["SPY", *tickers]
+        for price in [100 + i if tk == "SPY" else 200 + i]
+    ], columns=["session", "ticker", "open", "close"])
+    cfg = Settings(_env_file=None, ALPACA_API_KEY_ID="k", ALPACA_API_SECRET_KEY=SecretStr("s"))
+
+    def grade(label: str, clock: str, missing: tuple[str, ...] = ()) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
+        prices = bars.loc[~((bars["ticker"] == "SPY") & bars["session"].isin(missing))]
+        with patch("market_predictor.research_lane.forward_evaluate._fetch_post_holdout_bars", return_value=prices), patch(
+            "market_predictor.research_lane.forward_evaluate.datetime", wraps=datetime
+        ) as frozen, patch("market_predictor.research_lane.forward_evaluate.guard"), patch.dict(
+            "os.environ", {"MARKET_PREDICTOR_RUNTIME_DIR": str(tmp_path / "rt")}
+        ):
+            frozen.now.return_value = datetime.fromisoformat(clock)
+            day = None if label.startswith("before") else date.fromisoformat(clock[:10])
+            result = evaluate_forward_scores(root=tmp_path, as_of_date=day, horizons=(10,), output=Path(label), settings=cfg)
+        report = json.loads((tmp_path / result["output"] / "report.json").read_text(encoding="utf-8"))
+        if label == "missing_close":
+            signal_stats = report["pooled_signals_by_horizon"]["10"]["score_mid_small_bn_sec_xgb_10d"]
+            assert signal_stats["mean_spy_return"] is None and signal_stats["mean_top10_net_minus_spy"] is None
+            assert signal_stats["mean_top10_net_20bps"] is not None
+        row, = report["candidate_rebalance_schedule"]
+        assert (row["entry_session"], row["exit_session"]) == (entry, exit_day)
+        return row, report["pooled_candidates_by_horizon"].get("10", {}).get("mid_small_bn_sec_xgb_10d"), report["maturation_schedule"][0]
+
+    after = "2026-09-23T22:00:00+00:00"
+    complete, portfolio, signal = grade("complete", after)
+    assert portfolio and complete["status"] == "matured_complete"
+    first = portfolio["by_snapshot"][0]
+    assert first["spy_return"] == pytest.approx(112 / 102 - 1)
+    assert first["portfolio_gross_return"] == pytest.approx(212 / 202 - 1)
+    assert signal["exit_session"] == "2026-09-21"
+    assert grade("gap", after, ("2026-09-11",)) == (complete, portfolio, signal)
+    assert grade("missing_decision", after, (decision,)) == (complete, portfolio, signal)
+    for leg, day in [("entry_open", entry), ("exit_open", exit_day)]:
+        row, inc, _ = grade(leg, after, (day,))
+        assert row["status"] == "matured_incomplete_benchmark"
+        assert row["missing_spy_legs"] == {leg: day}
+        assert inc and not inc["portfolio_complete"] and inc["compounded_net_excess_vs_spy"] is None
+    row, _, _ = grade("before_entry", entry + "T13:29:59+00:00", (entry,))
+    assert row["status"] == "pending_entry_bar"
+    row, _, _ = grade("after_entry", entry + "T13:30:01+00:00", (entry,))
+    assert row["status"] == "incomplete_benchmark" and row["missing_spy_legs"] == {"entry_open": entry}
+    row, _, _ = grade("before_exit", exit_day + "T13:29:59+00:00", (exit_day,))
+    assert row["status"] == "pending_maturation"
+    row, inc, _ = grade("after_exit", exit_day + "T13:30:01+00:00", (exit_day,))
+    assert row["status"] == "matured_incomplete_benchmark" and inc
+    _, _, signal = grade("before_close", "2026-09-21T19:59:59+00:00")
+    assert signal["status"] == "pending_maturation"
+    _, _, signal = grade("missing_close", after, ("2026-09-21",))
+    assert signal["status"] == "matured_incomplete_benchmark" and signal["missing_spy_legs"] == {"exit_close": "2026-09-21"}
+
+
 def _write_snapshot(
     base_dir: Path,
     snap_date: str,
@@ -167,6 +324,26 @@ def test_r1_post_entry_and_retrospective_replay_snapshots_rejected_from_prospect
         assert res["rejected_pairs"] == 2
         doc = json.loads((tmp_path / res["output"] / "report.json").read_text(encoding="utf-8"))
         assert doc["pooled_signals_by_horizon"] == {}
+
+
+def test_replay_mode_keeps_live_snapshots_out_of_diagnostic_results(tmp_path: Path) -> None:
+    fdir = tmp_path / FORWARD_RECORD_DIRECTORY
+    _write_snapshot(fdir, "2026-11-18", backwardation=False)
+    _write_snapshot(fdir, "2026-11-19", backwardation=False, record_mode="retrospective_replay")
+    bars = pd.DataFrame([
+        {"ticker": "SPY", "session": day, "open": 100.0, "close": 100.0}
+        for day in ["2026-11-18", "2026-11-19", "2026-11-20"]
+    ])
+    with patch("market_predictor.research_lane.forward_evaluate._fetch_post_holdout_bars", return_value=bars), patch(
+        "market_predictor.research_lane.forward_evaluate.guard"
+    ), patch.dict("os.environ", {"MARKET_PREDICTOR_RUNTIME_DIR": str(tmp_path / "rt")}):
+        result = evaluate_forward_scores(
+            root=tmp_path, as_of_date=date(2026, 11, 20), horizons=(1,), allow_retrospective_replay=True,
+            settings=Settings(_env_file=None),
+        )
+    report = json.loads((tmp_path / result["output"] / "report.json").read_text(encoding="utf-8"))
+    assert report["snapshot_dates"] == ["2026-11-19"]
+    assert report["evaluation_mode"] == "retrospective_replay"
 
 
 def test_r1_retained_november_snapshots_stay_untouched_and_zero_qualify_for_sec_model(tmp_path: Path) -> None:
@@ -417,6 +594,8 @@ def test_r6_batch_vs_forward_policy_parity_across_consecutive_rebalances(tmp_pat
 
     cik_sids = tuple(f"cik:{i + 1:010d}" for i in range(n_c))
     tks = [f"M{i:02d}" for i in range(n_c)]
+    _write_roster(tmp_path, [(sid[4:], tk, sess_dates[0].isoformat(), sess_dates[-1].isoformat())
+                             for sid, tk in zip(cik_sids, tks, strict=True)])
     panel = ResearchPanel(
         sessions=sess_np,
         security_ids=cik_sids,
@@ -507,6 +686,7 @@ def test_r6_batch_vs_forward_policy_parity_across_consecutive_rebalances(tmp_pat
             "score_price_equal_12": sig_10[r_row],
             "score_beta_neutral_price_12": sig_10[r_row],
             "score_mid_small_bn_sec_xgb_10d": sig_10[r_row],
+            "sec_submissions_sha256": ["a" * 64] * n_c,
             "score_mid_small_bn_sec_xgb_21d": sig_21[r_row],
             "score_mid_small_bn_sec_xgb_opra_10d": sig_10[r_row],
         })
@@ -592,6 +772,94 @@ def test_r6_batch_vs_forward_policy_parity_across_consecutive_rebalances(tmp_pat
     assert sig_snap0_spy != pytest.approx(cand_10["by_snapshot"][0]["spy_return"], abs=1e-6)
 
 
+@pytest.mark.parametrize("invalid_evidence", ["model_hash", "opra_spec", "unknown_candidate", "duplicate_id", "sec_peer"])
+def test_only_admitted_candidates_enter_matured_portfolios(tmp_path: Path, invalid_evidence: str) -> None:
+    import numpy as np
+
+    from market_predictor.research_lane.prospective_contracts import (
+        FROZEN_PROSPECTIVE_CANDIDATE_SPECS,
+        build_payload_artifacts_manifest,
+    )
+
+    sessions = pd.bdate_range("2026-07-13", periods=12)
+    day = sessions[0].date().isoformat()
+    base, overlay = (s for s in FROZEN_PROSPECTIVE_CANDIDATE_SPECS if s.horizon_sessions == 10)
+    tickers = [f"T{i:02d}" for i in range(30)]
+    _write_roster(tmp_path, [(str(i + 1), tk, day, sessions[-1].date().isoformat()) for i, tk in enumerate(tickers)])
+    scores = pd.DataFrame({
+        "security_id": [f"cik:{i + 1:010}" for i in range(30)], "ticker": tickers, "sector": "Tech",
+        "session_date": day, base.score_column: range(30), overlay.score_column: range(30),
+        "sec_submissions_sha256": ["a" * 64] * 30,
+    })
+    if invalid_evidence == "sec_peer":
+        scores.loc[0, "sec_submissions_sha256"] = None
+    source = {"sec_xgb_model": {
+        "model_scored": True, "manifest_sha256": base.expected_model_manifest_sha256,
+        "feature_contract_sha256": base.expected_feature_contract_sha256,
+    }}
+    options = {"opra_enabled": True, "benchmark_observation_kind": "synchronized_close", "opra_regime": "contango"}
+    parent = tmp_path / FORWARD_RECORD_DIRECTORY
+    holdings, summary = forward_record.build_snapshot_decision_holdings(
+        scores, panel_sessions=np.asarray([day], dtype="datetime64[D]"), dest_parent=parent,
+        candidate_specs=(base, overlay), catalyst_summary=source, options_summary=options,
+    )
+    snap = parent / day
+    snap.mkdir(parents=True)
+    scores.to_parquet(snap / "scores.parquet", index=False)
+    holdings.to_parquet(snap / "holdings.parquet", index=False)
+    policy = overlay.to_dict()
+    policies = [base.to_dict(), policy]
+    if invalid_evidence == "model_hash":
+        source["sec_xgb_model"]["manifest_sha256"] = "f" * 64
+        expected_reason = "model_manifest_sha256_mismatch"
+    elif invalid_evidence == "sec_peer":
+        expected_reason = "unverified_sec_submissions_coverage"
+    elif invalid_evidence == "duplicate_id":
+        policies.append(overlay.to_dict())
+        expected_reason = "duplicate_candidate_id"
+    else:
+        policy.pop("candidate_spec_sha256")
+        if invalid_evidence == "opra_spec":
+            policy["cost_bps"] = 25
+            expected_reason = "candidate_spec_mismatch"
+        else:
+            policy["candidate_id"] = "unregistered_overlay"
+            expected_reason = "candidate_admission_missing"
+    (snap / "_manifest.json").write_text(json.dumps({
+        "scored_session": day, "record_mode": "prospective", "published_at_utc": f"{day}T22:00:00Z",
+        "payload_artifacts": build_payload_artifacts_manifest(snap), "decision_holdings_summary": summary,
+        "frozen_prospective_candidates": policies, "catalyst_summary": source,
+        "options_summary": options,
+    }), encoding="utf-8")
+    bars = pd.DataFrame([
+        {"ticker": ticker, "session": d.date().isoformat(), "open": 100.0, "close": 100.0}
+        for d in sessions for ticker in ["SPY", *tickers]
+    ])
+    cfg = Settings(_env_file=None, ALPACA_API_KEY_ID="k", ALPACA_API_SECRET_KEY=SecretStr("s"))
+    with patch("market_predictor.research_lane.forward_evaluate._fetch_post_holdout_bars", return_value=bars), patch(
+        "market_predictor.research_lane.forward_evaluate.guard"
+    ), patch.dict("os.environ", {"MARKET_PREDICTOR_RUNTIME_DIR": str(tmp_path / "rt")}):
+        result = evaluate_forward_scores(root=tmp_path, as_of_date=sessions[-1].date(), horizons=(10,), settings=cfg)
+    report = json.loads((tmp_path / result["output"] / "report.json").read_text(encoding="utf-8"))
+    rejected = {row["candidate_id"]: row for row in report["candidate_abstentions_and_rejections"]}
+    expected_ids = {policy["candidate_id"]}
+    if invalid_evidence in {"model_hash", "sec_peer"}:
+        expected_ids.add(base.candidate_id)
+    assert set(rejected) == expected_ids
+    for candidate_id in expected_ids:
+        assert expected_reason in rejected[candidate_id]["reason"]
+        assert candidate_id not in report["pooled_candidates_by_horizon"].get("10", {})
+        assert all(row["candidate_id"] != candidate_id for row in report["candidate_rebalance_schedule"])
+    gates = report["prospective_promotion_gate"]["by_candidate"]
+    assert gates[overlay.candidate_id]["matured_rebalances"] == 0
+    if invalid_evidence in {"model_hash", "sec_peer"}:
+        assert gates[base.candidate_id]["matured_rebalances"] == 0
+    else:
+        sibling = report["pooled_candidates_by_horizon"]["10"][base.candidate_id]
+        assert sibling["matured_dates"] == 1
+        assert sibling["compounded_net_20bps"] == pytest.approx(-0.001)
+
+
 def test_r6_incomplete_candidate_definition_abstention_and_pre_entry_pending_status(tmp_path: Path) -> None:
     """Verify incomplete candidate specs, recorded abstentions, and pre-entry pending candidate status (`R6`, Item 8)."""
     import numpy as np
@@ -651,6 +919,7 @@ def test_r6_incomplete_candidate_definition_abstention_and_pre_entry_pending_sta
         "qqq_iv_term_30_90": None,
     }
     df20 = pd.DataFrame({
+        "sec_submissions_sha256": ["a" * 64] * 30,
         "session_date": ["2026-11-20"] * 30,
         "security_id": sids,
         "ticker": tks,
@@ -704,14 +973,14 @@ def test_r6_incomplete_candidate_definition_abstention_and_pre_entry_pending_sta
     rejs = {(r["snapshot_date"], r["candidate_id"]): r for r in rep["candidate_abstentions_and_rejections"]}
     assert rejs[("2026-11-16", "legacy_incomplete_r1")]["status"] == "incomplete_candidate_definition"
     assert "core_spy_weight" in rejs[("2026-11-16", "legacy_incomplete_r1")]["reason"]
-    assert rejs[("2026-11-20", "mid_small_bn_sec_xgb_opra_10d")]["status"] == "abstained"
-    assert rejs[("2026-11-20", "mid_small_bn_sec_xgb_opra_10d")]["reason"] == "opra_regime_unknown"
+    assert rejs[("2026-11-20", "mid_small_bn_sec_xgb_opra_10d")]["status"] == "candidate_admission_rejected"
+    assert "opra_regime_unknown_abstain" in rejs[("2026-11-20", "mid_small_bn_sec_xgb_opra_10d")]["reason"]
 
     sched = {(r["snapshot_date"], r["candidate_id"]): r for r in rep["candidate_rebalance_schedule"]}
     assert sched[("2026-11-20", "mid_small_bn_sec_xgb_10d")]["status"] == "pending_entry_bar"
     assert sched[("2026-11-20", "mid_small_bn_sec_xgb_10d")]["entry_session"] == "2026-11-23"
     assert sched[("2026-11-20", "mid_small_bn_sec_xgb_21d")]["status"] == "pending_entry_bar"
-    assert sched[("2026-11-20", "mid_small_bn_sec_xgb_opra_10d")]["status"] == "abstained"
+    assert ("2026-11-20", "mid_small_bn_sec_xgb_opra_10d") not in sched
 
 
 def test_step8_cli_entry_points_record_and_evaluate_wiring(tmp_path: Path) -> None:
@@ -803,3 +1072,61 @@ def test_step8_cli_entry_points_record_and_evaluate_wiring(tmp_path: Path) -> No
         eval_js = json.loads(r_eval.stdout)
         assert eval_js["evaluation_mode"] == "retrospective_replay"
         assert eval_js["snapshots_total"] == 1
+        assert eval_js["prospective_promotion_ready"] is False
+
+
+def test_prospective_promotion_gate_blocks_until_matured_and_statistical_outperformance() -> None:
+    from market_predictor.research_lane.forward_evaluate import _evaluate_prospective_promotion_gate
+
+    # 1. Pending prospective rebalances (`0` matured) -> blocked with plain-English reason
+    gate_pending = _evaluate_prospective_promotion_gate(
+        {},
+        [
+            {
+                "candidate_id": "mid_small_bn_sec_xgb_10d",
+                "status": "pending_entry_bar",
+            }
+        ],
+        evaluation_mode="prospective",
+    )
+    assert gate_pending["promotion_ready"] is False
+    assert gate_pending["api_v1_actionable"] is False
+    assert gate_pending["quantitatively_passing_candidates"] == []
+    c10_pend = gate_pending["by_candidate"]["mid_small_bn_sec_xgb_10d"]
+    assert c10_pend["quantitative_criteria_passed"] is False
+    assert c10_pend["pending_rebalances"] == 1
+    assert any("0 complete vs 12 required" in r for r in c10_pend["blocking_reasons"])
+
+    # 2. 12 complete prospective 10d rebalances consistently outperforming SPY (`NW t >= 2.0`):
+    #    passes quantitative prospective criteria (`quantitative_criteria_passed == True`) while
+    #    keeping `promotion_ready == False` / `api_v1_actionable == False` pending section 4.3 governance!
+    pooled_pass = {
+        "10": {
+            "mid_small_bn_sec_xgb_10d": {
+                "matured_dates": 12,
+                "complete_matured_dates": 12,
+                "portfolio_complete": True,
+                "compounded_net_20bps": 0.185,
+                "compounded_spy_return": 0.082,
+                "newey_west_t_vs_spy": 2.65,
+            }
+        }
+    }
+    gate_quant = _evaluate_prospective_promotion_gate(
+        pooled_pass,
+        [],
+        evaluation_mode="prospective",
+    )
+    assert gate_quant["quantitatively_passing_candidates"] == ["mid_small_bn_sec_xgb_10d"]
+    assert gate_quant["promotion_ready"] is False
+    assert gate_quant["api_v1_actionable"] is False
+    assert gate_quant["by_candidate"]["mid_small_bn_sec_xgb_10d"]["quantitative_criteria_passed"] is True
+
+    # 3. Same numbers under `retrospective_replay` MUST NOT pass quantitative prospective gate!
+    gate_replay = _evaluate_prospective_promotion_gate(
+        pooled_pass,
+        [],
+        evaluation_mode="retrospective_replay",
+    )
+    assert gate_replay["quantitatively_passing_candidates"] == []
+    assert gate_replay["by_candidate"]["mid_small_bn_sec_xgb_10d"]["quantitative_criteria_passed"] is False

@@ -132,6 +132,7 @@
     "qualify-issuer-content",
     "reconcile-catalyst-lab-historical",
     "record-forward-research-scores",
+    "refresh-live-research-authorities",
     "replay-catalyst-lab-prospective",
     "replay-swing-research-predictors",
     "replay-swing-transfer-history",

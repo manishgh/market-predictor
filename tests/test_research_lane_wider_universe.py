@@ -17,10 +17,49 @@ from pydantic import SecretStr
 
 from market_predictor.config import Settings
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.evidence.hashing import json_sha256
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.research_lane import live_cohort, wider_universe
-from market_predictor.research_lane.panel import MARKET_TIMEZONE
+from market_predictor.research_lane.panel import MARKET_TIMEZONE, file_sha256
+from market_predictor.sources.http import HttpClient
+from market_predictor.sources.sec import SecSource
+from market_predictor.universe.sp500 import observed_membership_authority as oma
 from tests.support.research_lane_panel import POST_END_PRICE, synthetic_panel
+
+
+def test_reviewed_roster_requires_matching_parents_and_observation_time(tmp_path: Path) -> None:
+    paths = EvidencePaths(tmp_path)
+    directory = tmp_path / "review"
+    directory.mkdir()
+    roster = directory / "reviewed_roster.parquet"
+    source = directory / "sealed.parquet"
+    selected = directory / "selected.json"
+    for p in (roster, source, selected):
+        p.write_bytes(p.name.encode())
+    receipt = directory / "proof.json"
+    receipt.write_text(json.dumps({
+        "schema": "reviewed_roster.v1", "observed_at_utc": "2026-11-27T12:00:00Z",
+        "covered_through": "2026-11-24", "roster_sha256": file_sha256(roster),
+        "base_roster_sha256": file_sha256(source), "selected_ciks_sha256": file_sha256(selected),
+    }))
+    (directory / "roster_review.json").write_text(json.dumps({
+        "review": "review/proof.json", "sha256": file_sha256(receipt),
+    }))
+
+    def resolve(hour: int) -> tuple[Path, Path, dict[str, Any]] | None:
+        return live_cohort._reviewed_roster_parent(
+            paths, Path("review"), source, selected, date(2026, 11, 25), datetime(2026, 11, 27, hour, tzinfo=UTC),
+        )
+
+    assert resolve(11) is None
+    current = resolve(12)
+    assert current is not None and current[0] == roster
+    roster.write_bytes(b"changed")
+    with pytest.raises(DataReadinessError, match="sealed parent inputs changed"):
+        resolve(12)
+    receipt.write_text("{}")
+    with pytest.raises(DataReadinessError, match="ledger digest mismatch"):
+        resolve(12)
 
 
 def test_quarantine_ticker_spans_prevents_cross_issuer_overlap_and_merges_same_cik() -> None:
@@ -385,11 +424,231 @@ def test_r2_real_repository_authorities_report_exact_post_august_membership_gap(
     assert rep_hold["roster_authority"].endswith("extended_roster_spans.parquet")
     assert rep_hold["sp500_covered_through"] == "2026-06-03"
 
-    # Live 2026-11-20 fails closed naming the exact retained 2026-08-21 S&P 500 & 2026-07-08 roster gap!
+    # Historical replay (`live_prospective=False`) at 2026-11-20T21:00Z fails closed naming the exact 2026-08-21 gap!
     with pytest.raises(DataReadinessError, match="2026-08-21.*2026-11-20"):
         live_cohort.verify_mid_small_cohort_authorities(
             paths,
             as_of_date=date(2026, 11, 20),
             source_cutoff_utc=datetime(2026, 11, 20, 21, 0, tzinfo=UTC),
+            live_prospective=False,
             unseal_final_test_period=True,
         )
+
+
+def test_refresh_second_page_failure_preserves_roster_and_retry_stitches_rename(tmp_path: Path) -> None:
+    empty_project_root = tmp_path / "empty_checkout"
+    empty_project_root.mkdir()
+    ext_data_root = tmp_path / "relocated_data_root"
+    ext_data_root.mkdir()
+
+    sessions = pd.bdate_range("2025-09-01", "2026-11-20").to_numpy().astype("datetime64[D]")
+    assert len(sessions) >= 290
+    _seed_relocated_cohort_authorities(ext_data_root, sessions[:-1])
+
+    # Cap extended_roster_spans at 2026-07-08 so refresh_live_mid_small_authorities must build live_roster_spans.parquet!
+    ext_dir = ext_data_root / "research/research_lane/sealed_holdout_extension_20240529_20260708"
+    first_day = pd.Timestamp(sessions[0]).date()
+    ext_roster_rows = [
+        {"cik": "0000320193", "ticker": "AAPL", "valid_from": first_day, "valid_to": date(2026, 7, 8), "source_priority": 1},
+        {"cik": "0001000001", "ticker": "OLDT", "valid_from": first_day, "valid_to": date(2026, 7, 8), "source_priority": 2},
+        {"cik": "0001000002", "ticker": "MIDB", "valid_from": first_day, "valid_to": date(2026, 7, 8), "source_priority": 2},
+    ]
+    cast(Any, pq).write_table(
+        pa.Table.from_pandas(pd.DataFrame(ext_roster_rows), preserve_index=False),
+        ext_dir / "extended_roster_spans.parquet",
+    )
+
+    def _fake_collect_observed(**kwargs: Any) -> dict[str, object]:
+        out_d: Path = kwargs["output_directory"]
+        out_d.mkdir(parents=True, exist_ok=True)
+        prev_mem = (
+            ext_data_root
+            / "raw/index_membership/sp500_observed_20261119T120000Z_v1/memberships.parquet"
+        )
+        m_df = cast(Any, pq).read_table(prev_mem, use_threads=False).to_pandas()
+        cast(Any, pq).write_table(pa.Table.from_pandas(m_df, preserve_index=False), out_d / "memberships.parquet")
+        (out_d / "_manifest.json").write_text(
+            json.dumps({
+                "status": "complete",
+                "observed_at_utc": "2026-11-22T20:10:00+00:00",
+                "effective_horizon_date": "2026-11-22",
+            }),
+            encoding="utf-8",
+        )
+        return {"status": "complete"}
+
+    paths = EvidencePaths(empty_project_root, ext_data_root)
+    auth_dir = paths.write(paths.identity(live_cohort.LIVE_COHORT_AUTHORITIES_REL))
+    prior_day, target = date(2026, 11, 19), date(2026, 11, 20)
+    prior_clock = datetime(2026, 11, 19, 23, tzinfo=UTC)
+    retry_clock = datetime(2026, 11, 22, 20, 15, tzinfo=UTC)
+    mode = "prior"
+    pages: list[str | None] = []
+
+    def response(url: str, **kwargs: Any) -> dict[str, Any]:
+        if "company_tickers" in url:
+            return {str(i): {"cik_str": c, "ticker": t} for i, (c, t) in enumerate([
+                (320193, "AAPL"), (1000001, "OLDT" if mode == "prior" else "NEWT"), (1000002, "MIDB"),
+            ])}
+        token = kwargs["params"].get("page_token")
+        pages.append(token)
+        if mode == "prior":
+            return {"corporate_actions": {}, "next_page_token": None}
+        if token is None:
+            return {"corporate_actions": {"name_changes": [
+                {"process_date": "2026-11-19", "old_symbol": "ELSE", "new_symbol": "OTHER"},
+            ]}, "next_page_token": "second"}
+        assert token == "second"
+        if mode == "failed":
+            raise RuntimeError("page two failed")
+        return {"corporate_actions": {"name_changes": [
+            {"process_date": target.isoformat(), "old_symbol": "OLDT", "new_symbol": "NEWT"},
+        ]}, "next_page_token": None}
+
+    def refresh(day: date, clock: datetime) -> dict[str, Any]:
+        return live_cohort.refresh_live_mid_small_authorities(
+            root=empty_project_root, data_root=ext_data_root, as_of_date=day, settings=cfg, clock_fn=lambda: clock,
+        )
+
+    cfg = Settings(_env_file=None, ALPACA_API_KEY_ID="k", ALPACA_API_SECRET_KEY=SecretStr("s"),
+                   SEC_USER_AGENT="MarketPredictor ops@marketpredictor.io")
+    with patch.object(live_cohort, "_resolve_sp500_observed_parents", return_value=(tmp_path,) * 3), patch.object(
+        live_cohort, "collect_observed_sp500_membership_authority", side_effect=_fake_collect_observed,
+    ), patch.object(
+        HttpClient, "get_json", side_effect=response,
+    ), patch.object(SecSource, "fetch_cik_company_facts", return_value=(None, MagicMock(body=b"{}"))), patch.object(
+        live_cohort, "guard",
+    ), patch.dict("os.environ", {"MARKET_PREDICTOR_RUNTIME_DIR": str(tmp_path / "rt")}):
+        prior = refresh(prior_day, prior_clock)
+        prior_file = auth_dir / prior["live_roster_parquet"]
+        manifest = auth_dir / "_manifest.json"
+        original = manifest.read_bytes()
+        mode = "failed"
+        pages.clear()
+        with pytest.raises(DataReadinessError, match="page 2"):
+            refresh(target, retry_clock)
+        assert pages == [None, "second"]
+        assert manifest.read_bytes() == original
+        assert file_sha256(prior_file) == prior["live_roster_sha256"]
+        active, _, current = live_cohort._resolve_roster_parquet(paths, as_of_date=target)
+        assert active == prior_file and current.valid_to.max() == prior_day
+        with pytest.raises(DataReadinessError, match="roster"):
+            live_cohort.verify_mid_small_cohort_authorities(
+                paths, as_of_date=target, source_cutoff_utc=retry_clock, observation_cutoff_utc=retry_clock,
+            )
+        mode = "retry"
+        publish = oma._atomic_json
+
+        def interrupt_publish(path: Path, value: object) -> None:
+            if path == manifest:
+                raise OSError("interrupted manifest replacement")
+            publish(path, value)
+
+        with patch.object(oma, "_atomic_json", side_effect=interrupt_publish):
+            with pytest.raises(OSError, match="interrupted manifest"):
+                refresh(target, retry_clock)
+        assert manifest.read_bytes() == original
+        active, _, current = live_cohort._resolve_roster_parquet(paths, as_of_date=target)
+        assert active == prior_file and file_sha256(active) == prior["live_roster_sha256"]
+        assert current.valid_to.max() == prior_day
+        pages.clear()
+        rep = refresh(target, retry_clock)
+        assert pages == [None, "second"]
+        assert file_sha256(prior_file) == prior["live_roster_sha256"]
+        active, _, current = live_cohort._resolve_roster_parquet(paths, as_of_date=target)
+        assert file_sha256(active) == rep["live_roster_sha256"]
+        evidence = json.loads((auth_dir / rep["roster_inputs"]).read_text())
+        assert [json_sha256(page) for page in evidence["corporate_action_pages"]] == rep["name_change_page_sha256"]
+        assert json_sha256(evidence["sec_company_tickers"]) == rep["sec_tickers_sha256"]
+        spans = current.loc[current.cik.eq("0001000001")].set_index("ticker")
+        assert spans.loc["OLDT", "valid_to"] == prior_day
+        assert spans.loc["NEWT", "valid_from"] == target
+        assert spans.loc["NEWT", "valid_to"] == target
+        historical, _, _ = live_cohort._resolve_roster_parquet(paths, as_of_date=prior_day, observation_cutoff_utc=prior_clock)
+        assert historical == prior_file
+
+    assert rep["covered_through"] == "2026-11-20"
+    assert rep["rename_spans_added"] == 1
+
+    bar_rows: list[dict[str, Any]] = []
+    for s_np in sessions:
+        s_day = pd.Timestamp(s_np).date()
+        s_iso = s_day.isoformat()
+        bar_rows.extend([
+            {"ticker": "SPY", "session_date": s_iso, "open": 550.0, "high": 552.0, "low": 549.0, "close": 551.0, "volume": 5e7},
+            {"ticker": "QQQ", "session_date": s_iso, "open": 480.0, "high": 482.0, "low": 479.0, "close": 481.0, "volume": 4e7},
+            {"ticker": "AAPL", "session_date": s_iso, "open": 220.0, "high": 222.0, "low": 219.0, "close": 221.0, "volume": 4e7},
+            {"ticker": "MIDB", "session_date": s_iso, "open": 45.0, "high": 46.0, "low": 44.0, "close": 45.5, "volume": 1e6},
+            {
+                "ticker": "OLDT" if s_day <= prior_day else "NEWT",
+                "session_date": s_iso,
+                "open": 60.0,
+                "high": 61.0,
+                "low": 59.0,
+                "close": 60.5,
+                "volume": 1.2e6,
+            },
+        ])
+    all_bars_df = pd.DataFrame(bar_rows)
+    seen_starts: list[date] = []
+
+    def _capture_bars(alpaca: Any, symbols: list[str], start_day: date, end_day: date, **kw: Any) -> pd.DataFrame:
+        seen_starts.append(start_day)
+        return all_bars_df.loc[
+            all_bars_df["ticker"].isin(symbols)
+            & (all_bars_df["session_date"] >= start_day.isoformat())
+            & (all_bars_df["session_date"] <= end_day.isoformat())
+        ].copy()
+
+    paths = EvidencePaths(empty_project_root, ext_data_root)
+    with patch("market_predictor.research_lane.live_cohort._fetch_alpaca_daily_batch", side_effect=_capture_bars):
+        cohort = live_cohort.load_decision_date_mid_small_cohort(
+            paths,
+            as_of_date=date(2026, 11, 20),
+            source_cutoff_utc=datetime(2026, 11, 20, 21, 20, tzinfo=UTC),
+            observation_cutoff_utc=datetime(2026, 11, 22, 20, 20, tzinfo=UTC),
+            live_prospective=True,
+            unseal_final_test_period=False,
+            settings=cfg,
+        )
+
+    assert seen_starts[0] < date(2026, 7, 8)
+    assert len(cohort.panel.sessions) >= 260
+    assert cohort.panel.security_ids == ("cik:0001000001", "cik:0001000002")
+    assert bool(cohort.panel.eligible[-1].all())
+    assert cohort.active_ticker_by_security_id["cik:0001000001"] == "NEWT"
+
+
+@pytest.mark.parametrize("bad_page", [
+    {"corporate_actions": {}},
+    {"next_page_token": None},
+    {"corporate_actions": {"name_changes": {}}, "next_page_token": None},
+    {"corporate_actions": {"name_changes": [{"old_symbol": "ABC"}]}, "next_page_token": None},
+    {"corporate_actions": {}, "next_page_token": "second"},
+])
+def test_incomplete_name_change_pagination_is_rejected(bad_page: dict[str, Any]) -> None:
+    cfg = Settings(_env_file=None, ALPACA_API_KEY_ID="k", ALPACA_API_SECRET_KEY=SecretStr("s"))
+    first = {"corporate_actions": {}, "next_page_token": "second"}
+    with patch.object(HttpClient, "get_json", side_effect=[first, bad_page]) as fetch:
+        with pytest.raises(DataReadinessError, match="page 2"):
+            live_cohort._fetch_name_change_transitions(cfg, date(2026, 11, 19), date(2026, 11, 20))
+        assert fetch.call_count == 2
+
+
+def test_roster_tracks_chained_renames_and_rejects_unverified_ownership() -> None:
+    cik = "0001000001"
+    base = pd.DataFrame([{"cik": cik, "ticker": "OLD", "valid_from": date(2025, 1, 1),
+                          "valid_to": date(2026, 7, 8), "source_priority": 1}])
+    first, second, end = date(2026, 11, 17), date(2026, 11, 19), date(2026, 11, 20)
+    actions = [(first, "OLD", "MID"), (second, "MID", "NEW")]
+    owners = {"NEW": {cik}}
+    rows, added = live_cohort._extend_roster_spans(base, {cik}, end, actions, owners)
+    assert added == 2
+    assert list(zip(rows.ticker, rows.valid_from, rows.valid_to, strict=True)) == [
+        ("OLD", date(2025, 1, 1), date(2026, 11, 16)), ("MID", first, date(2026, 11, 18)), ("NEW", second, end),
+    ]
+    for unverified in ({}, {"NEW": {"0001000002"}}, {"NEW": {cik, "0001000002"}}):
+        with pytest.raises(DataReadinessError, match=f"{cik}/NEW"):
+            live_cohort._extend_roster_spans(base, {cik}, end, actions, unverified)
+    with pytest.raises(DataReadinessError, match="conflicting transition"):
+        live_cohort._extend_roster_spans(base, {cik}, end, [*actions, (first, "OLD", "OTHER")], owners)

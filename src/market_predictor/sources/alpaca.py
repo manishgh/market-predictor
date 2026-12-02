@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlsplit
 
 import pandas as pd
@@ -505,7 +505,7 @@ class AlpacaSource:
         *,
         timeframe: str,
         page_token: str | None = None,
-        asof: date | None = None,
+        asof: date | Literal["-"] | None = None,
         limit: int = 10_000,
         retries: int = 5,
         adjustment: str = "all",
@@ -548,7 +548,7 @@ class AlpacaSource:
         }
         if page_token:
             params["page_token"] = page_token
-        params["asof"] = asof.isoformat()
+        params["asof"] = "-" if asof == "-" else asof.isoformat()
         response = self.client.get_bytes_with_metadata(
             self.bars_url,
             params=params,

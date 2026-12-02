@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
-from market_predictor.core.errors import ArtifactIntegrityError
+from market_predictor.core.errors import ArtifactIntegrityError, DataReadinessError
 from market_predictor.research_lane import beta_neutral, sec_catalyst_model, two_stage
 from market_predictor.research_lane.panel import ResearchPanel, SealedPeriodError
 from market_predictor.research_lane.predictors import centered_rank
@@ -49,6 +52,152 @@ def test_train_command_fails_closed_without_unseal_flag(tmp_path: Path) -> None:
             root=tmp_path,
             unseal_final_test_period=False,
         )
+
+
+def test_live_recorder_sec_coverage_and_cache_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from market_predictor.config import Settings
+    from market_predictor.evidence.hashing import json_sha256
+    from market_predictor.research_lane import forward_record
+
+    ids = tuple(f"cik:{i:010d}" for i in range(1, 21))
+    sessions = pd.bdate_range(end="2026-11-23", periods=90).to_numpy().astype("datetime64[D]")
+    panel = replace(_make_panel(len(sessions), len(ids)), sessions=sessions, security_ids=ids, development_end=date(2026, 11, 23))
+    scores = pd.DataFrame({"session_date": "2026-11-23", "security_id": ids, "ticker": [f"A{i}" for i in range(20)],
+                           "score_price_equal_12": range(20), "score_equal_rank_24_beta_neutral": range(20)})
+    settings = Settings(_env_file=None, SEC_USER_AGENT="MarketPredictor ops@marketpredictor.io",
+                        ALPACA_API_KEY_ID=None, FINVIZ_ELITE_AUTH=None)
+    bundle = Mock(feature_names=beta_neutral.PRECISE_STAGE2_FEATURE_NAMES, horizons=(10, 21),
+                  manifest={"feature_contract_sha256": "b" * 64}, manifest_sha256="c" * 64)
+    bundle.predict_residual.side_effect = lambda horizon, x: np.zeros(x.shape[0])
+    (tmp_path / "_manifest.json").write_text("{}")
+    monkeypatch.setattr(sec_catalyst_model, "verify_and_load_sec_catalyst_bundle", lambda *a, **kw: bundle)
+    monkeypatch.setenv("MARKET_PREDICTOR_RUNTIME_DIR", str(tmp_path))
+    cache = tmp_path / "live_sec_submissions_2026-11-23.jsonl"
+    cache.write_text(json.dumps({"sid": ids[1], "cutoff_utc": "2026-11-23T21:00:00+00:00",
+                                 "s_rows": [], "b8": [], "bn8": []}) + "\n")
+    calls: list[str] = []
+    repaired = False
+
+    def response(client: Any, url: str) -> dict[str, Any]:
+        if url.endswith("submissions-001.json"):
+            return {"form": ["8-K"], "filingDate": ["2026-11-20"], "accessionNumber": ["abc"],
+                    "acceptanceDateTime": ["2026-11-20T12:00:00.000Z"], "items": ["2.02"],
+                    "primaryDocDescription": ["8-K"]}
+        cik = url.split("CIK")[1].split(".")[0]
+        sid = "cik:" + cik
+        calls.append(sid)
+        columns: dict[str, list[str]] = {k: [] for k in (
+            "form", "filingDate", "accessionNumber", "acceptanceDateTime", "items", "primaryDocDescription")}
+        if not repaired and sid == ids[1]:
+            missing = requests.Response()
+            missing.status_code = 404
+            raise RuntimeError("GET failed") from requests.HTTPError(response=missing)
+        if not repaired and sid == ids[2]:
+            columns["form"] = ["8-K"]  # Truncated response.
+        files = ([{"name": f"CIK{cik}-submissions-001.json", "filingCount": 1,
+                   "filingFrom": "2026-11-20", "filingTo": "2026-11-20"}] if sid == ids[3] else [])
+        return {"cik": cik, "name": "Issuer", "filings": {"recent": columns, "files": files}}
+
+    parse = sec_catalyst_model.extract_live_sec_batch_tables_for_cik
+
+    def parse_batch(payload: dict[str, Any], **kwargs: Any) -> Any:
+        if not repaired and kwargs["security_id"] == ids[3]:
+            raise ValueError("second extractor failed")
+        return parse(payload, **kwargs)
+
+    monkeypatch.setattr("market_predictor.sources.http.HttpClient.get_json", response)
+    monkeypatch.setattr(sec_catalyst_model, "extract_live_sec_batch_tables_for_cik", parse_batch)
+
+    def collect() -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+        return forward_record.collect_live_prospective_catalysts(panel, scores, settings, sec_model_bundle_dir=tmp_path)
+
+    for attempt in range(2):
+        calls.clear()
+        enriched, events, summary = collect()
+        assert set(calls) == (set(ids) if attempt == 0 else set(ids[1:4]))
+        missing = enriched.sec_query_status == "unqueried"
+        assert set(enriched.loc[missing, "security_id"]) == set(ids[1:4])
+        assert enriched.loc[~missing, "sec_query_status"].eq("queried_zero_filings").all()
+        assert events.empty and enriched.score_mid_small_bn_sec_xgb_10d.isna().all()
+        assert summary["source_errors"]["sec"] == 3 and not summary["sec_xgb_model"]["model_scored"]
+        assert enriched.sec_submissions_sha256.isna().equals(missing)
+        with pytest.raises(DataReadinessError, match="17/20.*cik:0000000002"):
+            forward_record._require_sec_peer_coverage(enriched, set(ids))
+        assert enriched.loc[missing, "sec_submissions_error"].tolist() == [
+            "load_submissions:http_404", "load_submissions:RuntimeError", "parse_batch_features:ValueError",
+        ]
+    repaired = True
+    calls.clear()
+    enriched, events, summary = collect()
+    assert set(calls) == set(ids[1:4])
+    assert summary["sec_xgb_model"]["model_scored"] and enriched.score_mid_small_bn_sec_xgb_10d.notna().all()
+    assert enriched.sec_submissions_sha256.str.fullmatch("[0-9a-f]{64}").all()
+    forward_record._require_sec_peer_coverage(enriched, set(ids))
+    substituted = enriched.copy()
+    substituted.loc[0, "security_id"] = ids[1]
+    with pytest.raises(DataReadinessError, match="19/20.*cik:0000000001"):
+        forward_record._require_sec_peer_coverage(substituted, set(ids))
+    assert events.security_id.tolist() == [ids[3]]
+    calls.clear()
+    cached, cached_events, _ = collect()
+    assert calls == []
+    pd.testing.assert_frame_equal(cached, enriched)
+    pd.testing.assert_frame_equal(cached_events, events)
+
+    # A cache with valid bytes for another cutoff, an edited issuer and a torn final append.
+    records = [json.loads(line) for line in cache.read_text().splitlines()]
+    for record in records:
+        if record["sid"] == ids[0]:
+            record["windows_utc"][-1] = "2026-11-20T21:00:00+00:00"
+            del record["cache_sha256"]
+            record["cache_sha256"] = json_sha256(record)
+        if record["sid"] == ids[3]:
+            record["s_rows"] = []
+    cache.write_text("".join(json.dumps(record) + "\n" for record in records) + '{"sid":')
+    restored, restored_events, _ = collect()
+    assert calls == [ids[0], ids[3]]
+    pd.testing.assert_frame_equal(restored, enriched)
+    pd.testing.assert_frame_equal(restored_events, events)
+
+
+def test_partial_sec_coverage_withholds_publication_until_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from market_predictor.config import Settings
+    from market_predictor.research_lane import forward_record
+
+    day = date(2026, 11, 25)
+    sessions = pd.bdate_range(end=day, periods=90).to_numpy().astype("datetime64[D]")
+    panel = replace(_make_panel(90, 6), sessions=sessions, development_end=day)
+    monkeypatch.setattr(forward_record, "_fetch_live_prospective_panel", lambda *a, **kw: panel)
+    monkeypatch.setenv("MARKET_PREDICTOR_RUNTIME_DIR", str(tmp_path / "runtime"))
+    repaired = False
+
+    def collect(panel: ResearchPanel, scores: pd.DataFrame, *args: Any, **kwargs: Any) -> Any:
+        enriched = scores.assign(sec_submissions_sha256="a" * 64)
+        if not repaired:
+            enriched.loc[0, "sec_submissions_sha256"] = None
+        return enriched, pd.DataFrame(), {}
+
+    monkeypatch.setattr(forward_record, "collect_live_prospective_catalysts", collect)
+
+    def record() -> dict[str, Any]:
+        return forward_record.record_forward_scores(
+            root=tmp_path, as_of_date=day, live_prospective=True, output_parent=Path("records"),
+            sec_model_bundle=tmp_path / "bundle", include_live_options=False, settings=Settings(_env_file=None),
+            clock_fn=lambda: datetime(2026, 11, 25, 22, tzinfo=UTC),
+        )
+
+    with pytest.raises(DataReadinessError, match="missing pinned SEC model bundle"):
+        record()
+    (tmp_path / "bundle").mkdir()
+    (tmp_path / "bundle" / "_manifest.json").write_text("{}")
+    with pytest.raises(DataReadinessError, match="5/6.*ticker:S000"):
+        record()
+    dest = tmp_path / "records" / str(day)
+    assert not dest.exists() and not (dest.parent / forward_record.FORWARD_LOG_NAME).exists()
+    repaired = True
+    record()
+    assert (dest / "_manifest.json").is_file()
+    assert pd.read_parquet(dest / "scores.parquet").sec_submissions_sha256.notna().sum() == 6
 
 
 def test_bundle_persistence_batch_live_parity_missingness_and_tamper_detection(tmp_path: Path) -> None:

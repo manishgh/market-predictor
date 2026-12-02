@@ -16,6 +16,7 @@ inside `[max(2026-07-09, close_utc - 30d), close_utc(as_of_date)]` from Finviz E
 from __future__ import annotations
 
 import csv
+import gc
 import hashlib
 import io
 import json
@@ -44,6 +45,7 @@ from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
+from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.research_lane import (
     benchmark_tilt,
     indicators,
@@ -84,9 +86,10 @@ from market_predictor.research_lane.prospective_contracts import (
 from market_predictor.research_lane.sec_filings import event_rows
 from market_predictor.research_lane.trial_log import git_identity
 from market_predictor.sources.alpaca import AlpacaSource
-from market_predictor.sources.sec import SecSource
+from market_predictor.sources.sec import SecSource, _descriptor_overlaps, _validated_descriptor, validated_submission_columns
 
 FORWARD_RECORD_DIRECTORY: Final = Path("data/research/research_lane/forward_records")
+PROSPECTIVE_RECORD_DIRECTORY: Final = Path("data/research/research_lane/forward_records_prospective")
 FORWARD_LOG_NAME: Final = "forward_log.jsonl"
 HISTORICAL_SEALED_END: Final = date(2026, 7, 8)
 POST_CLOSE_SETTLEMENT_ET: Final = time(16, 20)
@@ -190,6 +193,7 @@ def _fetch_live_prospective_panel(
     *,
     paths: EvidencePaths | None = None,
     root: Path | None = None,
+    observation_cutoff_utc: datetime | None = None,
     unseal_final_test_period: bool = False,
 ) -> live_cohort.DecisionDateMidSmallCohort:
     """Build the verified live `mid_small_ex_sp500` cohort via `EvidencePaths` & `roster_spans.parquet`."""
@@ -199,6 +203,7 @@ def _fetch_live_prospective_panel(
         resolved_paths,
         as_of_date=as_of_date,
         source_cutoff_utc=clk.source_cutoff_utc,
+        observation_cutoff_utc=observation_cutoff_utc,
         live_prospective=True,
         unseal_final_test_period=unseal_final_test_period,
         settings=settings,
@@ -352,6 +357,66 @@ def _extract_live_sec_catalysts_and_company(
     return out, company_name, comp_avail_iso
 
 
+def _load_sec_feature_submissions(sec: SecSource, cik: str, start: date, end: date) -> dict[str, Any]:
+    """Load complete, aligned input columns for both feature extractors, including overlapping archives."""
+    payload = sec.client.get_json(sec.submissions_url.format(cik=cik))
+    if not isinstance(payload, dict) or str(payload.get("cik", "")).zfill(10) != cik:
+        raise ValueError("SEC submissions issuer mismatch")
+    filings = payload.get("filings")
+    if not isinstance(filings, dict) or not isinstance(filings.get("files"), list):
+        raise ValueError("missing SEC submissions file index")
+    required = {"form", "filingDate", "accessionNumber", "acceptanceDateTime", "items"}
+    combined: dict[str, list[Any]] = {key: [] for key in (*sorted(required), "primaryDocDescription")}
+
+    def append_section(section: Any, name: str, count: int | None) -> None:
+        if not isinstance(section, dict):
+            raise ValueError(f"missing SEC filing arrays in {name}")
+        cols = validated_submission_columns(section, required, expected_count=count, source_name=name)
+        for form, accession, filing_date, accepted, items in zip(
+            cols["form"], cols["accessionNumber"], cols["filingDate"], cols["acceptanceDateTime"], cols["items"],
+            strict=True,
+        ):
+            if not (isinstance(form, str) and form.strip() and isinstance(accession, str) and accession.strip()):
+                raise ValueError(f"incomplete SEC filing identity in {name}")
+            date.fromisoformat(filing_date)
+            if accepted is not None and not isinstance(accepted, str):
+                raise ValueError(f"invalid SEC acceptance time in {name}")
+            if accepted:
+                if len(accepted) == 14 and accepted.isdigit():
+                    datetime.strptime(accepted, "%Y%m%d%H%M%S")
+                else:
+                    datetime.fromisoformat(accepted)
+            if not isinstance(items, (str, list)):
+                raise ValueError(f"invalid SEC filing items in {name}")
+            if isinstance(items, list) and not all(isinstance(item, str) for item in items):
+                raise ValueError(f"invalid SEC item code in {name}")
+        for key in required:
+            combined[key].extend(cols[key])
+        combined["primaryDocDescription"].extend(cols.get("primaryDocDescription", [""] * len(cols["form"])))
+
+    append_section(filings.get("recent"), cik, None)
+    for raw in filings["files"]:
+        descriptor = _validated_descriptor(raw)
+        if _descriptor_overlaps(descriptor, start, end):
+            name = str(descriptor["name"])
+            archive = sec.client.get_json(sec.historical_submission_url.format(name=name))
+            section = archive.get("filings", archive)
+            append_section(section.get("recent", section), name, cast(int, descriptor["filingCount"]))
+    return {"cik": cik, "name": payload.get("name"), "filings": {"recent": combined}}
+
+
+def _require_sec_peer_coverage(scores: pd.DataFrame, required: set[str]) -> None:
+    """Withhold the immutable SEC-model publication until every scored peer has a receipt."""
+    receipts = scores.get("sec_submissions_sha256", pd.Series(index=scores.index, dtype="string"))
+    verified = set(scores.loc[receipts.astype("string").str.fullmatch("[0-9a-f]{64}", na=False), "security_id"])
+    if verified != required or len(scores) != len(required):
+        raise DataReadinessError(
+            f"SEC submissions coverage {len(required & verified)}/{len(required)}; "
+            f"missing peers: {sorted(required - verified)[:10]}; unexpected peers: {sorted(verified - required)[:10]}; "
+            f"received {len(scores)} rows. Retry before prospective publication."
+        )
+
+
 def collect_live_prospective_catalysts(
     panel: ResearchPanel,
     scores_df: pd.DataFrame,
@@ -381,7 +446,6 @@ def collect_live_prospective_catalysts(
     sec_batch_start_utc = cutoff_utc - timedelta(days=sec_catalyst_model.LIVE_SEC_LOOKBACK_DAYS)
     if not unseal_final_test_period:
         window_start_utc = max(window_start_utc, datetime(2026, 7, 9, 0, 0, tzinfo=UTC))
-        sec_batch_start_utc = max(sec_batch_start_utc, datetime(2026, 7, 9, 0, 0, tzinfo=UTC))
 
     rank_col = (
         "score_beta_neutral_price_12"
@@ -407,7 +471,8 @@ def collect_live_prospective_catalysts(
     raw_events: list[dict[str, Any]] = []
     batch_8k_rows: list[dict[str, Any]] = []
     batch_non8k_rows: list[dict[str, Any]] = []
-    sec_queried_sids: set[str] = set()
+    verified_submissions: dict[str, str] = {}
+    submission_errors: dict[str, str] = {}
     company_meta: dict[str, tuple[str, str | None]] = {}
     source_errors: dict[str, int] = {"finviz": 0, "alpaca": 0, "sec": 0}
 
@@ -435,44 +500,103 @@ def collect_live_prospective_catalysts(
             except Exception:
                 source_errors["sec"] += 1
 
-        for sid_q in sec_target_sids:
-            tk = sid_to_tk.get(sid_q, _default_ticker_for_security_id(sid_q))
-            if sid_q.startswith("cik:"):
-                cik_10 = sid_q.removeprefix("cik:").zfill(10)
-                fallback_title = ""
-            else:
-                mapped = tk_to_cik_title.get(tk) or tk_to_cik_title.get(tk.replace(".", "-"))
-                if mapped is None:
-                    continue
-                cik_10, fallback_title = mapped
-            try:
-                sub = sec.client.get_json(sec.submissions_url.format(cik=cik_10))
-                if not isinstance(sub, dict):
-                    continue
-                sec_queried_sids.add(sid_q)
-                s_rows, comp_name, comp_avail = _extract_live_sec_catalysts_and_company(
-                    sub,
-                    ticker=tk,
-                    cik=cik_10,
-                    security_id=sid_q,
-                    fallback_company=fallback_title,
-                    window_start_utc=window_start_utc,
-                    cutoff_utc=cutoff_utc,
-                )
-                company_meta[tk] = (comp_name, comp_avail)
-                raw_events.extend(s_rows)
-                if loaded_sec_bundle is not None:
-                    b8, bn8 = sec_catalyst_model.extract_live_sec_batch_tables_for_cik(
-                        sub,
-                        security_id=sid_q,
-                        cik=cik_10,
-                        window_start_utc=sec_batch_start_utc,
-                        cutoff_utc=cutoff_utc,
-                    )
-                    batch_8k_rows.extend(b8)
-                    batch_non8k_rows.extend(bn8)
-            except Exception:
-                source_errors["sec"] += 1
+        rt_base = heavy_job_runtime_dir()
+        sec_cache_dir = rt_base if rt_base.is_absolute() else Path.cwd() / rt_base
+        sec_cache_dir.mkdir(parents=True, exist_ok=True)
+        sec_cache_path = sec_cache_dir / f"live_sec_submissions_{scored_day.isoformat()}.jsonl"
+        cached_sec_by_sid: dict[str, dict[str, Any]] = {}
+        cache_needs_newline = False
+        window_key = [window_start_utc.isoformat(), sec_batch_start_utc.isoformat(), cutoff_utc.isoformat()]
+        if loaded_sec_bundle is not None and sec_cache_path.is_file():
+            with sec_cache_path.open(encoding="utf-8") as cached:
+                for line in cached:
+                    cache_needs_newline = not line.endswith("\n")
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or record.get("windows_utc") != window_key:
+                        continue
+                    checksum = record.pop("cache_sha256", None)
+                    if checksum and checksum == json_sha256(record):
+                        cached_sec_by_sid[record["sid"]] = record
+
+        cache_handle = sec_cache_path.open("a", encoding="utf-8") if loaded_sec_bundle is not None else None
+        try:
+            for idx_sec, sid_q in enumerate(sec_target_sids):
+                tk = sid_to_tk.get(sid_q, _default_ticker_for_security_id(sid_q))
+                if sid_q.startswith("cik:"):
+                    cik_10 = sid_q.removeprefix("cik:").zfill(10)
+                    fallback_title = ""
+                else:
+                    mapped = tk_to_cik_title.get(tk) or tk_to_cik_title.get(tk.replace(".", "-"))
+                    if mapped is None:
+                        continue
+                    cik_10, fallback_title = mapped
+                hit = cached_sec_by_sid.pop(sid_q, None)
+                if hit is None or hit["cik"] != cik_10 or hit["ticker"] != tk:
+                    stage = "load_submissions"
+                    try:
+                        if loaded_sec_bundle is None:
+                            sub = sec.client.get_json(sec.submissions_url.format(cik=cik_10))
+                        else:
+                            sub = _load_sec_feature_submissions(sec, cik_10, sec_batch_start_utc.date(), scored_day)
+                        stage = "parse_live_events"
+                        s_rows, comp_name, comp_avail = _extract_live_sec_catalysts_and_company(
+                            sub, ticker=tk, cik=cik_10, security_id=sid_q, fallback_company=fallback_title,
+                            window_start_utc=window_start_utc, cutoff_utc=cutoff_utc,
+                        )
+                        b8: list[dict[str, Any]] = []
+                        bn8: list[dict[str, Any]] = []
+                        if loaded_sec_bundle is not None:
+                            stage = "parse_batch_features"
+                            b8, bn8 = sec_catalyst_model.extract_live_sec_batch_tables_for_cik(
+                                sub, security_id=sid_q, cik=cik_10, window_start_utc=sec_batch_start_utc,
+                                cutoff_utc=cutoff_utc,
+                            )
+                    except Exception as exc:
+                        source_errors["sec"] += 1
+                        cause = exc.__cause__ or exc
+                        detail = (
+                            f"http_{cause.response.status_code}"
+                            if isinstance(cause, requests.HTTPError) and cause.response is not None
+                            else type(exc).__name__
+                        )
+                        submission_errors[sid_q] = f"{stage}:{detail}"
+                        hit = None
+                    else:
+                        hit = {
+                            "sid": sid_q, "ticker": tk, "cik": cik_10, "windows_utc": window_key,
+                            "comp_name": comp_name, "comp_avail": comp_avail,
+                            "s_rows": s_rows, "b8": b8, "bn8": bn8,
+                        }
+                        if cache_handle is not None:
+                            hit["sec_submissions_sha256"] = json_sha256(sub)
+                            # Normalize parsed timestamps once so fresh and cached inputs are identical.
+                            encoded = json.loads(json.dumps(hit, default=str))
+                            encoded["cache_sha256"] = json_sha256(encoded)
+                            if cache_needs_newline:
+                                cache_handle.write("\n")
+                                cache_needs_newline = False
+                            cache_handle.write(json.dumps(encoded) + "\n")
+                            hit = encoded
+                        del sub
+                if hit is not None:
+                    if loaded_sec_bundle is not None:
+                        verified_submissions[sid_q] = hit["sec_submissions_sha256"]
+                    company_meta[tk] = (hit["comp_name"], hit["comp_avail"])
+                    raw_events.extend(hit["s_rows"])
+                    batch_8k_rows.extend(hit["b8"])
+                    batch_non8k_rows.extend(hit["bn8"])
+                if (idx_sec + 1) % 25 == 0:
+                    if cache_handle is not None:
+                        cache_handle.flush()
+                    gc.collect()
+                    release_unused_process_memory()
+                    guard("forward live SEC submissions capture")
+        finally:
+            if cache_handle is not None:
+                cache_handle.close()
 
     # 2. Finviz Elite per-ticker `news_export.ashx` (`v=3`) using `FINVIZ_ELITE_AUTH` / `FINVIZ_API_KEY`
     finviz_token = settings.finviz_elite_auth_value
@@ -557,16 +681,22 @@ def collect_live_prospective_catalysts(
                     page_token = n_page.next_page_token
                     if not page_token:
                         break
+                if page_token:
+                    source_errors["alpaca"] += 1  # The page cap left part of this query unobserved.
             except Exception:
                 source_errors["alpaca"] += 1
 
     enriched = scores_df.copy()
+    if loaded_sec_bundle is not None:
+        enriched["sec_submissions_sha256"] = enriched["security_id"].map(verified_submissions)
+        enriched["sec_submissions_error"] = enriched["security_id"].map(submission_errors)
     if not raw_events:
         for c_int in ("finviz_news_21d", "alpaca_news_21d", "sec_catalysts_21d", "classified_catalysts_21d"):
             enriched[c_int] = 0
         enriched["latest_catalyst_family"] = None
         enriched["latest_catalyst_rx_1d"] = None
         sec_model_rep_empty: dict[str, Any] = {"model_scored": False, "reason": "bundle_not_present"}
+        stage1_rep_empty: dict[str, Any] | None = None
         if loaded_sec_bundle is not None:
             df_8k_e = pd.DataFrame(batch_8k_rows, columns=[
                 "security_id", "sec_cik", "accession_number", "sec_form", "item_codes", "accepted_at_utc", "available_at_utc",
@@ -574,8 +704,12 @@ def collect_live_prospective_catalysts(
             df_n8_e = pd.DataFrame(batch_non8k_rows, columns=[
                 "security_id", "sec_cik", "accession_number", "sec_form", "catalyst_family", "available_at_utc",
             ])
-            if cohort_for_stage1 is not None and len(df_8k_e):
-                enriched, _ = _attach_stage1_equal_rank_24_baseline(
+            if cohort_for_stage1 is not None and (
+                len(df_8k_e)
+                or "score_equal_rank_24_beta_neutral" not in enriched.columns
+                or enriched["score_equal_rank_24_beta_neutral"].isna().all()
+            ):
+                enriched, stage1_rep_empty = _attach_stage1_equal_rank_24_baseline(
                     enriched, cohort_for_stage1, scored_day, extra_8k_events=df_8k_e,
                 )
             enriched, sec_model_rep_empty = sec_catalyst_model.predict_live_sec_catalyst_scores(
@@ -583,7 +717,7 @@ def collect_live_prospective_catalysts(
                 enriched,
                 all_8k_events=df_8k_e,
                 non8k_events=df_n8_e,
-                queried_security_ids=sec_queried_sids,
+                queried_security_ids=set(verified_submissions),
                 bundle=loaded_sec_bundle,
             )
         empty_cat = pd.DataFrame(columns=[
@@ -601,6 +735,7 @@ def collect_live_prospective_catalysts(
             "by_source_family": {},
             "by_classified_family": {},
             "sec_xgb_model": sec_model_rep_empty,
+            "stage1_baseline_report": stage1_rep_empty,
             "source_errors": source_errors,
         }
 
@@ -682,6 +817,7 @@ def collect_live_prospective_catalysts(
     enriched["latest_catalyst_rx_1d"] = [latest_rx.get(s) for s in sids]
 
     sec_model_rep: dict[str, Any] = {"model_scored": False, "reason": "bundle_not_present"}
+    stage1_rep_updated: dict[str, Any] | None = None
     if loaded_sec_bundle is not None:
         df_8k = (
             pd.DataFrame(batch_8k_rows).drop_duplicates(["security_id", "accession_number"])
@@ -697,8 +833,12 @@ def collect_live_prospective_catalysts(
                 "security_id", "sec_cik", "accession_number", "sec_form", "catalyst_family", "available_at_utc",
             ])
         )
-        if cohort_for_stage1 is not None and len(df_8k):
-            enriched, _ = _attach_stage1_equal_rank_24_baseline(
+        if cohort_for_stage1 is not None and (
+            len(df_8k)
+            or "score_equal_rank_24_beta_neutral" not in enriched.columns
+            or enriched["score_equal_rank_24_beta_neutral"].isna().all()
+        ):
+            enriched, stage1_rep_updated = _attach_stage1_equal_rank_24_baseline(
                 enriched, cohort_for_stage1, scored_day, extra_8k_events=df_8k,
             )
         enriched, sec_model_rep = sec_catalyst_model.predict_live_sec_catalyst_scores(
@@ -706,7 +846,7 @@ def collect_live_prospective_catalysts(
             enriched,
             all_8k_events=df_8k,
             non8k_events=df_n8,
-            queried_security_ids=sec_queried_sids,
+            queried_security_ids=set(verified_submissions),
             bundle=loaded_sec_bundle,
         )
 
@@ -731,6 +871,7 @@ def collect_live_prospective_catalysts(
         "by_source_family": dict(sorted(by_src.items())),
         "by_classified_family": dict(sorted(by_cfam.items())),
         "sec_xgb_model": sec_model_rep,
+        "stage1_baseline_report": stage1_rep_updated,
         "source_errors": source_errors,
     }
 
@@ -868,6 +1009,9 @@ def _attach_stage1_equal_rank_24_baseline(
     out["score_equal_rank_24_beta_neutral"] = [
         val_by_sid.get(str(s)) for s in out["security_id"].astype(str)
     ]
+    del mid_bn_eq24
+    gc.collect()
+    release_unused_process_memory()
     return out, stage1_rep
 
 
@@ -1133,8 +1277,9 @@ def record_forward_scores(
             return {**existing_pre, "status": "already_recorded"}
 
         session_clock = resolve_xnys_session_clock(resolved_date)
+        obs_now_utc = now_fn().astimezone(UTC)
         if effective_mode == "prospective":
-            _enforce_prospective_prediction_clock(resolved_date, now_fn())
+            _enforce_prospective_prediction_clock(resolved_date, obs_now_utc)
 
         cohort_data: live_cohort.DecisionDateMidSmallCohort | None = None
         if live_prospective:
@@ -1143,6 +1288,7 @@ def record_forward_scores(
                 cfg,
                 paths=paths,
                 root=root,
+                observation_cutoff_utc=obs_now_utc,
                 unseal_final_test_period=unseal_final_test_period,
             )
             if isinstance(live_loaded, live_cohort.DecisionDateMidSmallCohort):
@@ -1181,12 +1327,18 @@ def record_forward_scores(
                 return {**existing_post, "status": "already_recorded"}
             raise FileExistsError(f"forward score snapshot already exists for session {scored_session}: {dest_dir}")
 
+        bundle_abs = sec_model_bundle if sec_model_bundle.is_absolute() else paths.write(paths.identity(sec_model_bundle))
+        defer_stage1_to_live_sec = (
+            live_prospective and include_live_catalysts and (bundle_abs / "_manifest.json").is_file()
+        )
+        if live_prospective and include_live_catalysts and expected_sec_model_manifest_sha256 and not defer_stage1_to_live_sec:
+            raise DataReadinessError(f"missing pinned SEC model bundle for prospective publication: {bundle_abs}")
         stage1_baseline_report: dict[str, Any] = {
             "baseline_scored": False,
             "abstained": True,
             "reason": "missing_fundamental_cohort_inputs",
         }
-        if cohort_data is not None:
+        if cohort_data is not None and not defer_stage1_to_live_sec:
             scores_df, stage1_baseline_report = _attach_stage1_equal_rank_24_baseline(
                 scores_df, cohort_data, scored_day,
             )
@@ -1195,8 +1347,8 @@ def record_forward_scores(
 
         catalysts_df: pd.DataFrame | None = None
         catalyst_summary: dict[str, Any] | None = None
-        bundle_abs = sec_model_bundle if sec_model_bundle.is_absolute() else paths.write(paths.identity(sec_model_bundle))
         if live_prospective and include_live_catalysts:
+            required_sec_peers = set(scores_df["security_id"])
             scores_df, catalysts_df, catalyst_summary = collect_live_prospective_catalysts(
                 loaded_panel,
                 scores_df,
@@ -1207,6 +1359,10 @@ def record_forward_scores(
                 cohort_for_stage1=cohort_data,
                 unseal_final_test_period=unseal_final_test_period,
             )
+            if defer_stage1_to_live_sec:
+                _require_sec_peer_coverage(scores_df, required_sec_peers)
+            if isinstance(catalyst_summary, dict) and isinstance(catalyst_summary.get("stage1_baseline_report"), dict):
+                stage1_baseline_report = cast(dict[str, Any], catalyst_summary["stage1_baseline_report"])
         elif not live_prospective and cohort_data is not None and (bundle_abs / "_manifest.json").is_file():
             loaded_sec_bundle = sec_catalyst_model.verify_and_load_sec_catalyst_bundle(
                 bundle_abs,
@@ -1324,6 +1480,7 @@ __all__ = [
     "FROZEN_PROSPECTIVE_CANDIDATES",
     "HISTORICAL_SEALED_END",
     "POST_CLOSE_SETTLEMENT_ET",
+    "PROSPECTIVE_RECORD_DIRECTORY",
     "RECORD_FORWARD_COMMAND",
     "build_snapshot_decision_holdings",
     "collect_live_prospective_catalysts",

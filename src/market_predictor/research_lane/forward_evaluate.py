@@ -13,11 +13,12 @@ import math
 import os
 import shutil
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any, Final, cast
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -28,26 +29,32 @@ from market_predictor.core.errors import ArtifactIntegrityError
 from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
-from market_predictor.research_lane import benchmark_tilt, live_cohort
+from market_predictor.research_lane import benchmark_tilt, live_cohort, scoreboard
 from market_predictor.research_lane.forward_record import (
     FORWARD_RECORD_DIRECTORY,
     FROZEN_PROSPECTIVE_CANDIDATES,
     HISTORICAL_SEALED_END,
-    resolve_latest_completed_session,
 )
+from market_predictor.research_lane.free_backfill import _to_alpaca_symbol
 from market_predictor.research_lane.panel import MARKET_TIMEZONE, SealedPeriodError
 from market_predictor.research_lane.prospective_contracts import (
+    FROZEN_PROSPECTIVE_CANDIDATE_SPECS,
     ProspectiveCandidateSpec,
     audit_snapshot_admission,
     extract_snapshot_opra_regime,
+    get_xnys_calendar,
+    parse_utc_timestamp,
     resolve_xnys_session_clock,
 )
 from market_predictor.research_lane.trial_log import git_identity
+from market_predictor.research_lane.wider_universe import WIDER_UNIVERSE_DIRECTORY
 from market_predictor.sources.alpaca import AlpacaSource
 
 EVALUATE_FORWARD_COMMAND: Final = "evaluate-forward-research-scores"
 FORWARD_EVAL_DIRECTORY: Final = Path("data/research/research_lane/forward_evaluations")
 DEFAULT_EVAL_HORIZONS: Final[tuple[int, ...]] = (1, 2, 3, 5, 10, 21, 63)
+MIN_PROSPECTIVE_REBALANCES_BY_HORIZON: Final[dict[int, int]] = {10: 12, 21: 6}
+MIN_PROSPECTIVE_NEWEY_WEST_T_VS_SPY: Final = 2.0
 SIGNAL_COLUMNS: Final[tuple[str, ...]] = (
     "score_mid_small_bn_sec_xgb_opra_10d",
     "score_mid_small_bn_sec_xgb_10d",
@@ -89,6 +96,7 @@ def _fetch_post_holdout_bars(
     settings: Settings,
     *,
     unseal_final_test_period: bool = False,
+    cutoff_utc: datetime | None = None,
 ) -> pd.DataFrame:
     """Fetch `1Day` adjusted SIP `open`/`close` bars strictly inside `[start_day, end_day]` (`> 2026-07-08`)."""
     if (start_day <= HISTORICAL_SEALED_END or end_day <= HISTORICAL_SEALED_END) and not unseal_final_test_period:
@@ -102,7 +110,11 @@ def _fetch_post_holdout_bars(
     alpaca = AlpacaSource(settings)
     start_utc = datetime.combine(start_day, time(0, 0), tzinfo=UTC)
     end_utc = datetime.combine(end_day, time(23, 59, 59), tzinfo=UTC)
-    query_syms = ["SPY", *sorted(set(tickers) - {"SPY"})]
+    if cutoff_utc is not None:
+        end_utc = min(end_utc, cutoff_utc)
+    # Keep the roster spelling for joins and request the literal symbol traded on each session.
+    roster_symbol = {_to_alpaca_symbol(ticker): ticker for ticker in (*tickers, "SPY")}
+    query_syms = ["SPY", *sorted(roster_symbol.keys() - {"SPY"})]
     rows: list[dict[str, Any]] = []
 
     def _fetch_chunk(chunk: tuple[str, ...]) -> None:
@@ -112,7 +124,7 @@ def _fetch_post_holdout_bars(
         try:
             while True:
                 page = alpaca.fetch_bars_page(
-                    chunk, start_utc, end_utc, timeframe="1Day", page_token=token, asof=end_day, adjustment="all",
+                    chunk, start_utc, end_utc, timeframe="1Day", page_token=token, asof="-", adjustment="all",
                 )
                 for sym, blist in page.bars.items():
                     for b in blist:
@@ -123,7 +135,7 @@ def _fetch_post_holdout_bars(
                             raise SealedPeriodError(f"bar {b_day.isoformat()} leaked after as_of_date {end_day.isoformat()}")
                         if start_day <= b_day <= end_day:
                             rows.append({
-                                "ticker": str(sym).upper(),
+                                "ticker": roster_symbol[str(sym).upper()],
                                 "session": b_day.isoformat(),
                                 "open": float(b["o"]),
                                 "close": float(b["c"]),
@@ -152,7 +164,7 @@ def _fetch_post_holdout_bars(
 def _score_single_signal_cohort(
     sig_vals: np.ndarray,
     ret_vals: np.ndarray,
-    spy_ret: float,
+    spy_ret: float | None,
     *,
     security_ids: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
@@ -189,7 +201,7 @@ def _score_single_signal_cohort(
         net_f = float(gross_f - ROUND_TRIP_COST_20BPS)
         top_gross: float | None = gross_f
         top_net_20bps: float | None = net_f
-        top_minus_spy: float | None = float(net_f - spy_ret)
+        top_minus_spy = float(net_f - spy_ret) if spy_ret is not None else None
         top_minus_ew: float | None = (
             float(net_f - ew_gross) if ew_gross is not None else None
         )
@@ -240,7 +252,7 @@ def _render_forward_eval_markdown(doc: dict[str, Any]) -> str:
         "# Prospective Forward Research Score & OPRA Option Maturation Report",
         "",
         f"- **Evaluation mode:** `{doc['evaluation_mode']}`",
-        f"- **Evaluated through completed session:** `{doc['evaluated_as_of_date']}`",
+        f"- **XNYS evaluation cutoff (UTC):** `{doc['evaluation_cutoff_utc']}`",
         f"- **Sealed holdout (`2024-05-29..2026-07-08`) untouched:** `{doc['sealed_holdout_untouched']}`",
         f"- **Snapshots discovered:** `{doc['snapshots_total']}` (`{', '.join(doc['snapshot_dates'])}`)",
         f"- **Snapshots recorded after intended entry (`rejected`):** `{len(doc['snapshots_recorded_after_entry_dates'])}` "
@@ -265,19 +277,21 @@ def _render_forward_eval_markdown(doc: dict[str, Any]) -> str:
         "",
         "## Section A: Snapshot & Horizon Maturation Matrix",
         "",
-        "| Snapshot `t` | Horizon `h` | Status | Entry `t+1` | Exit `t+h` | Remaining Sessions | Known Outcomes / Scored | `SPY` Return |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Snapshot `t` | Horizon `h` | Status | Entry `t+1` | Exit `t+h` | Remaining Sessions | "
+        "Known Outcomes / Scored | `SPY` Return | Missing SPY leg |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for row in doc["maturation_schedule"]:
         known_str = (
             f"{row['known_outcomes']} / {row['eligible_scored']}"
-            if row["status"] == "matured"
+            if row["status"] in ("matured", "matured_incomplete_benchmark")
             else f"- / {row['eligible_scored']}"
         )
+        missing = ", ".join(f"{leg} {day}" for leg, day in row.get("missing_spy_legs", {}).items())
         lines.append(
             f"| {row['snapshot_date']} | {row['horizon_sessions']}d | {row['status']} | "
             f"{row['entry_session'] or '-'} | {row['exit_session'] or '-'} | "
-            f"{row['sessions_remaining']} | {known_str} | {_pct(row['spy_return'])} |"
+            f"{row['sessions_remaining']} | {known_str} | {_pct(row['spy_return'])} | {missing or '-'} |"
         )
 
     lines += [
@@ -327,10 +341,11 @@ def _render_forward_eval_markdown(doc: dict[str, Any]) -> str:
         lines.append("| *(no persisted candidate rebalances)* | - | - | - | - | - | - | - |")
     else:
         for r_item in doc["candidate_rebalance_schedule"]:
+            missing = ", ".join(f"{leg} {day}" for leg, day in r_item.get("missing_spy_legs", {}).items())
             lines.append(
                 f"| {r_item['snapshot_date']} | {r_item['candidate_id']} | {r_item['horizon_sessions']}d | "
                 f"{r_item['status']} | {r_item['entry_session'] or '-'} | {r_item['exit_session'] or '-'} | "
-                f"{r_item['sessions_remaining_to_exit_open']} | {r_item['abstain_reason'] or '-'} |"
+                f"{r_item['sessions_remaining_to_exit_open']} | {missing or r_item['abstain_reason'] or '-'} |"
             )
 
     if doc["candidate_abstentions_and_rejections"]:
@@ -374,13 +389,37 @@ def _render_forward_eval_markdown(doc: dict[str, Any]) -> str:
                 f"| {item['snapshot_date']} | {item['horizon_sessions']}d | {item['opra_backwardation']} | "
                 f"{veto_txt} | {shock_txt} |"
             )
+
+    gate = doc.get("prospective_promotion_gate")
+    if isinstance(gate, dict):
+        lines += [
+            "",
+            "## Section E: Prospective Promotion Readiness Gate vs. `SPY` (API `V1` Governance)",
+            "",
+            f"- **Promotion ready (`API V1`):** `{gate['promotion_ready']}` (`api_v1_actionable = {gate['api_v1_actionable']}`)",
+            f"- **Candidates passing quantitative prospective criteria:** `{len(gate['quantitatively_passing_candidates'])}` "
+            f"(`{', '.join(gate['quantitatively_passing_candidates']) or 'none'}`)",
+            "",
+            "| Candidate | H | Matured / Min Req | Pending | Complete | Compounded Net | "
+            "Compounded `SPY` | NW `t` vs `SPY` | Quant Pass | Blocking Reasons |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for c_id, c_gate in gate["by_candidate"].items():
+            reasons_txt = "; ".join(c_gate["blocking_reasons"]) if c_gate["blocking_reasons"] else "none"
+            lines.append(
+                f"| {c_id} | {c_gate['horizon_sessions']}d | "
+                f"{c_gate['matured_complete_rebalances']} / {c_gate['min_required_rebalances']} | "
+                f"{c_gate['pending_rebalances']} | {c_gate['portfolio_complete']} | "
+                f"{_pct(c_gate['compounded_net_20bps'])} | {_pct(c_gate['compounded_spy_return'])} | "
+                f"{_num(c_gate['newey_west_t_vs_spy'], 2)} | {c_gate['quantitative_criteria_passed']} | {reasons_txt} |"
+            )
     lines.append("")
     return "\n".join(lines)
 
 
 @dataclass(frozen=True, slots=True)
 class _OutcomeBarLookup:
-    """Session-indexed `open`/`close` bar lookup by canonical `security_id` (falling back to `ticker`)."""
+    """Resolve each price leg using the replay panel identity or the ticker owned on its session."""
 
     sessions: list[str]
     sess_to_idx: dict[str, int]
@@ -390,36 +429,80 @@ class _OutcomeBarLookup:
     close_by_sid: dict[str, np.ndarray]
     open_by_tk: dict[str, np.ndarray]
     close_by_tk: dict[str, np.ndarray]
+    last_open_idx: int
+    last_close_idx: int
+    ticker_by_session: list[dict[str, str]] = field(default_factory=list)
 
-    def open_close_at(self, security_id: str, ticker: str, row_idx: int) -> tuple[float, float]:
-        if security_id == "benchmark:SPY" or ticker == "SPY":
+    def session_at(self, idx: int) -> str:
+        if idx < len(self.sessions):
+            return self.sessions[idx]
+        day = get_xnys_calendar().session_offset(pd.Timestamp(self.sessions[-1]), idx - len(self.sessions) + 1)
+        return str(day.date())
+
+    def missing_spy_legs(self, entry: int, exit_idx: int, *, exit_at_close: bool = False) -> dict[str, str]:
+        """Report only required benchmark prices already due at the evaluation cutoff."""
+        missing = {}
+        if entry <= self.last_open_idx and not (np.isfinite(self.spy_open[entry]) and self.spy_open[entry] > 0):
+            missing["entry_open"] = self.sessions[entry]
+        prices, last_due = (self.spy_close, self.last_close_idx) if exit_at_close else (self.spy_open, self.last_open_idx)
+        if exit_idx <= last_due and not (np.isfinite(prices[exit_idx]) and prices[exit_idx] > 0):
+            missing["exit_close" if exit_at_close else "exit_open"] = self.sessions[exit_idx]
+        return missing
+
+    def ticker_at(self, security_id: str, row_idx: int) -> str | None:
+        if security_id == "benchmark:SPY":
+            return "SPY"
+        if security_id.startswith("ticker:"):
+            return security_id[7:].upper()
+        return self.ticker_by_session[row_idx].get(security_id) if self.ticker_by_session else None
+
+    def open_close_at(self, security_id: str, row_idx: int) -> tuple[float, float]:
+        if security_id == "benchmark:SPY":
             return float(self.spy_open[row_idx]), float(self.spy_close[row_idx])
         if security_id in self.open_by_sid:
             return float(self.open_by_sid[security_id][row_idx]), float(self.close_by_sid[security_id][row_idx])
-        tk_up = ticker.upper().strip()
-        if tk_up and tk_up in self.open_by_tk:
-            return float(self.open_by_tk[tk_up][row_idx]), float(self.close_by_tk[tk_up][row_idx])
+        ticker = self.ticker_at(security_id, row_idx)
+        if ticker and ticker in self.open_by_tk:
+            return float(self.open_by_tk[ticker][row_idx]), float(self.close_by_tk[ticker][row_idx])
         return np.nan, np.nan
+
+
+def _unique_session_tickers(spans: pd.DataFrame, sessions: list[str]) -> list[dict[str, str]]:
+    """Both issuer and ticker must identify a single pair on the pricing date."""
+    dated = []
+    for session in sessions:
+        day = date.fromisoformat(session)
+        active = spans.loc[(spans["valid_from"] <= day) & (spans["valid_to"] >= day), ["cik", "ticker"]].drop_duplicates()
+        unique = active.loc[~active["cik"].duplicated(False) & ~active["ticker"].duplicated(False)]
+        dated.append(dict(zip("cik:" + unique["cik"], unique["ticker"], strict=True)))
+    return dated
 
 
 def _resolve_outcome_bars(
     *,
     paths: EvidencePaths,
-    all_tickers: tuple[str, ...],
+    security_ids: set[str],
     earliest_snap: date,
     eval_day: date,
     cfg: Settings,
+    cutoff_utc: datetime,
     allow_retrospective_replay: bool,
     unseal_final_test_period: bool,
 ) -> _OutcomeBarLookup:
+    calendar = get_xnys_calendar()
+    labels = calendar.sessions_in_range(pd.Timestamp(earliest_snap), pd.Timestamp(eval_day))
+    sessions = labels.strftime("%Y-%m-%d").tolist()
+    indices = {day: idx for idx, day in enumerate(sessions)}
+    last_open = int(calendar.opens.loc[labels].searchsorted(cutoff_utc, side="right")) - 1
+    last_close = int(calendar.closes.loc[labels].searchsorted(cutoff_utc, side="right")) - 1
     wider_dir_exists = (paths.data_root / "research/research_lane/wider_us_universe").is_dir() or (
         paths.project_root / "data/research/research_lane/wider_us_universe"
     ).is_dir()
     if allow_retrospective_replay and eval_day <= HISTORICAL_SEALED_END and wider_dir_exists:
-        eval_clk = resolve_xnys_session_clock(eval_day)
+        eval_clk = resolve_xnys_session_clock(labels[-1].date())
         coh = live_cohort.load_decision_date_mid_small_cohort(
             paths,
-            as_of_date=eval_day,
+            as_of_date=eval_clk.as_of_date,
             source_cutoff_utc=eval_clk.source_cutoff_utc,
             live_prospective=False,
             unseal_final_test_period=unseal_final_test_period,
@@ -428,43 +511,60 @@ def _resolve_outcome_bars(
         p = coh.panel
         s_row = int(np.searchsorted(p.sessions, np.datetime64(earliest_snap.isoformat(), "D"), side="left"))
         sess_list = [str(s) for s in p.sessions[s_row:]]
-        open_sid = {sid: p.open[s_row:, idx].astype(np.float64) for idx, sid in enumerate(p.security_ids)}
-        close_sid = {sid: p.close[s_row:, idx].astype(np.float64) for idx, sid in enumerate(p.security_ids)}
+        # A missing panel row leaves a hole at its exchange date.
+        def align(values: np.ndarray) -> pd.DataFrame:
+            return pd.DataFrame(values[s_row:], index=sess_list).reindex(sessions)
+
+        opens, closes = align(p.open), align(p.close)
         return _OutcomeBarLookup(
-            sessions=sess_list,
-            sess_to_idx={s: i for i, s in enumerate(sess_list)},
-            spy_open=p.spy_open[s_row:].astype(np.float64),
-            spy_close=p.spy_close[s_row:].astype(np.float64),
-            open_by_sid=open_sid,
-            close_by_sid=close_sid,
+            sessions=sessions,
+            sess_to_idx=indices,
+            last_open_idx=last_open,
+            last_close_idx=last_close,
+            spy_open=align(p.spy_open)[0].to_numpy(dtype=np.float64),
+            spy_close=align(p.spy_close)[0].to_numpy(dtype=np.float64),
+            open_by_sid={sid: opens[idx].to_numpy(dtype=np.float64) for idx, sid in enumerate(p.security_ids)},
+            close_by_sid={sid: closes[idx].to_numpy(dtype=np.float64) for idx, sid in enumerate(p.security_ids)},
             open_by_tk={},
             close_by_tk={},
         )
 
+    ciks = {sid[4:] for sid in security_ids if sid.startswith("cik:")}
+    tickers = {sid[7:].upper() for sid in security_ids if sid.startswith("ticker:")}
+    spans = pd.DataFrame(columns=["cik", "ticker", "valid_from", "valid_to"])
+    if ciks and paths.write(WIDER_UNIVERSE_DIRECTORY / "roster_spans.parquet").is_file():
+        _, _, roster = live_cohort._resolve_roster_parquet(
+            paths, as_of_date=eval_day, observation_cutoff_utc=cutoff_utc,
+        )
+        window = roster.loc[(roster["valid_from"] <= eval_day) & (roster["valid_to"] >= earliest_snap)]
+        symbols = set(window.loc[window["cik"].isin(ciks), "ticker"])
+        tickers.update(symbols)
+        # Include competing owners even when they never appeared in a snapshot.
+        spans = window.loc[window["ticker"].isin(symbols)]
     bars_df = _fetch_post_holdout_bars(
-        all_tickers,
+        tuple(sorted(tickers)),
         earliest_snap,
         eval_day,
         cfg,
         unseal_final_test_period=unseal_final_test_period,
+        cutoff_utc=cutoff_utc,
     )
-    spy_bars = bars_df.loc[bars_df["ticker"] == "SPY"].sort_values("session").reset_index(drop=True)
-    sessions = spy_bars["session"].astype(str).tolist()
-    spy_open = spy_bars["open"].to_numpy(dtype=np.float64)
-    spy_close = spy_bars["close"].to_numpy(dtype=np.float64)
-    open_piv = bars_df.pivot(index="session", columns="ticker", values="open").reindex(sessions) if len(bars_df) else pd.DataFrame()
-    close_piv = bars_df.pivot(index="session", columns="ticker", values="close").reindex(sessions) if len(bars_df) else pd.DataFrame()
+    open_piv = bars_df.pivot(index="session", columns="ticker", values="open").reindex(sessions)
+    close_piv = bars_df.pivot(index="session", columns="ticker", values="close").reindex(sessions)
     open_tk = {str(col).upper(): open_piv[col].to_numpy(dtype=np.float64) for col in open_piv.columns}
     close_tk = {str(col).upper(): close_piv[col].to_numpy(dtype=np.float64) for col in close_piv.columns}
     return _OutcomeBarLookup(
         sessions=sessions,
-        sess_to_idx={s: idx for idx, s in enumerate(sessions)},
-        spy_open=spy_open,
-        spy_close=spy_close,
+        sess_to_idx=indices,
+        last_open_idx=last_open,
+        last_close_idx=last_close,
+        spy_open=open_tk.get("SPY", np.full(len(sessions), np.nan)),
+        spy_close=close_tk.get("SPY", np.full(len(sessions), np.nan)),
         open_by_sid={},
         close_by_sid={},
         open_by_tk=open_tk,
         close_by_tk=close_tk,
+        ticker_by_session=_unique_session_tickers(spans, sessions),
     )
 
 
@@ -493,10 +593,14 @@ def _evaluate_persisted_candidates(
                 "reason": "snapshot manifest contains no frozen_prospective_candidates",
             })
             continue
+        seen_ids: set[str] = set()
         for raw_c in raw_cands:
             if not isinstance(raw_c, Mapping):
                 continue
             cid_guess = str(raw_c.get("candidate_id") or "<unnamed>")
+            if cid_guess in seen_ids:
+                continue
+            seen_ids.add(cid_guess)
             h_guess = raw_c.get("horizon_sessions")
             try:
                 spec = ProspectiveCandidateSpec.from_mapping(raw_c)
@@ -507,6 +611,17 @@ def _evaluate_persisted_candidates(
                     "horizon_sessions": h_guess,
                     "status": "incomplete_candidate_definition",
                     "reason": str(exc),
+                })
+                continue
+            admission = aud["candidate_admissions"].get(spec.candidate_id)
+            if admission is None or admission["admitted"] is not True:
+                reasons = ["candidate_admission_missing"] if admission is None else admission["rejection_reasons"]
+                abstentions_and_rejections.append({
+                    "snapshot_date": s_iso,
+                    "candidate_id": spec.candidate_id,
+                    "horizon_sessions": spec.horizon_sessions,
+                    "status": "candidate_admission_rejected",
+                    "reason": ", ".join(reasons),
                 })
                 continue
             records_by_cand.setdefault(spec.candidate_id, []).append((snap_day, s_df, h_df, m_dict, aud, spec))
@@ -534,12 +649,12 @@ def _evaluate_persisted_candidates(
                     "candidate_spec_sha256": spec.candidate_spec_sha256,
                     "horizon_sessions": h,
                     "execution_interval": "open[t+1]->open[t+h+1]",
-                    "status": "snapshot_not_in_spy_calendar",
+                    "status": "snapshot_not_in_xnys_calendar",
                     "entry_session": aud["next_tradable_session"],
                     "exit_session": None,
                     "sessions_remaining_to_exit_open": h + 1,
                     "selected_equities": 0,
-                    "abstain_reason": "snapshot_not_in_spy_calendar",
+                    "abstain_reason": "snapshot_not_in_xnys_calendar",
                 })
                 continue
 
@@ -648,32 +763,20 @@ def _evaluate_persisted_candidates(
                 prev_r_idx = r_idx
                 continue
 
-            if entry_idx >= len(sessions):
+            if exit_idx > bars.last_open_idx:
+                missing = bars.missing_spy_legs(entry_idx, exit_idx)
+                status = "pending_entry_bar" if entry_idx > bars.last_open_idx else "pending_maturation"
                 rebalance_schedule.append({
                     "snapshot_date": s_iso,
                     "candidate_id": cand_id,
                     "candidate_spec_sha256": spec0.candidate_spec_sha256,
                     "horizon_sessions": h,
                     "execution_interval": "open[t+1]->open[t+h+1]",
-                    "status": "pending_entry_bar",
-                    "entry_session": aud["next_tradable_session"],
-                    "exit_session": None,
-                    "sessions_remaining_to_exit_open": exit_idx - (len(sessions) - 1),
-                    "selected_equities": eq_cnt,
-                    "abstain_reason": node_abs_reason,
-                })
-                continue
-            if exit_idx >= len(sessions):
-                rebalance_schedule.append({
-                    "snapshot_date": s_iso,
-                    "candidate_id": cand_id,
-                    "candidate_spec_sha256": spec0.candidate_spec_sha256,
-                    "horizon_sessions": h,
-                    "execution_interval": "open[t+1]->open[t+h+1]",
-                    "status": "pending_maturation",
-                    "entry_session": sessions[entry_idx],
-                    "exit_session": None,
-                    "sessions_remaining_to_exit_open": exit_idx - (len(sessions) - 1),
+                    "status": "incomplete_benchmark" if missing else status,
+                    "missing_spy_legs": missing,
+                    "entry_session": bars.session_at(entry_idx),
+                    "exit_session": bars.session_at(exit_idx),
+                    "sessions_remaining_to_exit_open": exit_idx - bars.last_open_idx,
                     "selected_equities": eq_cnt,
                     "abstain_reason": node_abs_reason,
                 })
@@ -690,14 +793,10 @@ def _evaluate_persisted_candidates(
             continue
 
         # Build canonical asset index (`[satellite_equities..., benchmark:SPY]`) across matured chain
-        tk_by_sid: dict[str, str] = {}
-        for _, _, cand_h, _, _, is_abs in matured_chain:
-            if is_abs or cand_h is None:
-                continue
-            eq_rows = cand_h.loc[cand_h["asset_role"].astype(str) == "satellite_equity"]
-            for _, hr in eq_rows.iterrows():
-                tk_by_sid[str(hr["security_id"])] = str(hr["ticker"] or "").upper().strip()
-        eq_sids = sorted(tk_by_sid.keys())
+        eq_sids = sorted({
+            str(sid) for _, _, holdings, _, _, _ in active_matured if holdings is not None
+            for sid in holdings.loc[holdings["asset_role"] == "satellite_equity", "security_id"]
+        })
         eq_col_of = {sid: idx for idx, sid in enumerate(eq_sids)}
         n_eq = len(eq_sids)
         k_len = len(matured_chain)
@@ -708,24 +807,39 @@ def _evaluate_persisted_candidates(
         spy_open_rets = np.full(k_len, np.nan, dtype=np.float64)
         is_regime_spy_shift = np.zeros(k_len, dtype=bool)
 
+        unresolved_legs: list[list[dict[str, str]]] = [[] for _ in matured_chain]
+        holding_prices: list[dict[str, Any]] = [{} for _ in matured_chain]
         for k, (r_idx, m_day, cand_h, _, _, is_abs) in enumerate(matured_chain):
             if is_abs or cand_h is None or m_day is None:
                 continue
             entry_idx = r_idx + 1
             exit_idx = r_idx + h + 1
-            spy_in, _ = bars.open_close_at("benchmark:SPY", "SPY", entry_idx)
-            spy_out, _ = bars.open_close_at("benchmark:SPY", "SPY", exit_idx)
+            spy_in, _ = bars.open_close_at("benchmark:SPY", entry_idx)
+            spy_out, _ = bars.open_close_at("benchmark:SPY", exit_idx)
             if np.isfinite(spy_in) and spy_in > 0.0 and np.isfinite(spy_out) and spy_out > 0.0:
                 spy_ret_k = float(spy_out / spy_in - 1.0)
                 spy_open_rets[k] = spy_ret_k
                 asset_returns[k, n_eq] = spy_ret_k
 
-            for j, sid in enumerate(eq_sids):
-                o_in, _ = bars.open_close_at(sid, tk_by_sid[sid], entry_idx)
-                o_out, _ = bars.open_close_at(sid, tk_by_sid[sid], exit_idx)
+            eq_rows = cand_h.loc[cand_h["asset_role"] == "satellite_equity"]
+            for sid in eq_rows["security_id"].astype(str):
+                j = eq_col_of[sid]
+                o_in, _ = bars.open_close_at(sid, entry_idx)
+                o_out, _ = bars.open_close_at(sid, exit_idx)
                 in_ok = bool(np.isfinite(o_in) and o_in > 0.0)
                 out_ok = bool(np.isfinite(o_out) and o_out > 0.0)
                 eq_tradable[k, j] = in_ok
+                if sid not in bars.open_by_sid:
+                    entry_ticker = bars.ticker_at(sid, entry_idx)
+                    exit_ticker = bars.ticker_at(sid, exit_idx)
+                    holding_prices[k][sid] = {
+                        "entry_ticker": entry_ticker, "entry_open": o_in if in_ok else None,
+                        "exit_ticker": exit_ticker, "exit_open": o_out if out_ok else None,
+                    }
+                    if entry_ticker is None:
+                        unresolved_legs[k].append({"security_id": sid, "leg": "entry", "session": sessions[entry_idx]})
+                    if exit_ticker is None and (in_ok or entry_ticker is None):
+                        unresolved_legs[k].append({"security_id": sid, "leg": "exit", "session": sessions[exit_idx]})
                 if in_ok and out_ok:
                     asset_returns[k, j] = float(o_out / o_in - 1.0)
 
@@ -734,7 +848,6 @@ def _evaluate_persisted_candidates(
                 is_regime_spy_shift[k] = True
             else:
                 row_u = np.zeros(max(1, n_eq), dtype=np.float64)
-                eq_rows = cand_h.loc[cand_h["asset_role"].astype(str) == "satellite_equity"]
                 for _, hr in eq_rows.iterrows():
                     sid_h = str(hr["security_id"])
                     if sid_h in eq_col_of:
@@ -746,7 +859,7 @@ def _evaluate_persisted_candidates(
         eq_w_filled = benchmark_tilt._apply_open_fills(eq_w_dec, eq_tradable)
         w_joint = np.full((k_len, n_eq + 1), np.nan, dtype=np.float64)
         for k in range(k_len):
-            if not np.isfinite(spy_open_rets[k]):
+            if not np.isfinite(spy_open_rets[k]) or any(x["leg"] == "entry" for x in unresolved_legs[k]):
                 continue
             if is_regime_spy_shift[k]:
                 w_joint[k, :] = 0.0
@@ -781,6 +894,7 @@ def _evaluate_persisted_candidates(
             spy_k = float(spy_open_rets[k]) if np.isfinite(spy_open_rets[k]) else None
             excess_k = float(net_k - spy_k) if (net_k is not None and spy_k is not None) else None
             period_complete = gross_k is not None
+            missing = bars.missing_spy_legs(entry_idx, exit_idx)
 
             filled_map: dict[str, float] = {}
             drifted_map: dict[str, float] = {}
@@ -809,7 +923,10 @@ def _evaluate_persisted_candidates(
                 "candidate_spec_sha256": spec0.candidate_spec_sha256,
                 "horizon_sessions": h,
                 "execution_interval": "open[t+1]->open[t+h+1]",
-                "status": "matured_complete" if period_complete else "matured_incomplete_exit",
+                "missing_spy_legs": missing,
+                "status": ("matured_complete" if period_complete else
+                           "matured_incomplete_benchmark" if missing else
+                           "matured_incomplete_identity" if unresolved_legs[k] else "matured_incomplete_exit"),
                 "entry_session": sessions[entry_idx],
                 "exit_session": sessions[exit_idx],
                 "sessions_remaining_to_exit_open": 0,
@@ -823,10 +940,13 @@ def _evaluate_persisted_candidates(
                 "exit_session": sessions[exit_idx],
                 "execution_interval": "open[t+1]->open[t+h+1]",
                 "period_complete": period_complete,
+                "missing_spy_legs": missing,
                 "opra_regime": "not_applicable" if spec0.regime_rule == "none" else opra_reg,
                 "opra_backwardation": None if spec0.regime_rule == "none" else opra_back,
                 "selected_equities": eq_cnt,
                 "filled_holdings": filled_map,
+                "holding_prices": holding_prices[k],
+                "unresolved_identity_legs": unresolved_legs[k],
                 "drifted_end_weights": drifted_map,
                 "one_way_turnover": tau_k,
                 "steady_one_way_turnover": steady_k,
@@ -852,6 +972,12 @@ def _evaluate_persisted_candidates(
         comp_gross = float(np.prod(1.0 + np.asarray(gross_vec)) - 1.0) if (all_complete and gross_vec) else None
         comp_net = float(np.prod(1.0 + np.asarray(net_vec)) - 1.0) if (all_complete and net_vec) else None
         comp_spy = float(np.prod(1.0 + np.asarray(spy_vec)) - 1.0) if (all_complete and spy_vec) else None
+        nw_t_raw = (
+            scoreboard.newey_west(np.asarray(net_vec, dtype=np.float64) - np.asarray(spy_vec, dtype=np.float64), lag=2)["t"]
+            if (all_complete and len(net_vec) >= 2)
+            else None
+        )
+        nw_t_vs_spy = float(nw_t_raw) if isinstance(nw_t_raw, int | float) and math.isfinite(float(nw_t_raw)) else None
 
         pooled_candidates.setdefault(str(h), {})[cand_id] = {
             "candidate_id": cand_id,
@@ -870,6 +996,7 @@ def _evaluate_persisted_candidates(
             "compounded_net_excess_vs_spy": (
                 float(comp_net - comp_spy) if (comp_net is not None and comp_spy is not None) else None
             ),
+            "newey_west_t_vs_spy": nw_t_vs_spy,
             "mean_one_way_turnover": float(np.mean(tau_vec)) if tau_vec else None,
             "mean_steady_one_way_turnover": float(np.mean(steady_vec)) if steady_vec else None,
             "mean_portfolio_gross": float(np.mean(gross_vec)) if all_complete and gross_vec else None,
@@ -883,6 +1010,109 @@ def _evaluate_persisted_candidates(
         }
 
     return pooled_candidates, rebalance_schedule, abstentions_and_rejections
+
+
+def _evaluate_prospective_promotion_gate(
+    pooled_candidates: Mapping[str, Mapping[str, Any]],
+    candidate_rebalance_schedule: list[dict[str, Any]],
+    *,
+    evaluation_mode: str,
+) -> dict[str, Any]:
+    """Evaluate quantitative prospective outperformance vs. `SPY` and API `V1` governance readiness."""
+    by_candidate: dict[str, dict[str, Any]] = {}
+    quant_passing: list[str] = []
+
+    for spec in FROZEN_PROSPECTIVE_CANDIDATE_SPECS:
+        cid = spec.candidate_id
+        h = spec.horizon_sessions
+        min_req = MIN_PROSPECTIVE_REBALANCES_BY_HORIZON.get(h, 12)
+        agg = pooled_candidates.get(str(h), {}).get(cid)
+
+        sched_rows = [r for r in candidate_rebalance_schedule if r.get("candidate_id") == cid]
+        pending_cnt = sum(1 for r in sched_rows if r.get("status") in ("pending_entry_bar", "pending_maturation"))
+        matured_complete_cnt = int(agg["complete_matured_dates"]) if isinstance(agg, Mapping) else 0
+        matured_total_cnt = int(agg["matured_dates"]) if isinstance(agg, Mapping) else 0
+        incomplete_cnt = matured_total_cnt - matured_complete_cnt
+        port_complete = bool(agg["portfolio_complete"]) if isinstance(agg, Mapping) else False
+        comp_net = (
+            float(agg["compounded_net_20bps"])
+            if isinstance(agg, Mapping) and agg.get("compounded_net_20bps") is not None
+            else None
+        )
+        comp_spy = (
+            float(agg["compounded_spy_return"])
+            if isinstance(agg, Mapping) and agg.get("compounded_spy_return") is not None
+            else None
+        )
+        nw_t = (
+            float(agg["newey_west_t_vs_spy"])
+            if isinstance(agg, Mapping) and agg.get("newey_west_t_vs_spy") is not None
+            else None
+        )
+
+        quant_blockers: list[str] = []
+        if evaluation_mode != "prospective":
+            quant_blockers.append("diagnostic retrospective_replay mode cannot authorize prospective promotion")
+        if matured_complete_cnt < min_req:
+            quant_blockers.append(
+                f"insufficient matured prospective rebalances ({matured_complete_cnt} complete vs {min_req} required "
+                f"for {h}-session horizon; {pending_cnt} pending future market sessions)"
+            )
+        if any(row.get("status") == "incomplete_benchmark" for row in sched_rows):
+            quant_blockers.append("a scheduled rebalance is missing its past SPY entry open")
+        if matured_total_cnt > 0 and not port_complete:
+            quant_blockers.append(
+                f"{incomplete_cnt} matured rebalance(s) have unresolved holding or benchmark prices (portfolio_complete is False)"
+            )
+        if comp_net is None or comp_spy is None or comp_net <= comp_spy:
+            quant_blockers.append(
+                "compounded net return after 20 bps one-way cost has not exceeded compounded SPY return"
+            )
+        if nw_t is None or nw_t < MIN_PROSPECTIVE_NEWEY_WEST_T_VS_SPY:
+            nw_lbl = "n/a" if nw_t is None else f"{nw_t:+.2f}"
+            quant_blockers.append(
+                f"Newey-West t-statistic of excess net return vs SPY ({nw_lbl}) is below "
+                f"{MIN_PROSPECTIVE_NEWEY_WEST_T_VS_SPY:.1f}"
+            )
+
+        quant_ok = len(quant_blockers) == 0
+        if quant_ok:
+            quant_passing.append(cid)
+
+        governance_blockers = [
+            "research-lane candidate remains research_only until document-proven holding accounting (AGENTS.md section 4.3) "
+            "and explicit user API V1 migration approval complete",
+        ]
+        by_candidate[cid] = {
+            "candidate_id": cid,
+            "candidate_spec_sha256": spec.candidate_spec_sha256,
+            "horizon_sessions": h,
+            "min_required_rebalances": min_req,
+            "min_required_newey_west_t_vs_spy": MIN_PROSPECTIVE_NEWEY_WEST_T_VS_SPY,
+            "matured_rebalances": matured_total_cnt,
+            "matured_complete_rebalances": matured_complete_cnt,
+            "matured_incomplete_rebalances": incomplete_cnt,
+            "pending_rebalances": pending_cnt,
+            "portfolio_complete": port_complete,
+            "compounded_net_20bps": comp_net,
+            "compounded_spy_return": comp_spy,
+            "compounded_net_excess_vs_spy": (
+                float(comp_net - comp_spy) if (comp_net is not None and comp_spy is not None) else None
+            ),
+            "newey_west_t_vs_spy": nw_t,
+            "quantitative_criteria_passed": quant_ok,
+            "promotion_ready": False,
+            "api_v1_actionable": False,
+            "blocking_reasons": [*quant_blockers, *governance_blockers],
+        }
+
+    return {
+        "evaluation_mode": evaluation_mode,
+        "promotion_ready": False,
+        "api_v1_actionable": False,
+        "quantitatively_passing_candidates": quant_passing,
+        "by_candidate": by_candidate,
+    }
 
 
 def evaluate_forward_scores(
@@ -910,11 +1140,11 @@ def evaluate_forward_scores(
     with heavy_job_lease(EVALUATE_FORWARD_COMMAND, runtime_dir=runtime if runtime.is_absolute() else root / runtime):
         guard("forward evaluator start")
         cfg = settings or get_settings()
-        eval_day = (
-            resolve_latest_completed_session(cfg, unseal_final_test_period=unseal_final_test_period)
-            if as_of_date is None
-            else as_of_date
-        )
+        cutoff_utc = datetime.now(UTC)
+        market_tz = ZoneInfo(MARKET_TIMEZONE)
+        if as_of_date is not None:
+            cutoff_utc = min(cutoff_utc, datetime.combine(as_of_date, time.max, market_tz).astimezone(UTC))
+        eval_day = cutoff_utc.astimezone(market_tz).date()
         if eval_day <= HISTORICAL_SEALED_END and not unseal_final_test_period:
             raise SealedPeriodError(f"resolved eval_day {eval_day.isoformat()} <= {HISTORICAL_SEALED_END.isoformat()}")
 
@@ -935,8 +1165,13 @@ def evaluate_forward_scores(
                     )
                 if snap_day > eval_day:
                     continue
-                s_df = cast(Any, pq).read_table(scores_pq, use_threads=False).to_pandas()
                 m_dict = cast(dict[str, Any], json.loads(manifest_js.read_text(encoding="utf-8")))
+                if allow_retrospective_replay and m_dict.get("record_mode") != "retrospective_replay":
+                    continue
+                published = parse_utc_timestamp(m_dict.get("published_at_utc") or m_dict.get("recorded_at_utc"))
+                if not allow_retrospective_replay and published is not None and published > cutoff_utc:
+                    continue
+                s_df = cast(Any, pq).read_table(scores_pq, use_threads=False).to_pandas()
                 audit = audit_snapshot_admission(
                     child,
                     s_df,
@@ -952,7 +1187,8 @@ def evaluate_forward_scores(
                 snapshots.append((snap_day, s_df, h_df, m_dict, audit))
 
         if not snapshots:
-            raise ValueError(f"no prospective forward snapshots found <= {eval_day.isoformat()} in {records_abs}")
+            mode = "retrospective replay" if allow_retrospective_replay else "prospective forward"
+            raise ValueError(f"no {mode} snapshots found <= {eval_day.isoformat()} in {records_abs}")
 
         clock_admitted_snapshots = [
             (d, s_df, h_df, m_dict, aud)
@@ -963,26 +1199,19 @@ def evaluate_forward_scores(
             )
         ]
 
-        all_tickers: set[str] = set()
-        for _, s_df, h_df, _, _ in clock_admitted_snapshots:
-            if "ticker" in s_df.columns:
-                for tk_val in s_df["ticker"].dropna().astype(str):
-                    if tk_val.strip():
-                        all_tickers.add(tk_val.upper().strip())
-            else:
-                for sid in s_df["security_id"].astype(str):
-                    all_tickers.add(sid.split(":", 1)[1] if ":" in sid else sid)
-            if h_df is not None and "ticker" in h_df.columns:
-                for tk_h in h_df["ticker"].dropna().astype(str):
-                    if tk_h.strip() and tk_h.strip() != "SPY":
-                        all_tickers.add(tk_h.upper().strip())
+        security_ids: set[str] = set()
+        for _, scores, holdings, _, _ in clock_admitted_snapshots:
+            security_ids.update(scores["security_id"].dropna().astype(str))
+            if holdings is not None:
+                security_ids.update(holdings["security_id"].dropna().astype(str))
 
         earliest_snap = min(d for d, _, _, _, _ in snapshots)
         bars = (
             _resolve_outcome_bars(
                 paths=paths,
-                all_tickers=tuple(sorted(all_tickers)),
+                security_ids=security_ids,
                 earliest_snap=earliest_snap,
+                cutoff_utc=cutoff_utc,
                 eval_day=eval_day,
                 cfg=cfg,
                 allow_retrospective_replay=allow_retrospective_replay,
@@ -991,6 +1220,8 @@ def evaluate_forward_scores(
             if clock_admitted_snapshots
             else _OutcomeBarLookup(
                 sessions=[],
+                last_open_idx=-1,
+                last_close_idx=-1,
                 sess_to_idx={},
                 spy_open=np.empty(0, dtype=np.float64),
                 spy_close=np.empty(0, dtype=np.float64),
@@ -1040,7 +1271,7 @@ def evaluate_forward_scores(
                     maturation_schedule.append({
                         "snapshot_date": s_iso,
                         "horizon_sessions": h,
-                        "status": "snapshot_not_in_spy_calendar",
+                        "status": "snapshot_not_in_xnys_calendar",
                         "entry_session": None,
                         "exit_session": None,
                         "sessions_remaining": h,
@@ -1053,10 +1284,6 @@ def evaluate_forward_scores(
             t_idx = sess_to_idx[s_iso]
             entry_idx = t_idx + 1
             sids_row = tuple(s_df["security_id"].astype(str).tolist())
-            if "ticker" in s_df.columns:
-                tks = [str(t).upper().strip() for t in s_df["ticker"].fillna("").astype(str)]
-            else:
-                tks = [sid.split(":", 1)[1] if ":" in sid else sid for sid in sids_row]
             opt_sum = m_dict.get("options_summary") or {}
             has_opra = bool(opt_sum.get("opra_enabled"))
             opra_regime, opra_obs_kind = extract_snapshot_opra_regime(m_dict)
@@ -1066,45 +1293,38 @@ def evaluate_forward_scores(
 
             for h in horizons:
                 exit_idx = t_idx + h
-                if entry_idx >= len(sessions):
+                missing = bars.missing_spy_legs(entry_idx, exit_idx, exit_at_close=True)
+                if exit_idx > bars.last_close_idx:
+                    status = "pending_entry_bar" if entry_idx > bars.last_open_idx else "pending_maturation"
+                    if missing:
+                        status = "incomplete_benchmark"
                     maturation_schedule.append({
                         "snapshot_date": s_iso,
                         "horizon_sessions": h,
-                        "status": "pending_entry_bar",
-                        "entry_session": None,
-                        "exit_session": None,
-                        "sessions_remaining": exit_idx - (len(sessions) - 1),
-                        "eligible_scored": eligible_cnt,
-                        "known_outcomes": 0,
-                        "spy_return": None,
-                    })
-                    continue
-                if exit_idx >= len(sessions):
-                    maturation_schedule.append({
-                        "snapshot_date": s_iso,
-                        "horizon_sessions": h,
-                        "status": "pending_maturation",
-                        "entry_session": sessions[entry_idx],
-                        "exit_session": None,
-                        "sessions_remaining": exit_idx - (len(sessions) - 1),
+                        "status": status,
+                        "missing_spy_legs": missing,
+                        "entry_session": bars.session_at(entry_idx),
+                        "exit_session": bars.session_at(exit_idx),
+                        "sessions_remaining": max(0, exit_idx - bars.last_close_idx),
                         "eligible_scored": eligible_cnt,
                         "known_outcomes": 0,
                         "spy_return": None,
                     })
                     continue
 
-                spy_r = float(spy_close[exit_idx] / spy_open[entry_idx] - 1.0)
-                rets = np.empty(len(tks), dtype=np.float64)
-                for i_tk, (sid_i, tk_i) in enumerate(zip(sids_row, tks, strict=False)):
-                    o_v, _ = bars.open_close_at(sid_i, tk_i, entry_idx)
-                    _, c_v = bars.open_close_at(sid_i, tk_i, exit_idx)
+                spy_r = None if missing else float(spy_close[exit_idx] / spy_open[entry_idx] - 1.0)
+                rets = np.empty(len(sids_row), dtype=np.float64)
+                for i_tk, sid_i in enumerate(sids_row):
+                    o_v, _ = bars.open_close_at(sid_i, entry_idx)
+                    _, c_v = bars.open_close_at(sid_i, exit_idx)
                     rets[i_tk] = (c_v / o_v - 1.0) if (np.isfinite(o_v) and o_v > 0.0 and np.isfinite(c_v)) else np.nan
 
                 known_n = int(np.isfinite(rets).sum())
                 maturation_schedule.append({
                     "snapshot_date": s_iso,
                     "horizon_sessions": h,
-                    "status": "matured",
+                    "status": "matured_incomplete_benchmark" if missing else "matured",
+                    "missing_spy_legs": missing,
                     "entry_session": sessions[entry_idx],
                     "exit_session": sessions[exit_idx],
                     "sessions_remaining": 0,
@@ -1141,11 +1361,11 @@ def evaluate_forward_scores(
                         "opra_backwardation": is_backw,
                         "vetoed_count": int(veto_mask.sum()),
                         "vetoed_mean_excess_vs_spy": (
-                            float(np.mean(rets[veto_mask] - spy_r)) if int(veto_mask.sum()) > 0 else None
+                            float(np.mean(rets[veto_mask] - spy_r)) if spy_r is not None and veto_mask.any() else None
                         ),
                         "shock_gt_straddle_count": int(shock_mask.sum()),
                         "shock_gt_straddle_mean_excess_vs_spy": (
-                            float(np.mean(rets[shock_mask] - spy_r)) if int(shock_mask.sum()) > 0 else None
+                            float(np.mean(rets[shock_mask] - spy_r)) if spy_r is not None and shock_mask.any() else None
                         ),
                     })
 
@@ -1155,6 +1375,7 @@ def evaluate_forward_scores(
             for sig_name, items in per_cell_signals[h].items():
                 ic_vals = [float(x["observed_subset_rank_ic"]) for x in items if x["observed_subset_rank_ic"] is not None]
                 all_top10_ok = all(bool(x["top10_complete"]) for x in items)
+                all_spy_ok = all(x["spy_return"] is not None for x in items)
                 all_ew_ok = all(x["top10_net_minus_ew"] is not None for x in items)
                 pooled_signals[str(h)][sig_name] = {
                     "matured_dates": len(items),
@@ -1167,9 +1388,9 @@ def evaluate_forward_scores(
                     "mean_top10_net_20bps": (
                         float(np.mean([float(x["top10_net_20bps_return"]) for x in items])) if all_top10_ok else None
                     ),
-                    "mean_spy_return": float(np.mean([float(x["spy_return"]) for x in items])),
+                    "mean_spy_return": float(np.mean([float(x["spy_return"]) for x in items])) if all_spy_ok else None,
                     "mean_top10_net_minus_spy": (
-                        float(np.mean([float(x["top10_net_minus_spy"]) for x in items])) if all_top10_ok else None
+                        float(np.mean([float(x["top10_net_minus_spy"]) for x in items])) if all_top10_ok and all_spy_ok else None
                     ),
                     "mean_top10_net_minus_ew": (
                         float(np.mean([float(x["top10_net_minus_ew"]) for x in items])) if (all_top10_ok and all_ew_ok) else None
@@ -1195,10 +1416,19 @@ def evaluate_forward_scores(
         before_entry_dates = [a["snapshot_date"] for a in admission_audits if bool(a["published_before_entry"])]
         sec_qualified_dates = [a["snapshot_date"] for a in admission_audits if bool(a["qualifies_for_persisted_sec_model"])]
 
+        eval_mode_str = "retrospective_replay" if allow_retrospective_replay else "prospective"
+        promotion_gate = _evaluate_prospective_promotion_gate(
+            pooled_candidates,
+            candidate_rebalance_schedule,
+            evaluation_mode=eval_mode_str,
+        )
+
         doc = _json_safe({
-            "evaluation_mode": "retrospective_replay" if allow_retrospective_replay else "prospective",
+            "evaluation_mode": eval_mode_str,
             "evaluated_at_utc": datetime.now(UTC).isoformat(),
             "evaluated_as_of_date": eval_day.isoformat(),
+            "evaluation_cutoff_utc": cutoff_utc.isoformat(),
+            "session_calendar": "XNYS",
             "sealed_holdout_window": "2024-05-29..2026-07-08",
             "sealed_holdout_untouched": not unseal_final_test_period,
             "current_reference_candidates": list(FROZEN_PROSPECTIVE_CANDIDATES),
@@ -1209,6 +1439,9 @@ def evaluate_forward_scores(
             "snapshots_qualifying_for_persisted_sec_model_dates": sec_qualified_dates,
             "snapshot_admission_audit": admission_audits,
             "matured_snapshot_horizon_pairs": sum(1 for r in maturation_schedule if r["status"] == "matured"),
+            "incomplete_snapshot_horizon_pairs": sum(
+                r["status"] in ("incomplete_benchmark", "matured_incomplete_benchmark") for r in maturation_schedule
+            ),
             "pending_snapshot_horizon_pairs": sum(
                 1 for r in maturation_schedule if r["status"] in ("pending_entry_bar", "pending_maturation")
             ),
@@ -1220,6 +1453,7 @@ def evaluate_forward_scores(
             "pooled_candidates_by_horizon": pooled_candidates,
             "candidate_rebalance_schedule": candidate_rebalance_schedule,
             "candidate_abstentions_and_rejections": candidate_abstentions_and_rejections,
+            "prospective_promotion_gate": promotion_gate,
             "opra_diagnostics": opra_diagnostics,
             "code": git_identity(root),
             "label_notice": (
@@ -1244,6 +1478,7 @@ def evaluate_forward_scores(
         "snapshots_qualifying_for_persisted_sec_model_dates": sec_qualified_dates,
         "matured_pairs": doc["matured_snapshot_horizon_pairs"],
         "pending_pairs": doc["pending_snapshot_horizon_pairs"],
+        "incomplete_pairs": doc["incomplete_snapshot_horizon_pairs"],
         "rejected_pairs": doc["rejected_snapshot_horizon_pairs"],
         "matured_candidate_rebalances": sum(
             1 for r in candidate_rebalance_schedule if str(r["status"]).startswith("matured_")
@@ -1252,6 +1487,8 @@ def evaluate_forward_scores(
             1 for r in candidate_rebalance_schedule if r["status"] in ("pending_entry_bar", "pending_maturation")
         ),
         "candidate_abstentions_or_incomplete": len(candidate_abstentions_and_rejections),
+        "prospective_promotion_ready": bool(promotion_gate["promotion_ready"]),
+        "quantitatively_passing_candidates": list(promotion_gate["quantitatively_passing_candidates"]),
     }
 
 
@@ -1259,5 +1496,7 @@ __all__ = [
     "DEFAULT_EVAL_HORIZONS",
     "EVALUATE_FORWARD_COMMAND",
     "FORWARD_EVAL_DIRECTORY",
+    "MIN_PROSPECTIVE_NEWEY_WEST_T_VS_SPY",
+    "MIN_PROSPECTIVE_REBALANCES_BY_HORIZON",
     "evaluate_forward_scores",
 ]

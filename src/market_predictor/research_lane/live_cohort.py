@@ -11,20 +11,33 @@ membership or SEC roster span coverage ends before `as_of_date` or was observed 
 """
 from __future__ import annotations
 
+import gc
 import json
+import shutil
+import time as time_mod
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, cast
+from uuid import uuid4
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
+from market_predictor.canonical.audits import CanonicalAuditReport, audit_universe_memberships
+from market_predictor.canonical.store import write_canonical_artifact
 from market_predictor.config import Settings, get_settings
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.core.runtime_memory import guard
+from market_predictor.evidence.hashing import json_sha256
+from market_predictor.evidence.io import read_json_object
 from market_predictor.evidence.paths import EvidencePaths
+from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
+from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.research_lane import beta_neutral, sealed_holdout, wider_universe
 from market_predictor.research_lane.company_facts import (
     COMPANY_FACTS_DIRECTORY,
@@ -47,8 +60,13 @@ from market_predictor.research_lane.panel import (
     ResearchPanel,
     SealedPeriodError,
     check_development_end,
+    file_sha256,
 )
-from market_predictor.research_lane.prospective_contracts import parse_utc_timestamp
+from market_predictor.research_lane.prospective_contracts import (
+    latest_settled_xnys_session,
+    parse_utc_timestamp,
+    resolve_xnys_session_clock,
+)
 from market_predictor.research_lane.sec_filings import FILINGS_DIRECTORY, FILINGS_FILE
 from market_predictor.research_lane.wider_universe import (
     TOP_LIQUID_COUNT,
@@ -56,9 +74,40 @@ from market_predictor.research_lane.wider_universe import (
     compute_pit_liquidity_eligibility,
 )
 from market_predictor.sources.alpaca import AlpacaSource
+from market_predictor.sources.http import HttpClient
+from market_predictor.sources.sec import SecSource
+from market_predictor.sources.spglobal import observed_membership_collection as observed_source
+from market_predictor.universe.sp500 import observed_membership_authority as oma
+from market_predictor.universe.sp500.membership_authority import verify_membership_namespace_extension
+from market_predictor.universe.sp500.membership_history import (
+    SECTOR_BENCHMARKS,
+    IndexChange,
+    IndexChangeSource,
+    parse_sp500_changes,
+)
+from market_predictor.universe.sp500.observed_membership_authority import (
+    ObservedMembershipConfig,
+    collect_observed_sp500_membership_authority,
+)
 
 CANONICAL_INDEX_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership")
 OBSERVED_INDEX_MEMBERSHIP_REL: Final = Path("data/raw/index_membership")
+LIVE_COHORT_AUTHORITIES_REL: Final = Path("data/research/research_lane/live_cohort_authorities")
+LIVE_ROSTER_PARQUET_NAME: Final = "live_roster_spans.parquet"
+REFRESH_LIVE_AUTHORITIES_COMMAND: Final = "refresh-live-research-authorities"
+SEC_COMPANY_TICKERS_URL: Final = "https://www.sec.gov/files/company_tickers.json"
+# Independently observed November 29. This pins issuer identity, not tradability
+# or any price. Every use requires fresh positive provider evidence.
+SUPPLEMENTAL_OWNER_ASSETS: Final = {
+    ("0001124804", "MDRX"): {
+        "id": "8df729b2-2345-460d-809c-59f6c7980c17",
+        "name": "VERADIGM INC COM",
+        "issuer_name": "Veradigm Inc.",
+    },
+}
+DEFAULT_SP500_BASE_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260815_v2")
+DEFAULT_SP500_CLOSED_ARCHIVE_REL: Final = Path("data/raw/index_membership/spglobal_official_20180414_20260815_v2")
+DEFAULT_SP500_CLOSED_EVENTS_REL: Final = Path("data/canonical/index_membership/spglobal_events_20180414_20260815_v3")
 
 
 @dataclass(frozen=True)
@@ -81,10 +130,12 @@ def _resolve_roster_parquet(
     paths: EvidencePaths,
     *,
     as_of_date: date,
+    observation_cutoff_utc: datetime | None = None,
     wider_rel: Path = WIDER_UNIVERSE_DIRECTORY,
     ext_rel: Path = sealed_holdout.SEALED_EXTENSION_DIR,
+    live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
 ) -> tuple[Path, str, pd.DataFrame]:
-    """Load `roster_spans.parquet` (or `extended_roster_spans.parquet` when covering `> 2024-05-28`) via `EvidencePaths`."""
+    """Select the dated base, sealed extension or verified live roster available at the observation cutoff."""
     wider_dir = paths.directory(wider_rel)
     base_roster_pq = wider_dir / "roster_spans.parquet"
     if not base_roster_pq.is_file():
@@ -103,6 +154,31 @@ def _resolve_roster_parquet(
                 chosen_label = (ext_rel / "extended_roster_spans.parquet").as_posix()
         except Exception:
             pass
+
+    if as_of_date > sealed_holdout.SEALED_HOLDOUT_END:
+        live_dir = paths.write(live_auth_rel)
+        current = live_dir / "_manifest.json"
+        manifests = [current] if current.is_file() else []
+        manifests.extend((live_dir / "roster_history").glob("*.json"))
+        best: tuple[date, datetime] | None = None
+        for manifest in manifests:
+            record = read_json_object(manifest, "live roster manifest")
+            if record.get("status") != "complete" or not record.get("name_change_page_sha256"):
+                continue  # Legacy pages were never verified through their terminal token.
+            observed = parse_utc_timestamp(record.get("observed_at_utc"))
+            if observed is None:
+                raise DataReadinessError(f"missing roster observation timestamp in {manifest}")
+            if observation_cutoff_utc is not None and observed > observation_cutoff_utc:
+                continue
+            covered = date.fromisoformat(record["covered_through"])
+            rank = (min(covered, as_of_date), observed)
+            if best is None or rank > best:
+                best = rank
+                name = record["live_roster_parquet"]
+                chosen_pq = paths.read_child(live_auth_rel, name)
+                if file_sha256(chosen_pq) != record["live_roster_sha256"]:
+                    raise DataReadinessError(f"roster digest mismatch in {manifest}")
+                chosen_label = (live_auth_rel / name).as_posix()
 
     df = cast(Any, pq).read_table(chosen_pq, use_threads=False).to_pandas()
     if df.empty:
@@ -128,6 +204,7 @@ def _inspect_latest_post_panel_sp500_membership(
     for rel_parent, date_key in (
         (CANONICAL_INDEX_MEMBERSHIP_REL, "cutoff_date"),
         (OBSERVED_INDEX_MEMBERSHIP_REL, "effective_horizon_date"),
+        (LIVE_COHORT_AUTHORITIES_REL / "sp500_observed", "effective_horizon_date"),
     ):
         try:
             abs_parent = paths.directory(rel_parent)
@@ -169,14 +246,33 @@ def _inspect_latest_post_panel_sp500_membership(
     return best_date, best_label, best_dir, later_post_cutoff_obs
 
 
+def _effective_observation_cutoff_utc(
+    as_of_date: date,
+    source_cutoff_utc: datetime,
+    *,
+    live_prospective: bool,
+    observation_cutoff_utc: datetime | None = None,
+) -> datetime:
+    """Resolve the causal observation deadline (`source_cutoff_utc` for replay; `< next_tradable_open_utc` for live)."""
+    if not live_prospective:
+        return source_cutoff_utc
+    pre_entry_limit = resolve_xnys_session_clock(as_of_date).next_tradable_open_utc - timedelta(microseconds=1)
+    if observation_cutoff_utc is not None:
+        return min(observation_cutoff_utc.astimezone(UTC), pre_entry_limit)
+    return max(source_cutoff_utc, pre_entry_limit)
+
+
 def verify_mid_small_cohort_authorities(
     paths: EvidencePaths,
     *,
     as_of_date: date,
     source_cutoff_utc: datetime,
+    observation_cutoff_utc: datetime | None = None,
+    live_prospective: bool = False,
     panel_rel: Path = PANEL_DIRECTORY,
     wider_rel: Path = WIDER_UNIVERSE_DIRECTORY,
     ext_rel: Path = sealed_holdout.SEALED_EXTENSION_DIR,
+    live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
     unseal_final_test_period: bool = False,
 ) -> tuple[pd.DataFrame, Path | None, dict[str, Any]]:
     """Verify that both S&P 500 membership and SEC roster spans causally cover `as_of_date`."""
@@ -188,8 +284,19 @@ def verify_mid_small_cohort_authorities(
     if not sectors_path.is_file():
         raise DataReadinessError(f"missing wider cik_sectors.json sector authority: {sectors_path}")
 
+    obs_cutoff_utc = _effective_observation_cutoff_utc(
+        as_of_date,
+        source_cutoff_utc,
+        live_prospective=live_prospective,
+        observation_cutoff_utc=observation_cutoff_utc,
+    )
     _, roster_label, roster_df = _resolve_roster_parquet(
-        paths, as_of_date=as_of_date, wider_rel=wider_rel, ext_rel=ext_rel,
+        paths,
+        as_of_date=as_of_date,
+        observation_cutoff_utc=obs_cutoff_utc,
+        wider_rel=wider_rel,
+        ext_rel=ext_rel,
+        live_auth_rel=live_auth_rel,
     )
     roster_max_to: date = max(roster_df["valid_to"])
 
@@ -217,7 +324,7 @@ def verify_mid_small_cohort_authorities(
             )
     else:
         ext_cov_day, ext_label, ext_mem_dir, post_cutoff_obs = _inspect_latest_post_panel_sp500_membership(
-            paths, source_cutoff_utc=source_cutoff_utc,
+            paths, source_cutoff_utc=obs_cutoff_utc,
         )
         if ext_cov_day is not None and ext_cov_day > sp500_covered_through:
             sp500_covered_through = ext_cov_day
@@ -226,7 +333,7 @@ def verify_mid_small_cohort_authorities(
 
         if sp500_covered_through < as_of_date:
             post_note = (
-                f" (a snapshot observed at {post_cutoff_obs.isoformat()} after cutoff {source_cutoff_utc.isoformat()} "
+                f" (a snapshot observed at {post_cutoff_obs.isoformat()} after cutoff {obs_cutoff_utc.isoformat()} "
                 "was rightly excluded to prevent lookahead)"
                 if post_cutoff_obs is not None
                 else ""
@@ -251,6 +358,7 @@ def verify_mid_small_cohort_authorities(
     return roster_df, post_panel_mem_dir, {
         "as_of_date": as_of_date.isoformat(),
         "source_cutoff_utc": source_cutoff_utc.isoformat(),
+        "observation_cutoff_utc": obs_cutoff_utc.isoformat(),
         "roster_authority": roster_label,
         "roster_covered_through": roster_max_to.isoformat(),
         "sp500_membership_authority": sp500_authority_label,
@@ -286,10 +394,12 @@ def load_decision_date_mid_small_cohort(
     *,
     as_of_date: date,
     source_cutoff_utc: datetime,
+    observation_cutoff_utc: datetime | None = None,
     panel_rel: Path = PANEL_DIRECTORY,
     sp500_backfill_rel: Path = BACKFILL_DIRECTORY,
     wider_rel: Path = WIDER_UNIVERSE_DIRECTORY,
     ext_rel: Path = sealed_holdout.SEALED_EXTENSION_DIR,
+    live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
     live_prospective: bool = False,
     unseal_final_test_period: bool = False,
     settings: Settings | None = None,
@@ -307,13 +417,24 @@ def load_decision_date_mid_small_cohort(
         paths,
         as_of_date=as_of_date,
         source_cutoff_utc=source_cutoff_utc,
+        observation_cutoff_utc=observation_cutoff_utc,
+        live_prospective=live_prospective,
         panel_rel=panel_rel,
         wider_rel=wider_rel,
         ext_rel=ext_rel,
+        live_auth_rel=live_auth_rel,
         unseal_final_test_period=unseal_final_test_period,
     )
     wider_dir = paths.directory(wider_rel)
     cutoff_ts = pd.Timestamp(source_cutoff_utc).tz_convert("UTC")
+    obs_cutoff_ts = pd.Timestamp(
+        _effective_observation_cutoff_utc(
+            as_of_date,
+            source_cutoff_utc,
+            live_prospective=live_prospective,
+            observation_cutoff_utc=observation_cutoff_utc,
+        )
+    ).tz_convert("UTC")
 
     if as_of_date <= DEFAULT_DEVELOPMENT_END:
         wdata = wider_universe.load_wider_universe_data(
@@ -388,42 +509,41 @@ def load_decision_date_mid_small_cohort(
             authority_report=auth_report,
         )
 
-    # Live post-2026-07-08 path (reached ONLY when both extended roster spans and causal S&P 500 membership cover `as_of_date`)
+    # Live post-2026-07-08 path: trailing `450` calendar days (`>= 253` trading sessions) serve solely as
+    # causal warm-up history (`AGENTS.md` Â§3.10) for scoring the single post-holdout decision row `as_of_date`.
     cfg = settings or get_settings()
     alpaca = AlpacaSource(cfg)
     selected_ciks = tuple(
         sorted(json.loads((wider_dir / "selected_ciks.json").read_text(encoding="utf-8"))["selected_ciks"])
     )
     cik_sectors: dict[str, str] = json.loads((wider_dir / "cik_sectors.json").read_text(encoding="utf-8"))
-    start_day = as_of_date - timedelta(days=430)
-    if not unseal_final_test_period:
-        start_day = max(start_day, sealed_holdout.SEALED_HOLDOUT_END + timedelta(days=1))
+    start_day = as_of_date - timedelta(days=450)
 
     sub_rost = roster_df.loc[
         roster_df["cik"].isin(selected_ciks) & (roster_df["valid_to"] >= start_day)
     ].copy()
-    need_syms = sorted(set(sub_rost["ticker"].astype(str)) | {"SPY", "QQQ"})
-    adj_df = _fetch_alpaca_daily_batch(
-        alpaca,
-        need_syms,
-        start_day,
-        as_of_date,
-        adjustment="all",
-        asof_day=as_of_date,
-        unseal_final_test_period=True,
-    )
-    raw_df = _fetch_alpaca_daily_batch(
-        alpaca,
-        [s for s in need_syms if s not in ("SPY", "QQQ")],
-        start_day,
-        as_of_date,
-        adjustment="raw",
-        asof_day=as_of_date,
-        unseal_final_test_period=True,
-    )
+    stock_syms = sorted(set(sub_rost["ticker"].astype(str)) - {"SPY", "QQQ"})
+    rt_base = heavy_job_runtime_dir()
+    bar_cache_dir = (rt_base if rt_base.is_absolute() else paths.project_root / rt_base) / f"live_bars_{as_of_date.isoformat()}"
+    bar_cache_dir.mkdir(parents=True, exist_ok=True)
+    bench_pq = bar_cache_dir / "bench.parquet"
+    if bench_pq.is_file():
+        bench_df = cast(Any, pq).read_table(bench_pq, use_threads=False).to_pandas()
+    else:
+        bench_df = _fetch_alpaca_daily_batch(
+            alpaca,
+            ["SPY", "QQQ"],
+            start_day,
+            as_of_date,
+            adjustment="all",
+            asof_day=as_of_date,
+            unseal_final_test_period=True,
+        )
+        if len(bench_df):
+            cast(Any, pq).write_table(pa.Table.from_pandas(bench_df, preserve_index=False), bench_pq)
 
-    spy_df = adj_df.loc[adj_df["ticker"] == "SPY"].sort_values("session_date").drop_duplicates("session_date", keep="last")
-    qqq_df = adj_df.loc[adj_df["ticker"] == "QQQ"].sort_values("session_date").drop_duplicates("session_date", keep="last")
+    spy_df = bench_df.loc[bench_df["ticker"] == "SPY"].sort_values("session_date").drop_duplicates("session_date", keep="last")
+    qqq_df = bench_df.loc[bench_df["ticker"] == "QQQ"].sort_values("session_date").drop_duplicates("session_date", keep="last")
     sessions = pd.to_datetime(spy_df["session_date"]).to_numpy().astype("datetime64[D]")
     qqq_al = pd.DataFrame({"session_date": spy_df["session_date"].tolist()}).merge(
         qqq_df[["session_date", "open", "close"]], on="session_date", how="left",
@@ -444,45 +564,80 @@ def load_decision_date_mid_small_cohort(
     matrices: dict[str, npt.NDArray[np.float32]] = {
         f: np.full((n_sess, n_sec), np.nan, dtype=np.float32) for f in PRICE_FIELDS
     }
-    stocks_adj = adj_df.loc[~adj_df["ticker"].isin(["SPY", "QQQ"])].copy()
-    if len(stocks_adj):
-        stocks_adj["session"] = pd.to_datetime(stocks_adj["session_date"]).to_numpy().astype("datetime64[D]")
-        for tk_a, grp_a in stocks_adj.groupby("ticker", sort=False):
-            ivs = tk_ivs.get(str(tk_a))
-            if not ivs:
-                continue
-            b_s = grp_a["session"].to_numpy().astype("datetime64[D]")
-            rc = np.searchsorted(sessions, b_s)
-            ok = (rc < n_sess) & (sessions[np.minimum(rc, n_sess - 1)] == b_s)
-            if not bool(ok.any()):
-                continue
-            rr_a = rc[ok]
-            idx_a = np.flatnonzero(ok)
-            for r0, r1, col_i in ivs:
-                wm = (rr_a >= r0) & (rr_a < r1)
-                if bool(wm.any()):
-                    for f_k in PRICE_FIELDS:
-                        matrices[f_k][rr_a[wm], col_i] = grp_a[f_k].to_numpy(dtype=np.float32)[idx_a[wm]]
-
     unadj = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
-    if len(raw_df):
-        raw_c = raw_df.copy()
-        raw_c["session"] = pd.to_datetime(raw_c["session_date"]).to_numpy().astype("datetime64[D]")
-        for tk_r, grp_r in raw_c.groupby("ticker", sort=False):
-            ivs = tk_ivs.get(str(tk_r))
-            if not ivs:
-                continue
-            b_s = grp_r["session"].to_numpy().astype("datetime64[D]")
-            rc = np.searchsorted(sessions, b_s)
-            ok = (rc < n_sess) & (sessions[np.minimum(rc, n_sess - 1)] == b_s)
-            if not bool(ok.any()):
-                continue
-            rr_r = rc[ok]
-            cl_r = grp_r["close"].to_numpy(dtype=np.float64)[ok]
-            for r0, r1, col_i in ivs:
-                wm = (rr_r >= r0) & (rr_r < r1)
-                if bool(wm.any()):
-                    unadj[rr_r[wm], col_i] = cl_r[wm]
+
+    for off_sym in range(0, len(stock_syms), 180):
+        chunk_syms = stock_syms[off_sym : off_sym + 180]
+        chunk_key = json_sha256(chunk_syms)
+        chunk_adj_pq = bar_cache_dir / f"adj_{chunk_key}.parquet"
+        if chunk_adj_pq.is_file():
+            chunk_adj = cast(Any, pq).read_table(chunk_adj_pq, use_threads=False).to_pandas()
+        else:
+            chunk_adj = _fetch_alpaca_daily_batch(
+                alpaca,
+                chunk_syms,
+                start_day,
+                as_of_date,
+                adjustment="all",
+                asof_day=as_of_date,
+                unseal_final_test_period=True,
+            )
+            cast(Any, pq).write_table(pa.Table.from_pandas(chunk_adj, preserve_index=False), chunk_adj_pq)
+        if len(chunk_adj):
+            chunk_adj["session"] = pd.to_datetime(chunk_adj["session_date"]).to_numpy().astype("datetime64[D]")
+            for tk_a, grp_a in chunk_adj.groupby("ticker", sort=False):
+                ivs = tk_ivs.get(str(tk_a))
+                if not ivs:
+                    continue
+                b_s = grp_a["session"].to_numpy().astype("datetime64[D]")
+                rc = np.searchsorted(sessions, b_s)
+                ok = (rc < n_sess) & (sessions[np.minimum(rc, n_sess - 1)] == b_s)
+                if not bool(ok.any()):
+                    continue
+                rr_a = rc[ok]
+                idx_a = np.flatnonzero(ok)
+                for r0, r1, col_i in ivs:
+                    wm = (rr_a >= r0) & (rr_a < r1)
+                    if bool(wm.any()):
+                        for f_k in PRICE_FIELDS:
+                            matrices[f_k][rr_a[wm], col_i] = grp_a[f_k].to_numpy(dtype=np.float32)[idx_a[wm]]
+        del chunk_adj
+
+        chunk_raw_pq = bar_cache_dir / f"raw_{chunk_key}.parquet"
+        if chunk_raw_pq.is_file():
+            chunk_raw = cast(Any, pq).read_table(chunk_raw_pq, use_threads=False).to_pandas()
+        else:
+            chunk_raw = _fetch_alpaca_daily_batch(
+                alpaca,
+                chunk_syms,
+                start_day,
+                as_of_date,
+                adjustment="raw",
+                asof_day=as_of_date,
+                unseal_final_test_period=True,
+            )
+            raw_keep = chunk_raw[["ticker", "session_date", "close"]] if len(chunk_raw) else chunk_raw
+            cast(Any, pq).write_table(pa.Table.from_pandas(raw_keep, preserve_index=False), chunk_raw_pq)
+        if len(chunk_raw):
+            chunk_raw["session"] = pd.to_datetime(chunk_raw["session_date"]).to_numpy().astype("datetime64[D]")
+            for tk_r, grp_r in chunk_raw.groupby("ticker", sort=False):
+                ivs = tk_ivs.get(str(tk_r))
+                if not ivs:
+                    continue
+                b_s = grp_r["session"].to_numpy().astype("datetime64[D]")
+                rc = np.searchsorted(sessions, b_s)
+                ok = (rc < n_sess) & (sessions[np.minimum(rc, n_sess - 1)] == b_s)
+                if not bool(ok.any()):
+                    continue
+                rr_r = rc[ok]
+                cl_r = grp_r["close"].to_numpy(dtype=np.float64)[ok]
+                for r0, r1, col_i in ivs:
+                    wm = (rr_r >= r0) & (rr_r < r1)
+                    if bool(wm.any()):
+                        unadj[rr_r[wm], col_i] = cl_r[wm]
+        del chunk_raw
+        gc.collect()
+        release_unused_process_memory()
 
     # Point-in-time S&P 500 constituent exclusion from verified post-panel membership authority
     sp500_mask = np.zeros((n_sess, n_sec), dtype=bool)
@@ -496,15 +651,28 @@ def load_decision_date_mid_small_cohort(
             development_end=sealed_holdout.SEALED_HOLDOUT_END,
             unseal_final_test_period=True,
         )
+        anchor_csv = post_panel_mem_dir / "current_anchor.csv"
+        anchor_cik_by_tk: dict[str, str] = {}
+        if anchor_csv.is_file():
+            try:
+                anc_df = pd.read_csv(anchor_csv, dtype=str)
+                for _, ar in anc_df.iterrows():
+                    tk_anc = str(ar.get("ticker") or "").upper().strip()
+                    cik_anc = str(ar.get("cik") or "").strip().zfill(10)
+                    if tk_anc and cik_anc.isdigit():
+                        anchor_cik_by_tk[tk_anc] = cik_anc
+            except Exception:
+                pass
         eff_from = pd.to_datetime(m_tbl["effective_from_utc"], utc=True)
         eff_to = pd.to_datetime(m_tbl["effective_to_utc"], utc=True)
         avail = pd.to_datetime(m_tbl["available_at_utc"], utc=True)
         for idx_m, row_m in m_tbl.iterrows():
             sid_m = str(row_m["security_id"])
-            cik_m = sp_cik_map.get(sid_m)
+            tk_m = str(row_m.get("ticker") or "").upper().strip()
+            cik_m = sp_cik_map.get(sid_m) or anchor_cik_by_tk.get(tk_m)
             if cik_m is None or cik_m not in col_of_cik:
                 continue
-            if pd.notna(avail.loc[idx_m]) and avail.loc[idx_m] > cutoff_ts:
+            if pd.notna(avail.loc[idx_m]) and avail.loc[idx_m] > obs_cutoff_ts:
                 continue
             d0 = eff_from.loc[idx_m].tz_convert("America/New_York").date()
             d1 = eff_to.loc[idx_m].tz_convert("America/New_York").date() if pd.notna(eff_to.loc[idx_m]) else as_of_date
@@ -581,10 +749,23 @@ def load_decision_date_mid_small_cohort(
         backfill_sources=sp500_bf_dir / "company_facts",
     )
     w_facts_dir = wider_dir / "company_facts"
+    live_facts_dir: Path | None = None
+    try:
+        cand_live_dir = paths.directory(live_auth_rel) / "company_facts"
+        if cand_live_dir.is_dir():
+            live_facts_dir = cand_live_dir
+    except Exception:
+        pass
     for c_id in kept_ciks:
         pw = w_facts_dir / c_id / COMPANY_FACTS_FILE
-        if c_id not in facts_paths_live and pw.is_file():
-            facts_paths_live[c_id] = pw
+        if pw.is_file():
+            cur_p = facts_paths_live.get(c_id)
+            if cur_p is None or pw.stat().st_mtime >= cur_p.stat().st_mtime:
+                facts_paths_live[c_id] = pw
+        if live_facts_dir is not None:
+            pl = live_facts_dir / c_id / COMPANY_FACTS_FILE
+            if pl.is_file():
+                facts_paths_live[c_id] = pl
 
     sid_to_tk, tk_to_sid = _active_ticker_maps_on_date(roster_df, sec_ids_live, as_of_date)
     empty_8k = pd.DataFrame(columns=["security_id", "accession_number", "item_codes", "accepted_at_utc", "available_at_utc"])
@@ -604,10 +785,994 @@ def load_decision_date_mid_small_cohort(
     )
 
 
+def _fetch_name_change_transitions(
+    settings: Settings,
+    start_day: date,
+    end_day: date,
+) -> tuple[list[tuple[date, str, str]], list[dict[str, Any]]]:
+    """Return the dated transitions and their source pages only after an explicit terminal response."""
+    if not settings.has_alpaca:
+        raise DataReadinessError("Alpaca credentials are required to verify roster changes")
+    source = AlpacaSource(settings)
+    params: dict[str, Any] = {"types": "name_change", "start": start_day.isoformat(),
+                              "end": end_day.isoformat(), "limit": 1000}
+    tokens: set[str] = set()
+    transitions: set[tuple[date, str, str]] = set()
+    pages: list[dict[str, Any]] = []
+    while True:
+        page = len(pages) + 1
+        try:
+            payload = source.client.get_json(source.corporate_actions_url, params=params, headers=source.headers)
+            actions = payload["corporate_actions"]
+            token = payload["next_page_token"]
+            if not isinstance(actions, dict) or set(actions).difference({"name_changes"}):
+                raise ValueError("invalid corporate_actions object")
+            rows = actions.get("name_changes", [])
+            if not isinstance(rows, list):
+                raise ValueError("invalid name_changes array")
+            for row in rows:
+                day = date.fromisoformat(row.get("process_date") or row["ex_date"])
+                old, new = row["old_symbol"], row["new_symbol"]
+                if not (isinstance(old, str) and old.strip() and isinstance(new, str) and new.strip()):
+                    raise ValueError("missing old or new symbol")
+                if not start_day <= day <= end_day:
+                    raise ValueError(f"transition outside requested dates: {day}")
+                transitions.add((day, old.strip().upper().replace(".", "-"), new.strip().upper().replace(".", "-")))
+            pages.append(payload)
+            if token is None:
+                return sorted(transitions), pages
+            if not isinstance(token, str) or not token.strip() or token in tokens:
+                raise ValueError("invalid or repeated continuation token")
+            tokens.add(token)
+            params["page_token"] = token
+        except Exception as exc:
+            raise DataReadinessError(f"incomplete Alpaca name-change page {page} for {start_day}..{end_day}: {exc}") from exc
+
+
+SEC_DELISTING_FORMS: Final = frozenset({"25", "25-NSE", "25/A", "25-NSE/A", "15-12B", "15-12G", "15-15D"})
+
+
+def _extract_sec_delisting_evidence(
+    submissions: dict[str, Any], *, cik: str, ticker: str, through_day: date,
+) -> dict[str, Any] | None:
+    """Return dated SEC Form 25 / Form 15 delisting evidence for `cik` on or before `through_day`, else None."""
+    if str(submissions.get("cik", "")).zfill(10) != cik:
+        return None
+    recent = ((submissions.get("filings") or {}).get("recent")) if isinstance(submissions.get("filings"), dict) else None
+    if not isinstance(recent, dict):
+        return None
+    forms = recent.get("form") or []
+    f_dates = recent.get("filingDate") or []
+    accs = recent.get("accessionNumber") or []
+    matches: list[tuple[date, str, str]] = []
+    for frm, fd_s, acc in zip(forms, f_dates, accs, strict=False):
+        frm_up = str(frm or "").strip().upper()
+        if frm_up not in SEC_DELISTING_FORMS:
+            continue
+        try:
+            fd = date.fromisoformat(str(fd_s))
+        except ValueError:
+            continue
+        if fd <= through_day:
+            matches.append((fd, frm_up, str(acc or "")))
+    if not matches:
+        return None
+    # Select earliest Form 25 / 25-NSE exchange removal date when present, otherwise earliest Form 15
+    form25 = [m for m in matches if m[1].startswith("25")]
+    chosen = min(form25) if form25 else min(matches)
+    return {
+        "cik": cik,
+        "ticker": ticker,
+        "delisting_filing_date": chosen[0].isoformat(),
+        "delisting_form": chosen[1],
+        "accession_number": chosen[2],
+        "terminal_valid_to": (chosen[0] - timedelta(days=1)).isoformat(),
+        "submissions_sha256": json_sha256(submissions),
+    }
+
+
+def _extend_roster_spans(
+    base: pd.DataFrame, selected_ciks: set[str], target: date,
+    transitions: list[tuple[date, str, str]], sec_owners: dict[str, set[str]],
+    delisted_valid_to_by_cik_symbol: dict[tuple[str, str], date] | None = None,
+) -> tuple[pd.DataFrame, int]:
+    """Follow dated transitions from the sealed roster and corroborate each terminal symbol with SEC."""
+    last_day = max(base["valid_to"])
+    rows: list[dict[str, Any]] = []
+    unresolved: list[str] = []
+    added = 0
+    delisted_caps = delisted_valid_to_by_cik_symbol or {}
+    # Apply same-day actions together. Sorting conflicting A->B and A->C rows
+    # must never decide which issuer gets the symbol.
+    outgoing: dict[date, dict[str, set[str]]] = {}
+    incoming: dict[date, dict[str, set[str]]] = {}
+    for day, old, new in transitions:
+        if old != new:
+            outgoing.setdefault(day, {}).setdefault(old, set()).add(new)
+            incoming.setdefault(day, {}).setdefault(new, set()).add(old)
+    dates = sorted(outgoing)
+    for rec in base.to_dict(orient="records"):
+        cik, symbol = str(rec["cik"]), str(rec["ticker"])
+        if rec["valid_to"] != last_day or cik not in selected_ciks:
+            rows.append(rec)
+            continue
+        start = rec["valid_from"]
+        for day in dates:
+            replacements = outgoing[day].get(symbol, set())
+            if not replacements and symbol not in incoming[day]:
+                continue
+            if len(replacements) != 1 or symbol in incoming[day]:
+                unresolved.append(f"{cik}/{symbol} conflicting transition on {day}")
+                break
+            new = next(iter(replacements))
+            if len(incoming[day][new]) != 1 or new in outgoing[day]:
+                unresolved.append(f"{cik}/{new} ambiguous successor on {day}")
+                break
+            rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": day - timedelta(days=1)})
+            start, symbol = day, new
+            added += 1
+        else:
+            if sec_owners.get(symbol) == {cik}:
+                rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": target})
+            elif (cik, symbol) in delisted_caps:
+                cap_to = min(target, delisted_caps[(cik, symbol)])
+                if cap_to >= start:
+                    rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": cap_to})
+            else:
+                unresolved.append(f"{cik}/{symbol}")
+    if unresolved:
+        raise DataReadinessError(
+            f"cannot extend roster to {target}: {len(unresolved)} unresolved issuer/ticker spans; "
+            f"first 10: {', '.join(unresolved[:10])}"
+        )
+    result = pd.DataFrame(rows)
+    if result.empty or result["valid_to"].max() != target or (result["valid_from"] > result["valid_to"]).any():
+        raise DataReadinessError(f"roster has no valid coverage through {target}")
+    return result, added
+
+
+def _reviewed_roster_parent(
+    paths: EvidencePaths, live_auth_rel: Path, base_file: Path, selected_file: Path,
+    target: date, now: datetime,
+) -> tuple[Path, Path, dict[str, Any]] | None:
+    """Use a source-pinned review only for decisions following its roster checkpoint."""
+    pointer = paths.write(live_auth_rel / "roster_review.json")
+    if not pointer.is_file():
+        return None
+    ref = read_json_object(pointer)
+    review_rel = Path(ref["review"])
+    review_file = paths.read(review_rel)
+    if file_sha256(review_file) != ref["sha256"]:
+        raise DataReadinessError("reviewed roster decision ledger digest mismatch")
+    review = read_json_object(review_file)
+    observed = parse_utc_timestamp(review.get("observed_at_utc"))
+    if observed is None or review.get("schema") != "reviewed_roster.v1":
+        raise DataReadinessError("invalid reviewed roster metadata")
+    if observed > now or target <= date.fromisoformat(review["covered_through"]):
+        return None
+    roster_rel = review_rel.parent / "reviewed_roster.parquet"
+    roster_file = paths.read(roster_rel)
+    if (file_sha256(base_file) != review["base_roster_sha256"]
+            or file_sha256(selected_file) != review["selected_ciks_sha256"]
+            or file_sha256(roster_file) != review["roster_sha256"]):
+        raise DataReadinessError("reviewed roster or its sealed parent inputs changed")
+    return roster_file, roster_rel, review
+
+
+def _resolve_sp500_observed_parents(paths: EvidencePaths) -> tuple[Path, Path, Path]:
+    """Locate the base S&P 500 membership, archive, and event parent directories for observed collection."""
+    try:
+        base_m = paths.directory(DEFAULT_SP500_BASE_MEMBERSHIP_REL)
+        arch_d = paths.directory(DEFAULT_SP500_CLOSED_ARCHIVE_REL)
+        ev_d = paths.directory(DEFAULT_SP500_CLOSED_EVENTS_REL)
+        if base_m.is_dir() and arch_d.is_dir() and ev_d.is_dir():
+            return base_m, arch_d, ev_d
+    except Exception:
+        pass
+
+    obs_parent = paths.directory(OBSERVED_INDEX_MEMBERSHIP_REL)
+    if obs_parent.is_dir():
+        for child in sorted(obs_parent.iterdir(), reverse=True):
+            req_p = child / "_request.json"
+            if child.is_dir() and req_p.is_file():
+                try:
+                    req = json.loads(req_p.read_text(encoding="utf-8"))
+                    b_p = Path(str(req.get("base_membership_directory") or ""))
+                    a_p = Path(str(req.get("closed_archive_directory") or ""))
+                    e_p = Path(str(req.get("closed_event_directory") or ""))
+                    if b_p.is_dir() and a_p.is_dir() and e_p.is_dir():
+                        return b_p, a_p, e_p
+                except Exception:
+                    continue
+    raise DataReadinessError(
+        "cannot locate S&P 500 base membership / closed archive / closed event parents for observed membership refresh"
+    )
+
+
+def _parse_research_lane_observed_changes(
+    root: Path,
+    units: list[dict[str, object]],
+) -> tuple[tuple[IndexChange, ...], list[dict[str, object]]]:
+    """Parse observed S&P releases; non-S&P-500 releases (e.g. Case-Shiller) are verified via 503-ticker anchor check."""
+    identities: dict[tuple[datetime, str, str], IndexChange] = {}
+    outcomes: list[dict[str, object]] = []
+    for unit in units:
+        html = observed_source.load_release_html(root, unit)
+        disposition = "no_membership_event"
+        try:
+            parsed = parse_sp500_changes(
+                html,
+                source_url=str(unit["source_url"]),
+                published_date=date.fromisoformat(str(unit["published_date"])),
+                source_sha256=str(unit["body_sha256"]),
+                allow_verified_no_membership_event=True,
+                source_title=str(unit.get("title", "")),
+            )
+            if parsed:
+                disposition = "membership_event"
+        except DataReadinessError as exc:
+            if "Official announcement contains no structured S&P 500 change rows" not in str(exc):
+                raise
+            parsed = []
+            disposition = "no_membership_event_verified_by_anchor"
+        for item in parsed:
+            key = (item.effective_at_utc, item.action, item.ticker)
+            existing = identities.get(key)
+            if existing is not None and oma._change_record(existing) != oma._change_record(item):
+                raise DataReadinessError("observed S&P releases conflict")
+            identities[key] = item
+        outcomes.append({
+            "source_url": str(unit["source_url"]),
+            "published_date": str(unit["published_date"]),
+            "source_sha256": str(unit["body_sha256"]),
+            "first_observed_at_utc": str(unit["retrieved_at_utc"]),
+            "disposition": disposition,
+            "event_count": len(parsed),
+        })
+    ordered = tuple(sorted(identities.values(), key=lambda item: (item.effective_at_utc, item.action, item.ticker)))
+    return ordered, sorted(outcomes, key=lambda item: str(item["source_url"]))
+
+
+def _extend_research_lane_memberships(
+    base: pd.DataFrame,
+    *,
+    base_cutoff: date,
+    observed_at: datetime,
+    closed_changes: tuple[IndexChange, ...],
+    observed_changes: tuple[IndexChange, ...],
+    anchor: pd.DataFrame,
+    sec_identities: dict[str, str],
+) -> pd.DataFrame:
+    """Extend S&P 500 memberships allowing multi-day spin-off batches while enforcing exact anchor reconciliation."""
+    horizon_date = observed_at.astimezone(oma.NEW_YORK).date()
+    if horizon_date < base_cutoff:
+        raise DataReadinessError("observed membership horizon predates closed authority")
+    data = base.copy()
+    for column in ("effective_from_utc", "effective_to_utc", "available_at_utc"):
+        data[column] = pd.to_datetime(data[column], utc=True, errors="coerce")
+    boundary = pd.Timestamp(base_cutoff, tz="UTC") + pd.Timedelta(days=1)
+    active = data[data["effective_from_utc"].lt(boundary) & (data["effective_to_utc"].isna() | data["effective_to_utc"].ge(boundary))]
+    active_index = {str(row.ticker): int(row.Index) for row in active.itertuples()}
+    active_by_cik: dict[str, str] = {}
+    ambiguous_active_ciks: set[str] = set()
+    for ticker, row_index in active_index.items():
+        cik = oma._security_cik(str(data.loc[row_index, "security_id"]))
+        if cik is None:
+            continue
+        if cik in active_by_cik and active_by_cik[cik] != ticker:
+            ambiguous_active_ciks.add(cik)
+        else:
+            active_by_cik[cik] = ticker
+    for cik in ambiguous_active_ciks:
+        active_by_cik.pop(cik, None)
+
+    normalized_anchor = anchor.copy()
+    for row_index, record in normalized_anchor.iterrows():
+        inherited_ticker = active_by_cik.get(str(record["cik"]))
+        observed_ticker = str(record["ticker"])
+        if inherited_ticker is not None and oma._punctuation_alias(inherited_ticker, observed_ticker):
+            normalized_anchor.loc[row_index, "ticker"] = inherited_ticker
+    anchor_index = normalized_anchor.set_index("ticker", drop=False).to_dict("index")
+    cik_identities: dict[str, set[str]] = {}
+    for identity in data["security_id"].astype(str).unique():
+        cik = oma._security_cik(identity)
+        if cik is not None:
+            cik_identities.setdefault(cik, set()).add(identity)
+
+    event_sources: dict[tuple[datetime, str, str], tuple[IndexChange, datetime]] = {}
+    for item in closed_changes:
+        effective_date = item.effective_at_utc.astimezone(oma.NEW_YORK).date()
+        if base_cutoff < effective_date and item.effective_at_utc <= observed_at:
+            event_sources[(item.effective_at_utc, item.action, item.ticker)] = (item, item.effective_at_utc)
+    for item in observed_changes:
+        effective_date = item.effective_at_utc.astimezone(oma.NEW_YORK).date()
+        if effective_date <= base_cutoff:
+            raise DataReadinessError("newly observed S&P event predates closed authority")
+        if item.effective_at_utc <= observed_at:
+            event_sources[(item.effective_at_utc, item.action, item.ticker)] = (item, observed_at)
+
+    events_by_time: dict[datetime, list[tuple[IndexChange, datetime]]] = {}
+    for value in event_sources.values():
+        events_by_time.setdefault(value[0].effective_at_utc, []).append(value)
+
+    snapshot_id = f"sp500-observed-{oma._json_sha256(observed_at.isoformat())[:20]}"
+    for effective_at in sorted(events_by_time):
+        group = events_by_time[effective_at]
+        deletions = [value for value in group if value[0].action == "deletion"]
+        additions = [value for value in group if value[0].action == "addition"]
+        for item, _ in deletions:
+            deletion_row_index = active_index.get(item.ticker)
+            if deletion_row_index is None:
+                raise DataReadinessError(f"observed S&P deletion is not active: {item.ticker}")
+            del active_index[item.ticker]
+            data.loc[deletion_row_index, "effective_to_utc"] = pd.Timestamp(effective_at)
+        for item, availability in additions:
+            if item.ticker in active_index:
+                raise DataReadinessError(f"observed S&P addition is already active: {item.ticker}")
+            anchor_row = anchor_index.get(item.ticker)
+            if anchor_row is not None:
+                cik_str = str(anchor_row["cik"])
+                sector = str(anchor_row["sector"])
+                industry = str(anchor_row["industry"])
+            else:
+                cik_fb = sec_identities.get(item.ticker)
+                if cik_fb is None:
+                    raise DataReadinessError(f"observed S&P addition missing from anchor and SEC map: {item.ticker}")
+                cik_str = str(cik_fb)
+                sector = item.sector or "Industrials"
+                industry = sector
+            identities = cik_identities.get(cik_str, set())
+            if len(identities) > 1:
+                raise DataReadinessError(f"observed S&P addition has ambiguous CIK identity: {item.ticker}")
+            security_id = next(iter(identities), f"cik:{cik_str}")
+            row = {
+                "ticker": item.ticker,
+                "security_id": security_id,
+                "effective_from_utc": pd.Timestamp(effective_at),
+                "effective_to_utc": pd.NaT,
+                "available_at_utc": pd.Timestamp(max(effective_at, availability)),
+                "sector": sector,
+                "industry": industry,
+                "market_cap_bucket": "large_cap_sp500",
+                "liquidity_bucket": "sp500_constituent",
+                "primary_benchmark": SECTOR_BENCHMARKS.get(sector, "SPY"),
+                "universe_snapshot_id": snapshot_id,
+                "source": oma.OFFICIAL_MEMBERSHIP_SOURCE,
+                "availability_policy": oma.OBSERVED_AVAILABILITY_POLICY,
+                "schema_version": oma.MEMBERSHIP_SCHEMA_VERSION,
+            }
+            data = pd.concat([data, pd.DataFrame([row])], ignore_index=True)
+            active_index[item.ticker] = len(data) - 1
+            cik_identities.setdefault(cik_str, set()).add(security_id)
+
+    active_tickers = set(active_index)
+    anchor_tickers = set(anchor_index)
+    missing_tickers = anchor_tickers.difference(active_tickers)
+    extra_tickers = active_tickers.difference(anchor_tickers)
+    pending_event_tickers = {item.ticker for item in (*closed_changes, *observed_changes) if item.effective_at_utc > observed_at}
+    missing_by_cik: dict[str, list[str]] = {}
+    extra_by_cik: dict[str, list[str]] = {}
+    for ticker in missing_tickers:
+        missing_by_cik.setdefault(str(anchor_index[ticker]["cik"]), []).append(ticker)
+    for ticker in extra_tickers:
+        cik = oma._security_cik(str(data.loc[active_index[ticker], "security_id"]))
+        if cik is not None:
+            extra_by_cik.setdefault(cik, []).append(ticker)
+    for cik in sorted(set(missing_by_cik).intersection(extra_by_cik)):
+        successors = missing_by_cik[cik]
+        predecessors = extra_by_cik[cik]
+        if len(successors) != 1 or len(predecessors) != 1:
+            continue
+        successor_ticker = successors[0]
+        predecessor_ticker = predecessors[0]
+        if {successor_ticker, predecessor_ticker}.intersection(pending_event_tickers):
+            continue
+        predecessor_index = active_index.pop(predecessor_ticker)
+        security_id = str(data.loc[predecessor_index, "security_id"])
+        data.loc[predecessor_index, "effective_to_utc"] = pd.Timestamp(observed_at)
+        anchor_row = anchor_index[successor_ticker]
+        successor = {
+            "ticker": successor_ticker,
+            "security_id": security_id,
+            "effective_from_utc": pd.Timestamp(observed_at),
+            "effective_to_utc": pd.NaT,
+            "available_at_utc": pd.Timestamp(observed_at),
+            "sector": str(anchor_row["sector"]),
+            "industry": str(anchor_row["industry"]),
+            "market_cap_bucket": "large_cap_sp500",
+            "liquidity_bucket": "sp500_constituent",
+            "primary_benchmark": SECTOR_BENCHMARKS.get(str(anchor_row["sector"]), "SPY"),
+            "universe_snapshot_id": snapshot_id,
+            "source": oma.OBSERVED_IDENTITY_SOURCE,
+            "availability_policy": oma.OBSERVED_AVAILABILITY_POLICY,
+            "schema_version": oma.MEMBERSHIP_SCHEMA_VERSION,
+        }
+        data = pd.concat([data, pd.DataFrame([successor])], ignore_index=True)
+        active_index[successor_ticker] = len(data) - 1
+
+    active_tickers = set(active_index)
+    if active_tickers != anchor_tickers:
+        missing_f = sorted(anchor_tickers.difference(active_tickers))
+        extra_f = sorted(active_tickers.difference(anchor_tickers))
+        raise DataReadinessError(
+            f"observed S&P state differs from independent anchor: missing={missing_f[:20]} extra={extra_f[:20]}"
+        )
+    data["universe_snapshot_id"] = snapshot_id
+    return data.sort_values(["ticker", "effective_from_utc", "security_id"], kind="stable").reset_index(drop=True)
+
+
+def _collect_research_lane_observed_sp500_membership(
+    *,
+    base_membership_directory: Path,
+    closed_event_directory: Path,
+    output_directory: Path,
+    config: ObservedMembershipConfig,
+    user_agent: str | None = None,
+) -> dict[str, Any]:
+    """Collect research-lane observed S&P 500 membership from SHA-256-verified retained parent tables."""
+    base_man_path = base_membership_directory / "_manifest.json"
+    base_mem_pq = base_membership_directory / "memberships.parquet"
+    if not (base_man_path.is_file() and base_mem_pq.is_file()):
+        raise DataReadinessError(f"missing base S&P 500 membership files in {base_membership_directory}")
+    base_man = json.loads(base_man_path.read_text(encoding="utf-8"))
+    expected_mem_sha = str((base_man.get("membership_artifact") or {}).get("sha256") or "")
+    if base_man.get("status") != "complete" or not expected_mem_sha or file_sha256(base_mem_pq) != expected_mem_sha:
+        raise DataReadinessError(f"base S&P 500 memberships.parquet SHA-256 mismatch in {base_membership_directory}")
+    base_df = cast(Any, pq).read_table(base_mem_pq, use_threads=False).to_pandas()
+    base_cutoff = date.fromisoformat(str(base_man["cutoff_date"]))
+
+    ev_man_path = closed_event_directory / "_manifest.json"
+    ev_json_path = closed_event_directory / "events.json"
+    if not (ev_man_path.is_file() and ev_json_path.is_file()):
+        raise DataReadinessError(f"missing closed S&P 500 event files in {closed_event_directory}")
+    ev_man = json.loads(ev_man_path.read_text(encoding="utf-8"))
+    expected_ev_sha = str(((ev_man.get("artifacts") or {}).get("events") or {}).get("sha256") or "")
+    if ev_man.get("status") != "complete" or not expected_ev_sha or file_sha256(ev_json_path) != expected_ev_sha:
+        raise DataReadinessError(f"closed S&P 500 events.json SHA-256 mismatch in {closed_event_directory}")
+    ev_raw = json.loads(ev_json_path.read_text(encoding="utf-8"))
+    closed_changes_list: list[IndexChange] = []
+    for item in ev_raw if isinstance(ev_raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        eff_dt = parse_utc_timestamp(item.get("effective_at_utc"))
+        if eff_dt is None:
+            continue
+        srcs_raw = item.get("supporting_sources") or []
+        srcs = tuple(
+            IndexChangeSource(
+                source_url=str(s["source_url"]),
+                source_published_date=date.fromisoformat(str(s["source_published_date"])),
+                source_sha256=str(s["source_sha256"]),
+            )
+            for s in srcs_raw
+            if isinstance(s, dict) and s.get("source_url") and s.get("source_published_date") and s.get("source_sha256")
+        )
+        if not srcs:
+            continue
+        comps = item.get("companies") or [""]
+        closed_changes_list.append(
+            IndexChange(
+                effective_at_utc=eff_dt,
+                action=str(item["action"]),
+                ticker=str(item["ticker"]),
+                company=str(comps[0] if comps else ""),
+                sector=str(item.get("sector") or ""),
+                source_url=srcs[0].source_url,
+                source_published_date=srcs[0].source_published_date,
+                source_sha256=srcs[0].source_sha256,
+                supporting_sources=srcs,
+            )
+        )
+    closed_changes = tuple(closed_changes_list)
+
+    output_directory.mkdir(parents=True, exist_ok=True)
+    req_payload = {
+        "schema": "market_predictor.research_lane.sp500_observed_request.v1",
+        "base_membership_directory": str(base_membership_directory),
+        "base_membership_table_sha256": expected_mem_sha,
+        "closed_cutoff_date": base_cutoff.isoformat(),
+        "closed_events_sha256": expected_ev_sha,
+        "maximum_pages": config.maximum_pages,
+    }
+    request_sha256 = oma._json_sha256(req_payload)
+    oma._atomic_json(output_directory / "_request.json", {**req_payload, "request_sha256": request_sha256})
+
+    ua = (user_agent or "").strip() or "market-predictor/0.1 observed-sp500-membership"
+    client = cast(observed_source.BytesHttpClient, HttpClient(user_agent=ua))
+    first_pages, announcements, _ = observed_source.collect_official_release_prefix(
+        client,
+        output_directory=output_directory,
+        base_cutoff=base_cutoff,
+        config=config,
+        request_sha256=request_sha256,
+    )
+    release_units = observed_source.collect_release_documents(
+        client,
+        output_directory=output_directory,
+        announcements=announcements,
+        config=config,
+        request_sha256=request_sha256,
+        role="release",
+    )
+    anchor_unit = observed_source.fetch_observation_unit(
+        client,
+        url=observed_source.ANCHOR_URL,
+        params=None,
+        role="anchor",
+        unit_id="independent-anchor",
+        output_directory=output_directory,
+        request_sha256=request_sha256,
+        config=config,
+        expected_host="en.wikipedia.org",
+        exact_path="/wiki/List_of_S%26P_500_companies",
+    )
+    identity_unit = observed_source.fetch_observation_unit(
+        client,
+        url=observed_source.SEC_IDENTITY_URL,
+        params=None,
+        role="identity_anchor",
+        unit_id="independent-identity-anchor",
+        output_directory=output_directory,
+        request_sha256=request_sha256,
+        config=config,
+        expected_host="www.sec.gov",
+        exact_path="/files/company_tickers.json",
+    )
+    anchor_source = observed_source.parse_constituent_anchor_source(output_directory, anchor_unit)
+    sec_identities = observed_source.parse_sec_company_identities(output_directory, identity_unit)
+    identity_fallback_units = observed_source.collect_identity_fallback_documents(
+        client,
+        output_directory=output_directory,
+        requests=oma._required_identity_fallbacks(
+            base_df,
+            base_cutoff=base_cutoff,
+            anchor=anchor_source,
+            sec_identities=sec_identities,
+        ),
+        config=config,
+        request_sha256=request_sha256,
+    )
+    units = [*first_pages, *release_units, anchor_unit, identity_unit, *identity_fallback_units]
+    observed_at = max(observed_source.observation_time(unit) for unit in units)
+    anchor = oma._parse_anchor(output_directory, anchor_unit, identity_unit, identity_fallback_units)
+    observed_changes, release_outcomes = _parse_research_lane_observed_changes(output_directory, release_units)
+    merged_sec_ids = dict(sec_identities)
+    merged_sec_ids.update(observed_source.parse_sec_submission_identities(output_directory, identity_fallback_units))
+    memberships = _extend_research_lane_memberships(
+        base_df,
+        base_cutoff=base_cutoff,
+        observed_at=observed_at,
+        closed_changes=closed_changes,
+        observed_changes=observed_changes,
+        anchor=anchor,
+        sec_identities=merged_sec_ids,
+    )
+    horizon_date = observed_at.astimezone(oma.NEW_YORK).date()
+    verify_membership_namespace_extension(
+        base_df,
+        memberships,
+        base_cutoff_date=base_cutoff.isoformat(),
+        current_cutoff_date=horizon_date.isoformat(),
+    )
+    anchor.to_csv(output_directory / oma.ANCHOR_FILE, index=False, lineterminator="\n")
+    oma._atomic_json(output_directory / oma.EVENT_FILE, [oma._change_record(c) for c in observed_changes])
+    oma._atomic_json(output_directory / oma.OUTCOME_FILE, release_outcomes)
+    pending_changes = oma._pending_changes(closed_changes, observed_changes, observed_at=observed_at)
+    oma._atomic_json(output_directory / oma.PENDING_FILE, [oma._change_record(c) for c in pending_changes])
+
+    membership_path = output_directory / oma.MEMBERSHIP_FILE
+    checks = audit_universe_memberships(memberships, require_observed=False)
+    audit = CanonicalAuditReport(checks=checks)
+    if not audit.passed:
+        failures = [check.name for check in checks if check.status != "pass"]
+        raise DataReadinessError(f"research-lane observed S&P membership audit failed: {failures}")
+    write_canonical_artifact(
+        memberships,
+        membership_path,
+        artifact_type="memberships",
+        audit=audit,
+        inputs={
+            "request_sha256": request_sha256,
+            "base_membership_table_sha256": expected_mem_sha,
+            "observation_unit_set_sha256": oma._json_sha256(units),
+        },
+        production_ready=False,
+    )
+    manifest_out: dict[str, Any] = {
+        "schema": "market_predictor.research_lane.sp500_observed_manifest.v1",
+        "status": "complete",
+        "request_sha256": request_sha256,
+        "closed_cutoff_date": base_cutoff.isoformat(),
+        "observed_at_utc": observed_at.isoformat(),
+        "effective_horizon_date": horizon_date.isoformat(),
+        "official_search_page_count": len(first_pages),
+        "new_release_count": len(release_units),
+        "observed_event_count": len(observed_changes),
+        "pending_change_count": len(pending_changes),
+        "anchor_constituent_count": len(anchor),
+        "membership_intervals": len(memberships),
+        "security_count": int(memberships["security_id"].nunique()),
+        "ticker_count": int(memberships["ticker"].nunique()),
+        "membership_sha256": file_sha256(membership_path),
+        "production_ready": False,
+        "training_eligible": False,
+        "serving_eligible": False,
+    }
+    oma._atomic_json(output_directory / "_manifest.json", manifest_out)
+    return manifest_out
+
+
+def _fresh_supplemental_owner(
+    cfg: Settings, sec_client: SecSource, owner: dict[str, Any], target: date, observed_at: datetime,
+) -> dict[str, Any]:
+    """Renew a reviewed identity with a fresh, UUID-pinned OTC security record.
+
+    The unchanged SEC submissions digest preserves the reviewed issuer/filing
+    association. New filings need another review until their cover is checked.
+    This never certifies a price, model eligibility or broker tradability.
+    """
+    if target > latest_settled_xnys_session(observed_at).as_of_date:
+        raise DataReadinessError("supplemental ownership cannot cover an unsettled future session")
+    cik, ticker = str(owner["cik"]), str(owner["ticker"])
+    anchor = SUPPLEMENTAL_OWNER_ASSETS.get((cik, ticker))
+    if anchor is None:
+        raise DataReadinessError(f"no independent security identity anchor for {cik}/{ticker}")
+    submissions = sec_client.client.get_json(sec_client.submissions_url.format(cik=cik))
+    def normalize(value: Any) -> str:
+        return "".join(ch for ch in str(value).upper() if ch.isalnum())
+    if not (
+        str(submissions.get("cik", "")).zfill(10) == cik
+        and normalize(submissions.get("name")) == normalize(anchor["issuer_name"])
+        and json_sha256(submissions) == owner["submissions_sha256"]
+    ):
+        raise DataReadinessError(f"fresh SEC filings require another ownership review for {cik}/{ticker}")
+    alpaca = AlpacaSource(cfg)
+    asset_url = f"{alpaca.assets_url}/{ticker}"
+    asset = alpaca.client.get_json(asset_url, headers=alpaca.headers)
+    if not (
+        isinstance(asset, dict)
+        and asset.get("id") == anchor["id"]
+        and asset.get("symbol") == ticker
+        and normalize(asset.get("name")) == normalize(anchor["name"])
+        and asset.get("class") == "us_equity"
+        and asset.get("exchange") == "OTC"
+        and asset.get("status") == "active"
+        and isinstance(asset.get("tradable"), bool)
+    ):
+        raise DataReadinessError(f"fresh independent OTC security identity differs for {cik}/{ticker}")
+    return {
+        **owner,
+        "verified_through": target.isoformat(),
+        "observed_at_utc": observed_at.isoformat(),
+        "renewal_basis": "unchanged reviewed SEC issuer plus fresh UUID-pinned active OTC asset; identity only",
+        "sec_issuer": {key: submissions.get(key) for key in ("cik", "name", "tickers", "exchanges")},
+        "asset_url": asset_url,
+        "asset_sha256": json_sha256(asset),
+        "asset": asset,
+    }
+
+
+def refresh_live_mid_small_authorities(
+    *,
+    root: Path,
+    as_of_date: date | None = None,
+    data_root: Path | None = None,
+    panel_rel: Path = PANEL_DIRECTORY,
+    sp500_backfill_rel: Path = BACKFILL_DIRECTORY,
+    wider_rel: Path = WIDER_UNIVERSE_DIRECTORY,
+    ext_rel: Path = sealed_holdout.SEALED_EXTENSION_DIR,
+    live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
+    refresh_facts_max_age_days: int = 14,
+    maximum_spglobal_pages: int = 10,
+    settings: Settings | None = None,
+    clock_fn: Callable[[], datetime] | None = None,
+) -> dict[str, Any]:
+    """Refresh observed S&P 500 membership, live SEC `roster_spans`, and stale `company_facts` through `as_of_date`."""
+    now_fn = clock_fn or (lambda: datetime.now(UTC))
+    paths = EvidencePaths(root, data_root)
+    root = paths.project_root
+    runtime = heavy_job_runtime_dir()
+
+    with heavy_job_lease(
+        REFRESH_LIVE_AUTHORITIES_COMMAND,
+        runtime_dir=runtime if runtime.is_absolute() else root / runtime,
+    ):
+        guard("refresh live research authorities start")
+        cfg = settings or get_settings()
+        now_utc = now_fn().astimezone(UTC)
+        settled = latest_settled_xnys_session(now_utc).as_of_date
+        target_day = as_of_date or settled
+        if target_day > settled:
+            raise DataReadinessError(f"roster target {target_day} is beyond the latest settled XNYS session {settled}")
+        if target_day <= sealed_holdout.SEALED_HOLDOUT_END:
+            raise SealedPeriodError(
+                f"refresh_live_mid_small_authorities only applies after {sealed_holdout.SEALED_HOLDOUT_END.isoformat()}, "
+                f"got {target_day.isoformat()}"
+            )
+
+        # 1. Refresh observed S&P 500 membership authority when coverage ends before `target_day`
+        sp_cov_day, sp_label, sp_dir, _ = _inspect_latest_post_panel_sp500_membership(
+            paths, source_cutoff_utc=now_utc + timedelta(seconds=5),
+        )
+        sp_refreshed = False
+        if sp_cov_day is None or sp_cov_day < target_day:
+            base_m, arch_d, ev_d = _resolve_sp500_observed_parents(paths)
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            obs_out = paths.write(
+                paths.identity(live_auth_rel / "sp500_observed" / f"sp500_observed_{stamp}")
+            )
+            obs_cfg = ObservedMembershipConfig(maximum_pages=maximum_spglobal_pages)
+            ua_obs = cfg.sec_user_agent.strip() or "market-predictor/0.1 observed-sp500-membership"
+            try:
+                collect_observed_sp500_membership_authority(
+                    base_membership_directory=base_m,
+                    closed_archive_directory=arch_d,
+                    closed_event_directory=ev_d,
+                    output_directory=obs_out,
+                    client_factory=lambda: cast(observed_source.BytesHttpClient, HttpClient(user_agent=ua_obs)),
+                    config=obs_cfg,
+                )
+            except DataReadinessError as exc:
+                if "S&P membership authority envelope is invalid" not in str(exc):
+                    if obs_out.exists():
+                        shutil.rmtree(obs_out, ignore_errors=True)
+                    raise
+                if obs_out.exists():
+                    shutil.rmtree(obs_out, ignore_errors=True)
+                try:
+                    _collect_research_lane_observed_sp500_membership(
+                        base_membership_directory=base_m,
+                        closed_event_directory=ev_d,
+                        output_directory=obs_out,
+                        config=obs_cfg,
+                        user_agent=ua_obs,
+                    )
+                except Exception:
+                    if obs_out.exists():
+                        shutil.rmtree(obs_out, ignore_errors=True)
+                    raise
+            sp_refreshed = True
+            sp_cov_day, sp_label, sp_dir, _ = _inspect_latest_post_panel_sp500_membership(
+                paths, source_cutoff_utc=datetime.now(UTC) + timedelta(seconds=5),
+            )
+            if sp_cov_day is None or sp_cov_day < target_day:
+                raise DataReadinessError(
+                    f"observed S&P 500 refresh completed ({sp_label}) at {sp_cov_day}, still < {target_day.isoformat()}"
+                )
+
+        # 2. Extend the sealed roster from dated name changes and verified terminal ownership.
+        wider_dir = paths.directory(wider_rel)
+        selected_ciks = sorted(json.loads((wider_dir / "selected_ciks.json").read_text(encoding="utf-8"))["selected_ciks"])
+        base_file, base_roster_label, base_roster_df = _resolve_roster_parquet(
+            paths,
+            as_of_date=sealed_holdout.SEALED_HOLDOUT_END,
+            wider_rel=wider_rel,
+            ext_rel=ext_rel,
+            live_auth_rel=live_auth_rel,
+        )
+        reviewed = _reviewed_roster_parent(
+            paths, live_auth_rel, base_file, wider_dir / "selected_ciks.json", target_day, now_utc,
+        )
+        if reviewed is not None:
+            base_file, roster_rel, review = reviewed
+            base_roster_label = roster_rel.as_posix()
+            base_roster_df = cast(Any, pq).read_table(base_file, use_threads=False).to_pandas()
+            if max(base_roster_df["valid_to"]) != date.fromisoformat(review["covered_through"]):
+                raise DataReadinessError("reviewed roster end date differs from its ledger")
+        base_max_to: date = max(base_roster_df["valid_to"])
+
+        transitions, pages = _fetch_name_change_transitions(cfg, base_max_to + timedelta(days=1), target_day)
+        if not cfg.sec_user_agent.strip():
+            raise DataReadinessError("SEC issuer/ticker evidence is required to extend the live roster")
+        sec_client = SecSource(cfg)
+        ct_payload = sec_client.client.get_json(SEC_COMPANY_TICKERS_URL)
+        if not isinstance(ct_payload, dict) or not ct_payload:
+            raise DataReadinessError("missing SEC issuer/ticker directory")
+        sec_owners: dict[str, set[str]] = {}
+        for entry in ct_payload.values():
+            if not isinstance(entry, dict) or not isinstance(entry.get("ticker"), str) or not str(entry.get("cik_str")).isdigit():
+                raise DataReadinessError("malformed SEC issuer/ticker directory")
+            ticker = wider_universe._is_clean_common_symbol(entry["ticker"])
+            if ticker:
+                sec_owners.setdefault(ticker, set()).add(str(entry["cik_str"]).zfill(10))
+        supplemental_owners: list[dict[str, Any]] = []
+        if reviewed is not None:
+            for owner in review["terminal_owner_evidence"]:
+                ticker, cik = owner["ticker"], owner["cik"]
+                if ticker in sec_owners:
+                    continue
+                if target_day > date.fromisoformat(owner["verified_through"]):
+                    renewed = _fresh_supplemental_owner(cfg, sec_client, owner, target_day, now_fn().astimezone(UTC))
+                else:
+                    payload = sec_client.client.get_json(sec_client.submissions_url.format(cik=cik))
+                    if json_sha256(payload) != owner["submissions_sha256"]:
+                        raise DataReadinessError(f"fresh SEC filings require another ownership review for {cik}/{ticker}")
+                    renewed = owner
+                supplemental_owners.append(renewed)
+                sec_owners[ticker] = {cik}
+        # Corroborate any terminal symbol absent from current company_tickers.json against primary SEC Form 25 / 15 filings
+        delisted_owners: list[dict[str, Any]] = []
+        delisted_caps: dict[tuple[str, str], date] = {}
+        last_base_day = max(base_roster_df["valid_to"])
+        sel_set = set(selected_ciks)
+        candidate_missing: set[tuple[str, str]] = set()
+        for r_chk in base_roster_df.to_dict(orient="records"):
+            c_chk, sym_chk = str(r_chk["cik"]), str(r_chk["ticker"])
+            if r_chk["valid_to"] == last_base_day and c_chk in sel_set:
+                cur_sym = sym_chk
+                for _d_tr, old_tr, new_tr in sorted(transitions):
+                    if old_tr == cur_sym and old_tr != new_tr:
+                        cur_sym = new_tr
+                if sec_owners.get(cur_sym) != {c_chk}:
+                    candidate_missing.add((c_chk, cur_sym))
+        for c_miss, sym_miss in sorted(candidate_missing):
+            try:
+                sub_payload = sec_client.client.get_json(sec_client.submissions_url.format(cik=c_miss))
+            except Exception:
+                continue
+            if isinstance(sub_payload, dict):
+                ev_del = _extract_sec_delisting_evidence(
+                    sub_payload, cik=c_miss, ticker=sym_miss, through_day=target_day,
+                )
+                if ev_del is not None:
+                    delisted_owners.append(ev_del)
+                    delisted_caps[(c_miss, sym_miss)] = date.fromisoformat(str(ev_del["terminal_valid_to"]))
+
+        live_roster_df, rename_spans_added = _extend_roster_spans(
+            base_roster_df, sel_set, target_day, transitions, sec_owners, delisted_caps,
+        )
+        live_auth_dir = paths.write(live_auth_rel)
+        live_auth_dir.mkdir(parents=True, exist_ok=True)
+
+        # 3. Incrementally refresh `company_facts.json` for active non-S&P 500 `selected_ciks` older than threshold
+        sp500_active_ciks: set[str] = set()
+        if sp_dir is not None and (sp_dir / "current_anchor.csv").is_file():
+            try:
+                anc_df = pd.read_csv(sp_dir / "current_anchor.csv", dtype=str)
+                for c_val in anc_df.get("cik", []):
+                    c_str = str(c_val or "").strip().zfill(10)
+                    if c_str.isdigit():
+                        sp500_active_ciks.add(c_str)
+            except Exception:
+                pass
+
+        active_roster_ciks = set(
+            live_roster_df.loc[live_roster_df["valid_to"] >= target_day, "cik"].astype(str).tolist()
+        )
+        target_mid_ciks = sorted((set(selected_ciks) - sp500_active_ciks) & active_roster_ciks)
+
+        prior_man_path = live_auth_dir / "_manifest.json"
+        prior_man = (
+            json.loads(prior_man_path.read_text(encoding="utf-8"))
+            if prior_man_path.is_file()
+            else {}
+        )
+        sec_404_ciks: set[str] = set(prior_man.get("sec_404_ciks", [])) if isinstance(prior_man, dict) else set()
+
+        sp500_bf_dir = paths.directory(sp500_backfill_rel)
+        extra_f: Path | None = None
+        try:
+            cand_extra = paths.directory(EXTRA_FACTS_DIR)
+            if cand_extra.is_dir():
+                extra_f = cand_extra
+        except Exception:
+            pass
+        base_facts = existing_company_facts_paths(
+            set(target_mid_ciks),
+            primary_sources=paths.directory(COMPANY_FACTS_DIRECTORY / COMPANY_FACTS_SOURCES),
+            extra_sources=extra_f,
+            backfill_sources=sp500_bf_dir / "company_facts",
+        )
+        w_facts_dir = wider_dir / "company_facts"
+        live_facts_dir = live_auth_dir / "company_facts"
+        live_facts_dir.mkdir(parents=True, exist_ok=True)
+
+        now_epoch = time_mod.time()
+        max_age_sec = max(0, int(refresh_facts_max_age_days)) * 86400.0
+        facts_refreshed = 0
+        for c_id in target_mid_ciks:
+            candidates_p: list[Path] = []
+            if c_id in base_facts and base_facts[c_id].is_file():
+                candidates_p.append(base_facts[c_id])
+            pw = w_facts_dir / c_id / COMPANY_FACTS_FILE
+            if pw.is_file():
+                candidates_p.append(pw)
+            pl = live_facts_dir / c_id / COMPANY_FACTS_FILE
+            if pl.is_file():
+                candidates_p.append(pl)
+
+            if candidates_p:
+                newest_mtime = max(p.stat().st_mtime for p in candidates_p)
+                if (now_epoch - newest_mtime) <= max_age_sec:
+                    continue
+            elif c_id in sec_404_ciks:
+                continue
+
+            try:
+                _, raw_resp = sec_client.fetch_cik_company_facts(c_id)
+            except Exception as exc:
+                if "404" in str(exc):
+                    sec_404_ciks.add(c_id)
+                    continue
+                raise
+            dest_f = live_facts_dir / c_id / COMPANY_FACTS_FILE
+            dest_f.parent.mkdir(parents=True, exist_ok=True)
+            tmp_f = dest_f.with_suffix(".json.tmp")
+            tmp_f.write_bytes(raw_resp.body)
+            tmp_f.replace(dest_f)
+            facts_refreshed += 1
+            if facts_refreshed % 25 == 0:
+                release_unused_process_memory()
+                guard("refresh live company_facts")
+
+
+        observed_done_utc = datetime.now(UTC)
+        if clock_fn is not None:
+            observed_done_utc = now_fn().astimezone(UTC)
+        # Freeze the provider inputs and roster before exposing any of them through the manifest.
+        evidence: dict[str, Any] = {"corporate_action_pages": pages, "sec_company_tickers": ct_payload, "delisted_owners": delisted_owners}
+        if reviewed is not None:
+            evidence.update(reviewed_roster_ledger_sha256=json_sha256(review), supplemental_owners=supplemental_owners)
+        evidence_name = f"roster_inputs/{json_sha256(evidence)}.json"
+        evidence_file = live_auth_dir / evidence_name
+        if not evidence_file.exists():
+            oma._atomic_json(evidence_file, evidence)
+        elif json_sha256(read_json_object(evidence_file)) != json_sha256(evidence):
+            raise DataReadinessError(f"roster input digest mismatch: {evidence_file}")
+        tmp_pq = live_auth_dir / f".roster.{uuid4().hex}.tmp"
+        try:
+            cast(Any, pq).write_table(pa.Table.from_pandas(live_roster_df, preserve_index=False), tmp_pq)
+            if cast(Any, pq).read_metadata(tmp_pq).num_rows != len(live_roster_df):
+                raise DataReadinessError("staged live roster row count mismatch")
+            digest = file_sha256(tmp_pq)
+            roster_name = f"live_roster_{digest}.parquet"
+            roster_file = live_auth_dir / roster_name
+            if roster_file.exists():
+                if file_sha256(roster_file) != digest:
+                    raise DataReadinessError(f"roster digest mismatch: {roster_file}")
+            else:
+                tmp_pq.replace(roster_file)
+        finally:
+            tmp_pq.unlink(missing_ok=True)
+        manifest_payload: dict[str, Any] = {
+            "schema": "market_predictor.research_lane.live_cohort_authorities.v1",
+            "status": "complete",
+            "observed_at_utc": observed_done_utc.isoformat(),
+            "covered_through": target_day.isoformat(),
+            "base_roster_authority": base_roster_label,
+            "base_roster_sha256": file_sha256(base_file),
+            "live_roster_parquet": roster_name,
+            "live_roster_sha256": digest,
+            "name_change_start": (base_max_to + timedelta(days=1)).isoformat(),
+            "roster_inputs": evidence_name,
+            "name_change_page_sha256": [json_sha256(page) for page in pages],
+            "sec_tickers_sha256": json_sha256(ct_payload),
+            "live_roster_rows": len(live_roster_df),
+            "rename_spans_added": rename_spans_added,
+            "sp500_membership_authority": sp_label,
+            "sp500_covered_through": sp_cov_day.isoformat() if sp_cov_day is not None else None,
+            "sp500_refreshed_in_run": sp_refreshed,
+            "active_non_sp500_ciks_checked": len(target_mid_ciks),
+            "company_facts_refreshed_in_run": facts_refreshed,
+            "refresh_facts_max_age_days": refresh_facts_max_age_days,
+            "sec_404_ciks": sorted(sec_404_ciks),
+        }
+        if prior_man:
+            archive = live_auth_dir / "roster_history" / f"{json_sha256(prior_man)}.json"
+            if not archive.exists():
+                oma._atomic_json(archive, prior_man)
+        oma._atomic_json(prior_man_path, manifest_payload)
+        return manifest_payload
+
+
 __all__ = [
     "CANONICAL_INDEX_MEMBERSHIP_REL",
     "DecisionDateMidSmallCohort",
+    "LIVE_COHORT_AUTHORITIES_REL",
+    "LIVE_ROSTER_PARQUET_NAME",
     "OBSERVED_INDEX_MEMBERSHIP_REL",
+    "REFRESH_LIVE_AUTHORITIES_COMMAND",
     "load_decision_date_mid_small_cohort",
+    "refresh_live_mid_small_authorities",
     "verify_mid_small_cohort_authorities",
 ]

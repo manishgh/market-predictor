@@ -71,7 +71,7 @@ MODEL_SCHEMA_VERSION: Final = "market_predictor.research_lane.sec_catalyst_model
 MODEL_ID: Final = "mid_small_beta_neutral_sec_xgb"
 DEFAULT_SEC_MODEL_BUNDLE_DIR: Final = Path("data/research/research_lane/models/mid_small_beta_neutral_sec_xgb")
 MODEL_HORIZONS: Final[tuple[int, ...]] = (10, 21)
-LIVE_SEC_LOOKBACK_DAYS: Final = 105
+LIVE_SEC_LOOKBACK_DAYS: Final = 220
 
 
 def _json_safe(value: Any) -> Any:
