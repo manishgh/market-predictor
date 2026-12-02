@@ -28,7 +28,6 @@ from typing import Any, Final
 import numpy as np
 import pandas as pd
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import (
     HistoricalEpisodeRow,
@@ -799,8 +798,8 @@ def _episode_prediction_metrics(
 
 def run_historical_vix_comparison(
     *,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     output_dir: Path | None = None,
     cohort_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:

@@ -22,7 +22,10 @@ from typing import Any, Final
 import exchange_calendars as xcals
 import pandas as pd
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
+from market_predictor.catalyst_model_lab.archive_audit import (
+    resolve_default_mp_root,
+    resolve_default_tf_root,
+)
 from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, file_sha256, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import SECTOR_TO_ETF
@@ -694,15 +697,17 @@ def _build_single_manifest_from_loaded(
 def build_sp500_prospective_manifest(
     *,
     entry_session_date: date,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
     freeze_cutoff_utc: datetime | None = None,
     output_path: Path | None = None,
 ) -> ProspectiveSp500Manifest:
     """Build and optionally persist a SHA-256-bound point-in-time S&P 500 + permanent SEC CIK manifest."""
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     cal = xcals.get_calendar("XNYS")
-    mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=mp_root, tf_root=tf_root)
+    mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=resolved_mp, tf_root=resolved_tf)
     delta_bytes = constituent_changes_path.read_bytes() if constituent_changes_path is not None else None
     return _build_single_manifest_from_loaded(
         cal=cal,
@@ -721,16 +726,18 @@ def build_sp500_prospective_manifest(
 def build_sp500_prospective_manifests_for_sessions(
     *,
     session_dates: Sequence[date],
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
     freeze_cutoff_by_session: Mapping[date, datetime] | None = None,
 ) -> dict[date, ProspectiveSp500Manifest]:
     """Build one distinct, session-bound frozen S&P 500 manifest per XNYS session date."""
     if not session_dates:
         raise ValueError("session_dates must be non-empty")
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     cal = xcals.get_calendar("XNYS")
-    mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=mp_root, tf_root=tf_root)
+    mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=resolved_mp, tf_root=resolved_tf)
     delta_bytes = constituent_changes_path.read_bytes() if constituent_changes_path is not None else None
     freeze_map = freeze_cutoff_by_session or {}
     out: dict[date, ProspectiveSp500Manifest] = {}

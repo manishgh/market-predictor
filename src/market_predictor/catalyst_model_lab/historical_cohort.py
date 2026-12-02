@@ -23,7 +23,10 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
+from market_predictor.catalyst_model_lab.archive_audit import (
+    resolve_default_mp_root,
+    resolve_default_tf_root,
+)
 from market_predictor.catalyst_model_lab.calendar_clock import MARKET_TIMEZONE, ensure_utc
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, file_sha256, json_sha256
 
@@ -373,17 +376,19 @@ def evaluate_interval_return(
 
 def load_reconciled_corporate_actions(
     *,
-    tf_root: Path = DEFAULT_TF_ROOT,
-    mp_root: Path = DEFAULT_MP_ROOT,
+    tf_root: Path | None = None,
+    mp_root: Path | None = None,
     target_symbols: set[str] | None = None,
 ) -> tuple[dict[str, list[NormalizedCorporateAction]], list[dict[str, Any]], dict[str, Any]]:
     """Normalize corporate actions read-only from TradingFlow catalog.db (864016f2b8) + MP reviewed dispositions."""
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     provenance: list[dict[str, Any]] = []
-    catalog_path = tf_root / "data/research/evidence/catalog.db"
-    obj_root = tf_root / "data/research/evidence/objects"
+    catalog_path = resolved_tf / "data/research/evidence/catalog.db"
+    obj_root = resolved_tf / "data/research/evidence/objects"
 
     refuted_ids: set[str] = set()
-    disp_path = mp_root / "data/research/swing_backtest_reviewed_action_record_dispositions.json"
+    disp_path = resolved_mp / "data/research/swing_backtest_reviewed_action_record_dispositions.json"
     if disp_path.exists():
         disp_raw = json.loads(disp_path.read_text(encoding="utf-8"))
         provenance.append(
@@ -402,8 +407,8 @@ def load_reconciled_corporate_actions(
 
     reviewed_spinoff_ratios: dict[str, tuple[str, float]] = {}
     spin_candidates = [
-        mp_root / "data/research/swing_backtest_reviewed_documented_spin_offs_remaining_request_bound_20261025.json",
-        mp_root / "data/research/swing_backtest_reviewed_documented_spin_offs.json",
+        resolved_mp / "data/research/swing_backtest_reviewed_documented_spin_offs_remaining_request_bound_20261025.json",
+        resolved_mp / "data/research/swing_backtest_reviewed_documented_spin_offs.json",
     ]
     for spin_path in spin_candidates:
         if spin_path.exists():
@@ -694,12 +699,14 @@ def _load_spinoff_daughter_bars_from_tf_catalog(
 
 def build_reconciled_historical_cohort(
     *,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     output_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Reproduce the 3,545 / 696-session historical cohort and execute full timing, CA, identity, and price checks."""
-    mp_data = mp_root / "data"
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
+    mp_data = resolved_mp / "data"
     cal = xcals.get_calendar("XNYS")
     provenance: list[dict[str, Any]] = []
 
@@ -735,8 +742,8 @@ def build_reconciled_historical_cohort(
 
     # 3. Load normalized corporate actions (W2)
     ca_by_symbol, ca_prov, ca_summary = load_reconciled_corporate_actions(
-        tf_root=tf_root,
-        mp_root=mp_root,
+        tf_root=resolved_tf,
+        mp_root=resolved_mp,
         target_symbols=sp_symbols,
     )
     provenance.extend(ca_prov)
@@ -941,7 +948,7 @@ def build_reconciled_historical_cohort(
                     daughter_ranges[dsym] = (act_d, win_hi)
 
     daughter_bars, daughter_prov = _load_spinoff_daughter_bars_from_tf_catalog(
-        tf_root=tf_root,
+        tf_root=resolved_tf,
         daughter_date_ranges=daughter_ranges,
     )
     if daughter_prov is not None:

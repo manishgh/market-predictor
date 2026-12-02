@@ -26,7 +26,10 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 
 import exchange_calendars as xcals
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
+from market_predictor.catalyst_model_lab.archive_audit import (
+    resolve_default_mp_root,
+    resolve_default_tf_root,
+)
 from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp, resolve_overnight_window
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import (
@@ -756,8 +759,8 @@ def _resolve_session_manifests(
         | None
     ) = None,
     manifest: ProspectiveSp500Manifest | None = None,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
 ) -> dict[date, ProspectiveSp500Manifest]:
     """Bind every XNYS session in `decision_dates` to its own verified, date-matched frozen manifest."""
@@ -1083,8 +1086,8 @@ def evaluate_prospective_capture_check(
         | None
     ) = None,
     manifest: ProspectiveSp500Manifest | None = None,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
     expected_session_count: int | None = None,
     output_dir: Path | None = None,
@@ -1109,12 +1112,14 @@ def evaluate_prospective_capture_check(
         expected_session_count=expected_session_count,
     )
     decision_sessions = [d.isoformat() for d in decision_dates]
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     sess_manifests = _resolve_session_manifests(
         decision_dates,
         manifests_by_session=manifests_by_session,
         manifest=manifest,
-        mp_root=mp_root,
-        tf_root=tf_root,
+        mp_root=resolved_mp,
+        tf_root=resolved_tf,
         constituent_changes_path=constituent_changes_path,
     )
 

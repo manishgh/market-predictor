@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -13,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import exchange_calendars as xcals
+import pandas as pd
 import pytest
 
 from market_predictor.catalyst_model_lab.cli import main as cli_main
+from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.prospective_collector import (
     BROKER_ENABLED,
     BrokerDisabledError,
@@ -31,6 +34,131 @@ from market_predictor.catalyst_model_lab.prospective_collector import (
     parse_occ_contract_symbol,
 )
 from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifest
+
+CANONICAL_BASELINE_MANIFEST_SHA256 = "e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9"
+CANONICAL_BASELINE_CONSTITUENTS_SHA256 = "6fb0c5cbaa2cc74b8cf2216c2c2119ad606f73806a81320b21c987f619b428b6"
+CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+BASELINE_SP500_MANIFEST_PATH = CHECKOUT_ROOT / "docs/catalyst_model_lab/baselines/sp500_manifest_20260708.json"
+
+
+def _materialize_manifest_archive_fixture(mp_root: Path, tf_root: Path | None = None) -> tuple[Path, Path]:
+    """Materialize deterministic S&P 500 membership, SEC identity, and security_master fixtures from baseline."""
+    baseline = json.loads(BASELINE_SP500_MANIFEST_PATH.read_text(encoding="utf-8"))
+    mem_rows: list[dict[str, Any]] = []
+    id_rows: list[dict[str, Any]] = []
+    sm_rows: list[dict[str, Any]] = []
+
+    for c in baseline["constituents"]:
+        mem_eff = pd.Timestamp(c["membership_effective_from_utc"])
+        id_eff = pd.Timestamp(c["identity_effective_from_utc"])
+        tickers = [str(c["primary_ticker"]), *[str(st) for st in c["secondary_tickers"]]]
+        for tkr in tickers:
+            mem_rows.append(
+                {
+                    "security_id": f"{c['issuer_id']}:ticker:{tkr}",
+                    "ticker": tkr,
+                    "effective_from_utc": mem_eff,
+                    "effective_to_utc": pd.NaT,
+                    "available_at_utc": mem_eff,
+                    "sector": str(c["sector"]),
+                    "primary_benchmark": str(c["sector_etf"]),
+                    "liquidity_bucket": str(c["liquidity_bucket"]),
+                    "market_cap_bucket": str(c["market_cap_bucket"]),
+                }
+            )
+            id_rows.append(
+                {
+                    "security_id": str(c["issuer_id"]),
+                    "ticker": tkr,
+                    "sec_cik": str(c["sec_cik"]),
+                    "proof_company_name": str(c["company_name"]),
+                    "effective_from_utc": id_eff,
+                    "effective_to_utc": pd.NaT,
+                    "available_at_utc": id_eff,
+                }
+            )
+            if c["tradable_in_security_master"] is not None:
+                sm_rows.append(
+                    {
+                        "symbol": tkr,
+                        "asset_class": "us_equity",
+                        "currency": "USD",
+                        "status": "active",
+                        "tradable": bool(c["tradable_in_security_master"]),
+                        "symbol_ambiguous_in_snapshot": False,
+                    }
+                )
+
+    mem_path = mp_root / "data/canonical/swing_memberships_verified_20190709_20260708_v2.parquet"
+    id_path = mp_root / "data/canonical/sec_identity/sec_identity_20190709_20260708_v2/sec_identity_relations.parquet"
+    mem_path.parent.mkdir(parents=True, exist_ok=True)
+    id_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(mem_rows).to_parquet(mem_path, index=False)
+    pd.DataFrame(id_rows).to_parquet(id_path, index=False)
+
+    resolved_tf = tf_root if tf_root is not None else (mp_root.parent / "trading_flow")
+    cat_path = resolved_tf / "data/research/evidence/catalog.db"
+    if not cat_path.exists():
+        cat_path.parent.mkdir(parents=True, exist_ok=True)
+        sm_tmp = resolved_tf / "data/research/evidence/_tmp_sm.parquet"
+        pd.DataFrame(sm_rows).to_parquet(sm_tmp, index=False)
+        sm_bytes = sm_tmp.read_bytes()
+        sm_tmp.unlink()
+        part_sha = bytes_sha256(sm_bytes)
+        ns = "security_master"
+        blob_path = resolved_tf / "data/research/evidence/objects" / ns / part_sha[:2] / part_sha / "content.bin"
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(sm_bytes)
+        dataset_id = "6720a7d927" + ("0" * 54)
+        cj = json.dumps(
+            {
+                "partitions": [
+                    {
+                        "artifact": {
+                            "content": {"sha256": part_sha},
+                            "objectNamespace": {"value": ns},
+                        }
+                    }
+                ]
+            }
+        )
+        conn = sqlite3.connect(cat_path)
+        try:
+            conn.execute("CREATE TABLE datasets (dataset_id TEXT PRIMARY KEY, canonical_json TEXT NOT NULL)")
+            conn.execute("INSERT INTO datasets (dataset_id, canonical_json) VALUES (?, ?)", (dataset_id, cj))
+            conn.commit()
+        finally:
+            conn.close()
+
+    return mp_root, resolved_tf
+
+
+@pytest.fixture(scope="session")
+def _generated_manifest_archive_roots(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    base = tmp_path_factory.mktemp("portable_sp500_archive")
+    return _materialize_manifest_archive_fixture(base / "market-predictor", base / "trading_flow")
+
+
+@pytest.fixture(autouse=True)
+def _configure_portable_manifest_archive_roots(
+    monkeypatch: pytest.MonkeyPatch,
+    _generated_manifest_archive_roots: tuple[Path, Path],
+) -> None:
+    """Use configured external archive roots orcheckout data when present; otherwise use generated fixtures."""
+    gen_mp, gen_tf = _generated_manifest_archive_roots
+    env_mp = os.environ.get("MARKET_PREDICTOR_ROOT")
+    if env_mp:
+        active_mp = Path(env_mp).resolve()
+    elif (CHECKOUT_ROOT / "data/canonical/swing_memberships_verified_20190709_20260708_v2.parquet").is_file():
+        active_mp = CHECKOUT_ROOT
+    else:
+        active_mp = gen_mp
+        monkeypatch.setenv("MARKET_PREDICTOR_ROOT", str(gen_mp))
+
+    if not os.environ.get("TRADING_FLOW_ROOT"):
+        default_tf_cat = active_mp.parent / "trading_flow/data/research/evidence/catalog.db"
+        if not default_tf_cat.is_file():
+            monkeypatch.setenv("TRADING_FLOW_ROOT", str(gen_tf))
 
 
 def test_occ_symbol_parser_handles_standard_padded_fractional_and_adjusted_roots() -> None:
@@ -1564,11 +1692,21 @@ def test_defect3_conflicting_opra_contract_metadata_across_outer_nested_and_mast
 
 
 def test_market_predictor_research_cli_manifest_and_prospective_replay(tmp_path: Path) -> None:
-    """Verify Market Predictor's normal research_cli executes build-catalyst-lab-sp500-manifest and replay-catalyst-lab-prospective."""
+    """Verify canonical baseline pin, portable research_cli manifest build, and prospective replay."""
     from typer.testing import CliRunner
 
     from market_predictor.research_cli import app as research_app
 
+    # 1. Verify committed canonical baseline manifest pin and internal content hash
+    baseline = json.loads(BASELINE_SP500_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert baseline["manifest_sha256"] == CANONICAL_BASELINE_MANIFEST_SHA256
+    assert baseline["constituents_sha256"] == CANONICAL_BASELINE_CONSTITUENTS_SHA256
+    assert baseline["constituent_issuer_count"] == 497
+    assert baseline["total_active_share_lines"] == 500
+    assert json_sha256({k: v for k, v in baseline.items() if k != "manifest_sha256"}) == CANONICAL_BASELINE_MANIFEST_SHA256
+    assert bytes_sha256(canonical_json_bytes(baseline["constituents"])) == CANONICAL_BASELINE_CONSTITUENTS_SHA256
+
+    # 2. Build manifest via destination research_cli (portable across relocated checkouts & configured roots)
     runner = CliRunner()
     man_out = tmp_path / "mp_sp500_20260708.json"
     r_man = runner.invoke(
@@ -1577,7 +1715,18 @@ def test_market_predictor_research_cli_manifest_and_prospective_replay(tmp_path:
     )
     assert r_man.exit_code == 0, r_man.output
     j_man = json.loads(r_man.stdout)
-    assert j_man["manifest_sha256"] == "e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9"
+    written_man = json.loads(man_out.read_text(encoding="utf-8"))
+
+    assert j_man["constituents_sha256"] == CANONICAL_BASELINE_CONSTITUENTS_SHA256
+    assert j_man["constituent_issuer_count"] == 497
+    assert j_man["total_active_share_lines"] == 500
+    assert written_man["constituents"] == baseline["constituents"]
+    assert written_man["manifest_sha256"] == j_man["manifest_sha256"]
+    assert written_man["manifest_sha256"] == json_sha256({k: v for k, v in written_man.items() if k != "manifest_sha256"})
+    if written_man["input_provenance"] == baseline["input_provenance"]:
+        assert j_man["manifest_sha256"] == CANONICAL_BASELINE_MANIFEST_SHA256
+    else:
+        assert j_man["manifest_sha256"] != CANONICAL_BASELINE_MANIFEST_SHA256
 
     one_day = _build_five_stock_single_session_bundle(date(2026, 7, 8), date(2026, 7, 7))
     b_path = tmp_path / "mp_one_day_bundle.json"
@@ -1603,3 +1752,80 @@ def test_market_predictor_research_cli_manifest_and_prospective_replay(tmp_path:
     j_rep = json.loads(r_ok_1.stdout)
     assert j_rep["usable_straddle_events"] == 5
     assert j_rep["confirmed_usable_straddle_events"] == 5
+
+
+def test_sp500_manifest_relocation_across_two_roots_preserves_constituents_and_nonpath_evidence(tmp_path: Path) -> None:
+    """Verify relocating Market Predictor across two roots preserves constituents_sha256, non-path evidence, and self-hashes."""
+    from typer.testing import CliRunner
+
+    from market_predictor.research_cli import app as research_app
+
+    shared_tf = tmp_path / "shared" / "trading_flow"
+    root_a, _ = _materialize_manifest_archive_fixture(tmp_path / "checkout_a" / "market-predictor", shared_tf)
+    root_b, _ = _materialize_manifest_archive_fixture(tmp_path / "relocated" / "nested" / "market-predictor-copy", shared_tf)
+
+    runner = CliRunner()
+    out_a = tmp_path / "manifest_a.json"
+    out_b = tmp_path / "manifest_b.json"
+
+    res_a = runner.invoke(
+        research_app,
+        [
+            "build-catalyst-lab-sp500-manifest",
+            "--root",
+            str(root_a),
+            "--trading-flow-root",
+            str(shared_tf),
+            "--entry-session-date",
+            "2026-07-08",
+            "--output",
+            str(out_a),
+        ],
+    )
+    res_b = runner.invoke(
+        research_app,
+        [
+            "build-catalyst-lab-sp500-manifest",
+            "--root",
+            str(root_b),
+            "--trading-flow-root",
+            str(shared_tf),
+            "--entry-session-date",
+            "2026-07-08",
+            "--output",
+            str(out_b),
+        ],
+    )
+    assert res_a.exit_code == 0, res_a.output
+    assert res_b.exit_code == 0, res_b.output
+
+    man_a = json.loads(out_a.read_text(encoding="utf-8"))
+    man_b = json.loads(out_b.read_text(encoding="utf-8"))
+
+    # 1. Constituent hashes, counts, and all 497 issuers / 500 share lines match identically
+    assert man_a["constituents_sha256"] == CANONICAL_BASELINE_CONSTITUENTS_SHA256
+    assert man_b["constituents_sha256"] == CANONICAL_BASELINE_CONSTITUENTS_SHA256
+    assert man_a["constituent_issuer_count"] == man_b["constituent_issuer_count"] == 497
+    assert man_a["total_active_share_lines"] == man_b["total_active_share_lines"] == 500
+    assert man_a["constituents"] == man_b["constituents"]
+
+    # 2. Every non-path field and every non-path provenance digest/count matches identically
+    strip_top = {"input_provenance", "manifest_sha256"}
+    assert {k: v for k, v in man_a.items() if k not in strip_top} == {k: v for k, v in man_b.items() if k not in strip_top}
+    nonpath_prov_a = [{k: v for k, v in p.items() if k != "path"} for p in man_a["input_provenance"]]
+    nonpath_prov_b = [{k: v for k, v in p.items() if k != "path"} for p in man_b["input_provenance"]]
+    assert nonpath_prov_a == nonpath_prov_b
+
+    # 3. Relocating only Market Predictor changes the exact two MP provenance paths and therefore full manifest_sha256
+    changed_categories = [
+        pa["category"]
+        for pa, pb in zip(man_a["input_provenance"], man_b["input_provenance"], strict=True)
+        if pa["path"] != pb["path"]
+    ]
+    assert changed_categories == ["sp500_pit_membership_archive", "sec_permanent_identity_archive"]
+    assert man_a["manifest_sha256"] != man_b["manifest_sha256"]
+
+    # 4. Each full manifest verifies deterministically against its own contents
+    for man in (man_a, man_b):
+        assert man["constituents_sha256"] == bytes_sha256(canonical_json_bytes(man["constituents"]))
+        assert man["manifest_sha256"] == json_sha256({k: v for k, v in man.items() if k != "manifest_sha256"})

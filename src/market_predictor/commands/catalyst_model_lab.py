@@ -11,6 +11,15 @@ from typing import Any
 import typer
 
 
+def _resolve_mp_root(root: Path | None) -> Path:
+    if root is not None:
+        return root.resolve()
+    env_mp = os.environ.get("MARKET_PREDICTOR_ROOT")
+    if env_mp:
+        return Path(env_mp).resolve()
+    return Path(__file__).resolve().parents[3]
+
+
 def _resolve_tf_root(root: Path, trading_flow_root: Path | None) -> Path:
     if trading_flow_root is not None:
         return trading_flow_root.resolve()
@@ -25,7 +34,9 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
 
     @app.command("audit-catalyst-lab-coverage")
     def audit_catalyst_lab_coverage(
-        root: Path = typer.Option(Path("."), help="Market Predictor repository root."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
@@ -41,7 +52,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         from market_predictor.catalyst_model_lab.archive_audit import run_offline_archive_audit
         from market_predictor.catalyst_model_lab.hashing import json_sha256
 
-        mp_root = root.resolve()
+        mp_root = _resolve_mp_root(root)
         tf_root = _resolve_tf_root(mp_root, trading_flow_root)
         try:
             report = run_offline_archive_audit(
@@ -163,7 +174,9 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
 
     @app.command("reconcile-catalyst-lab-historical")
     def reconcile_catalyst_lab_historical(
-        root: Path = typer.Option(Path("."), help="Market Predictor repository root."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
@@ -175,7 +188,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         """Reproduce the 3,545 / 696-session historical 8-K Item 2.02 cohort and exclusion waterfall."""
         from market_predictor.catalyst_model_lab.historical_cohort import build_reconciled_historical_cohort
 
-        mp_root = root.resolve()
+        mp_root = _resolve_mp_root(root)
         tf_root = _resolve_tf_root(mp_root, trading_flow_root)
         try:
             bundle = build_reconciled_historical_cohort(mp_root=mp_root, tf_root=tf_root, output_dir=output_dir)
@@ -199,7 +212,9 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
 
     @app.command("compare-catalyst-lab-historical-vix")
     def compare_catalyst_lab_historical_vix(
-        root: Path = typer.Option(Path("."), help="Market Predictor repository root."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
@@ -212,7 +227,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         from market_predictor.catalyst_model_lab.historical_cohort import build_reconciled_historical_cohort
         from market_predictor.catalyst_model_lab.historical_comparison import run_historical_vix_comparison
 
-        mp_root = root.resolve()
+        mp_root = _resolve_mp_root(root)
         tf_root = _resolve_tf_root(mp_root, trading_flow_root)
         try:
             bundle = build_reconciled_historical_cohort(mp_root=mp_root, tf_root=tf_root, output_dir=output_dir)
@@ -239,7 +254,9 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
     @app.command("build-catalyst-lab-sp500-manifest")
     def build_catalyst_lab_sp500_manifest(
         entry_session_date: str = typer.Option(..., help="Target XNYS entry session date (YYYY-MM-DD)."),
-        root: Path = typer.Option(Path("."), help="Market Predictor repository root."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
@@ -249,7 +266,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         """Build a dated point-in-time S&P 500 + permanent SEC CIK manifest frozen before close."""
         from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifest
 
-        mp_root = root.resolve()
+        mp_root = _resolve_mp_root(root)
         tf_root = _resolve_tf_root(mp_root, trading_flow_root)
         try:
             entry_d = date.fromisoformat(entry_session_date.strip())
@@ -281,7 +298,9 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
     @app.command("replay-catalyst-lab-prospective")
     def replay_catalyst_lab_prospective(
         input_path: Path = typer.Option(..., "--input", help="Path to offline prospective capture bundle JSON."),
-        root: Path = typer.Option(Path("."), help="Market Predictor repository root."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
@@ -295,7 +314,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         """Run broker-disabled offline prospective capture replay & outcome-blind D2 coverage check."""
         from market_predictor.catalyst_model_lab.prospective_collector import evaluate_prospective_capture_check
 
-        mp_root = root.resolve()
+        mp_root = _resolve_mp_root(root)
         tf_root = _resolve_tf_root(mp_root, trading_flow_root)
         try:
             bundle = json.loads(input_path.read_text(encoding="utf-8"))
