@@ -1566,3 +1566,99 @@ def test_public_collection_rejects_change_on_second_confirmation_page(
 
     assert client.archive_calls == {0: 2, 1: 2}
     assert not (output_root / "_authority.json").exists()
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        (
+            "Housing benchmark reports annual gain",
+            "<p>Quantities changed, with additional changes in eight cities.</p>"
+            "<p>Our indicators include the S&amp;P 500 and the Dow Jones Industrial Average.</p>",
+        ),
+        (
+            "New index-linked derivatives",
+            "<p>Market makers may add new derivatives.</p>"
+            "<p>The S&amp;P 500 is a product of the index provider.</p>",
+        ),
+        (
+            "New Company Set to Join S&P MidCap 400",
+            "<p>New Co. (NYSE: NEW) will replace Old Co. (NYSE: OLD) in the S&amp;P MidCap 400. "
+            "S&amp;P 500 constituent Large Co. (NYSE: BIG) acquired Old Co.</p>"
+            "<p>Following is a summary of the changes:</p>"
+            "<table><tr><th>Index</th><th>Action</th></tr>"
+            "<tr><td>S&amp;P MidCap 400</td><td>Addition</td></tr></table>",
+        ),
+        (
+            "New Company Set to Join S&P SmallCap 600",
+            "<p>S&amp;P 500 constituent Large Co. acquired Old Co., which will be "
+            "removed from the S&amp;P SmallCap 600.</p>",
+        ),
+        (
+            "Index bulletin",
+            "<h2>S&amp;P 500</h2><p>No announcements.</p>"
+            "<h2>S&amp;P SmallCap 600</h2><p>Old Company will be deleted.</p>",
+        ),
+    ],
+)
+def test_observed_non_sp500_action_has_empty_outcome(title: str, body: str) -> None:
+    assert parse_sp500_changes(
+        f'<div class="wd_news_body">{body}</div>',
+        source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+        published_date=date(2026, 8, 17),
+        allow_verified_no_membership_event=True,
+        source_title=title,
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<p>Another Company will be removed</p><p>from the S&amp;P 500.</p>",
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<p>In the S&amp;P 500:</p><ul><li>An existing company will be dropped.</li></ul>",
+        "<p>New Company will join the S&amp;P SmallCap 600; Other Company will exit the S&amp;P 500.</p>",
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<table><tr><th>Index Name</th><th>Action</th><th>Ticker</th></tr>"
+        "<tr><td>S&amp;P 500</td><td>Suspension</td><td>OLD</td></tr></table>",
+        "<p>S&amp;P 500 constituent Large Co. will move from the S&amp;P 500 to the S&amp;P MidCap 400.</p>",
+        "<p>S&amp;P 500 constituent Large Co. will move to the S&amp;P MidCap 400.</p>",
+        "<h3>S&amp;P 500</h3><p>Another Company will be removed next week.</p>",
+        "<h3>Additions and deletions</h3><p>S&amp;P 500</p><p>Details are pending.</p>",
+        "<p>Another Company will be removed from the</p><p>S&amp;P 500 next week.</p>",
+        "<p>Another Company will replace Old Co. in the index.</p>"
+        "<p>The index in question is the S&amp;P 500.</p>",
+        "<p>S&amp;P 500: constituent update. Another Company will be removed from this index.</p>",
+        "<p>Changes to the index. The index in question is the S&amp;P 500.</p>",
+        "<h2>S&amp;P 500</h2><p>Effective on Monday.</p><ul><li>Old Company will be deleted.</li></ul>",
+    ],
+)
+def test_observed_sp500_assertion_without_supported_rows_fails_closed(body: str) -> None:
+    with pytest.raises(DataReadinessError, match="no structured S&P 500 change rows"):
+        parse_sp500_changes(
+            f'<div class="wd_news_body">{body}</div>',
+            source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+            published_date=date(2026, 8, 17),
+            allow_verified_no_membership_event=True,
+            source_title="New Company Set to Join S&P SmallCap 600",
+        )
+
+
+def test_observed_unsupported_sp500_row_cannot_hide_behind_parsed_row() -> None:
+    html = """
+    <div class="wd_news_body"><table>
+      <tr><th>Effective Date</th><th>Index Name</th><th>Action</th>
+          <th>Company Name</th><th>Ticker</th><th>GICS Sector</th></tr>
+      <tr><td>August 18, 2026</td><td>S&amp;P 500</td><td>Addition</td>
+          <td>New Co</td><td>NEW</td><td>Utilities</td></tr>
+      <tr><td></td><td>S&amp;P 500</td><td>Suspension</td>
+          <td>Old Co</td><td>OLD</td><td>Utilities</td></tr>
+    </table></div>
+    """
+    with pytest.raises(DataReadinessError, match="Unsupported S&P 500 structured action"):
+        parse_sp500_changes(
+            html,
+            source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+            published_date=date(2026, 8, 17),
+            allow_verified_no_membership_event=True,
+        )

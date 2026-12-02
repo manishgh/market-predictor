@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 from bs4 import BeautifulSoup
+from bs4.element import CData, NavigableString, Tag
 
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.core.symbols import normalized_ticker
@@ -29,6 +30,32 @@ SECTOR_BENCHMARKS = {
     "Utilities": "XLU",
 }
 _TABLE_COLUMNS = ("Effective Date", "Index Name", "Action", "Company Name", "Ticker", "GICS Sector")
+_SP500_REFERENCE = re.compile(r"\bS&P\s+500\b", re.IGNORECASE)
+_SP500_LABEL = re.compile(r"(?:the\s+)?S&P\s+500[®™]?(?:\s+Index)?\s*[:.]?", re.IGNORECASE)
+_SP500_INTRODUCTION = re.compile(r"^(?:the\s+)?S&P\s+500[®™]?(?:\s+Index)?\s*:", re.IGNORECASE)
+_MEMBERSHIP_ACTION = re.compile(
+    r"\b(?:adds?|added|additions?|changes?|delet(?:e[sd]?|ions?)|join(?:s|ed|ing)?|"
+    r"leav(?:e[sd]?|ing)|mov(?:e[sd]?|ing)|remov(?:e[sd]?|al|ing)|"
+    r"replac(?:e[sd]?|ing|ements?)|drop(?:s|ped|ping)?|enter(?:s|ed|ing)?|exits?|"
+    r"exclu(?:de[sd]?|sions?)|suspend(?:s|ed|ing)?|suspensions?|"
+    r"rebalanc(?:e[sd]?|ing)|reconstitut(?:e[sd]?|ions?))\b",
+    re.IGNORECASE,
+)
+_OTHER_INDEX_TARGET = re.compile(
+    r"\b(?:in|into|from|of|to)\s+(?:the\s+)?S&P\s+(?:MidCap\s+400|SmallCap\s+600|100)\b",
+    re.IGNORECASE,
+)
+_SP500_CONSTITUENT = re.compile(r"\bS&P\s+500[®™]?\s+constituent\b", re.IGNORECASE)
+_ACQUISITION_CONTEXT = re.compile(r"\b(?:acquir(?:ed|ing)|bought)\b[^;]*,\s*which\b", re.IGNORECASE)
+_HEADING_LEVELS = {f"h{level}": level for level in range(1, 7)}
+_PROSE_BOUNDARIES = {
+    *_HEADING_LEVELS, "article", "aside", "blockquote", "br", "dd", "div", "dt", "footer", "header", "li", "p", "section", "table",
+}
+_SENTENCE_BREAK = re.compile(r"(?<!\bInc\.)(?<!\bCorp\.)(?<!\bCo\.)(?<!\bLtd\.)(?<=[.!?;])\s+", re.IGNORECASE)
+_INDEX_CONTINUATION = re.compile(r"^(?:in|into|from|of|to)\s+(?:the\s+)?S&P\b", re.IGNORECASE)
+_INDEX_ANAPHOR = re.compile(r"\b(?:the|this)\s+index\b", re.IGNORECASE)
+_UNFINISHED_INDEX_TARGET = re.compile(r"\b(?:in|into|from|of|to)(?:\s+the)?$", re.IGNORECASE)
+_ACTION_HEADING = re.compile(r"(?:index\s+)?(?:additions?|deletions?|changes?)(?:\s+and\s+(?:additions?|deletions?))?\s*:?", re.IGNORECASE)
 _LEGACY_TABLE_TITLE = re.compile(r"^S&P\s+500\s+INDEX\s*[-–—]\s*(.+)$", re.IGNORECASE)
 _LEGACY_ACTIONS = {"ADDED": "addition", "DELETED": "deletion"}
 _LEGACY_INVALID_MIDCAP_500_TITLE = re.compile(
@@ -331,12 +358,15 @@ def parse_sp500_changes(
     prose_blocks = [paragraph.get_text(" ", strip=True) for paragraph in body.find_all("p")]
     changes: list[IndexChange] = []
     deferred_rows = 0
+    unparsed_sp500_table = False
     for table in soup.find_all("table"):
         rows = [[cell.get_text(" ", strip=True) for cell in row.find_all(["th", "td"])] for row in table.find_all("tr")]
         if not rows:
             continue
         header = tuple(rows[0])
         if not set(_TABLE_COLUMNS).issubset(header):
+            if allow_verified_no_membership_event and _has_unparsed_sp500_table_rows(rows):
+                unparsed_sp500_table = True
             continue
         positions = {name: header.index(name) for name in _TABLE_COLUMNS}
         last_effective_text: str | None = None
@@ -352,7 +382,13 @@ def parse_sp500_changes(
                 last_effective_text = row_effective_text
             index_name = row[positions["Index Name"]].replace("®", "").strip()
             action = row[positions["Action"]].strip().lower()
-            if index_name != "S&P 500" or action not in {"addition", "deletion"}:
+            if index_name != "S&P 500":
+                if allow_verified_no_membership_event and _SP500_REFERENCE.search(index_name):
+                    raise DataReadinessError(f"Ambiguous S&P 500 structured index in {source_url}: {row}")
+                continue
+            if action not in {"addition", "deletion"}:
+                if allow_verified_no_membership_event:
+                    raise DataReadinessError(f"Unsupported S&P 500 structured action in {source_url}: {row}")
                 continue
             if last_effective_text is None:
                 raise DataReadinessError(f"S&P 500 row has no effective date context in {source_url}: {row}")
@@ -401,10 +437,12 @@ def parse_sp500_changes(
             raise DataReadinessError(f"Official announcement has conflicting duplicate S&P 500 rows: {source_url} {key}")
         unique[key] = item
     parsed = sorted(unique.values(), key=lambda item: (item.effective_at_utc, item.action, item.ticker))
+    if unparsed_sp500_table:
+        raise DataReadinessError(f"Official announcement contains no structured S&P 500 change rows for a membership table: {source_url}")
     no_event_trigger = deferred_rows > 0 or _is_explicitly_deferred_sp500_continuity(body_text)
     if not parsed and no_event_trigger and _all_sp500_prose_assertions_are_deferred(prose_blocks):
         return []
-    if not parsed and allow_verified_no_membership_event and not _has_sp500_membership_assertion([source_title, body_text, *prose_blocks]):
+    if not parsed and allow_verified_no_membership_event and not _has_sp500_membership_assertion(body, source_title):
         return []
     if not parsed:
         raise DataReadinessError(f"Official announcement contains no structured S&P 500 change rows: {source_url}")
@@ -702,16 +740,91 @@ def _all_sp500_prose_assertions_are_deferred(
     )
 
 
-def _has_sp500_membership_assertion(prose_blocks: list[str]) -> bool:
-    action = re.compile(
-        r"\b(?:add|added|addition|change|changes|delete|deleted|deletion|join|joins|"
-        r"leave|leaves|move|moves|remove|removed|removal|replace|replaced|replaces|"
-        r"replacing)\b"
+def _has_sp500_membership_assertion(body: Tag, source_title: str) -> bool:
+    previous = ""
+    index_heading_level = 0
+    for block, heading_level in [(source_title, 0), *_observed_release_blocks(body)]:
+        normalized = " ".join(block.split())
+        if heading_level:
+            if _SP500_LABEL.fullmatch(normalized) or _SP500_INTRODUCTION.match(normalized):
+                index_heading_level = heading_level
+            elif heading_level <= index_heading_level:
+                index_heading_level = 0
+                previous = ""
+        sentences = _SENTENCE_BREAK.split(normalized)
+        for sentence in sentences:
+            if _is_sp500_membership_clause(sentence):
+                return True
+            if index_heading_level and _MEMBERSHIP_ACTION.search(sentence) and not _OTHER_INDEX_TARGET.search(sentence):
+                return True
+            # Keep explicit references to the previous sentence or HTML block in scope.
+            if _continues_index_assertion(previous, sentence) and _is_sp500_membership_clause(f"{previous} {sentence}"):
+                return True
+            previous = sentence
+    return False
+
+
+def _continues_index_assertion(previous: str, current: str) -> bool:
+    return bool(
+        _INDEX_CONTINUATION.match(current)
+        or previous.endswith(":")
+        or _SP500_LABEL.fullmatch(previous)
+        or (_SP500_LABEL.fullmatch(current) and _ACTION_HEADING.fullmatch(previous))
+        or (_INDEX_ANAPHOR.search(previous) and _INDEX_ANAPHOR.match(current))
+        or (_SP500_INTRODUCTION.match(previous) and _INDEX_ANAPHOR.search(current))
+        or (_UNFINISHED_INDEX_TARGET.search(previous) and _SP500_REFERENCE.search(current))
     )
+
+
+def _has_unparsed_sp500_table_rows(rows: list[list[str]]) -> bool:
+    has_action_header = any(cell.casefold() == "action" for cell in rows[0])
     return any(
-        "s&p 500" in normalized and action.search(normalized) is not None
-        for normalized in (" ".join(block.split()).casefold() for block in prose_blocks)
+        (has_action_header and any(_SP500_LABEL.fullmatch(cell) for cell in row))
+        or _is_sp500_membership_clause(" ".join(row))
+        for row in rows
     )
+
+
+def _observed_release_blocks(body: Tag) -> list[tuple[str, int]]:
+    """Keep inline markup in its sentence and separate prose from table cells."""
+    blocks: list[tuple[str, int]] = []
+    parts: list[str] = []
+
+    def walk(tag: Tag, heading_level: int = 0) -> None:
+        for child in tag.children:
+            if type(child) in {NavigableString, CData}:
+                parts.append(str(child))
+            elif isinstance(child, Tag) and child.name not in {"script", "style", "template"}:
+                boundary = child.name in _PROSE_BOUNDARIES
+                child_heading_level = _HEADING_LEVELS.get(child.name, heading_level)
+                if boundary:
+                    finish_block(heading_level)
+                if child.name != "table":
+                    walk(child, child_heading_level)
+                if boundary:
+                    finish_block(child_heading_level)
+
+    def finish_block(heading_level: int = 0) -> None:
+        block = " ".join(parts).strip()
+        if block:
+            blocks.append((block, heading_level))
+        parts.clear()
+
+    walk(body)
+    finish_block()
+    return blocks
+
+
+def _is_sp500_membership_clause(clause: str) -> bool:
+    action = _MEMBERSHIP_ACTION.search(clause)
+    if action is None:
+        return False
+    acquisition = _ACQUISITION_CONTEXT.search(clause, endpos=action.start())
+    if acquisition is not None and _OTHER_INDEX_TARGET.search(clause, pos=action.end()):
+        # A relative clause can announce the acquired company's deletion from another index.
+        prefix = _SP500_CONSTITUENT.sub("", clause[:acquisition.start()])
+        clause = prefix + clause[acquisition.start():]
+    return _SP500_REFERENCE.search(clause) is not None
 
 
 def _contains_independent_effective_timing(value: str) -> bool:
