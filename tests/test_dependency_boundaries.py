@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 import tomllib
 import unittest
 from pathlib import Path
+from typing import Any, ClassVar
 
 ROOT = Path(__file__).resolve().parents[1]
 OPTIONAL_PACKAGES = {
     "azure-identity",
     "azure-storage-blob",
     "beautifulsoup4",
+    "pypdf",
     "torch",
     "transformers",
     "xgboost",
@@ -32,6 +37,9 @@ def _locked_names(path: Path) -> set[str]:
 
 
 class DependencyBoundaryTests(unittest.TestCase):
+    configuration: ClassVar[dict[str, Any]]
+    project: ClassVar[dict[str, Any]]
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.configuration = tomllib.loads(
@@ -67,6 +75,7 @@ class DependencyBoundaryTests(unittest.TestCase):
             "azure-identity",
             "azure-storage-blob",
             "beautifulsoup4",
+            "pypdf",
             "yfinance",
         }
         training = {"torch", "transformers", "xgboost"}
@@ -104,10 +113,12 @@ class DependencyBoundaryTests(unittest.TestCase):
                 "azure-identity",
                 "azure-storage-blob",
                 "beautifulsoup4",
+                "pypdf",
                 "yfinance",
             }.issubset(collection)
         )
         self.assertTrue({"torch", "transformers", "xgboost"}.issubset(training))
+        self.assertTrue({"pypdf"}.isdisjoint(training))
         self.assertTrue(
             {
                 "azure-identity",
@@ -119,6 +130,7 @@ class DependencyBoundaryTests(unittest.TestCase):
                 "mypy",
                 "pip-audit",
                 "pip-licenses",
+                "pypdf",
                 "ruff",
                 "uv",
                 "xgboost",
@@ -164,6 +176,42 @@ class DependencyBoundaryTests(unittest.TestCase):
                     else len(text)
                 )
                 self.assertIn("--hash=sha256:", text[start.start() : end])
+
+
+    def test_production_imports_exclude_optional_collection_and_research_dependencies(
+        self,
+    ) -> None:
+        script = (
+            "import json, sys; "
+            "import market_predictor.production_cli; "
+            "import market_predictor.api; "
+            "print(json.dumps(sorted(sys.modules)))"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        loaded = set(json.loads(completed.stdout))
+        forbidden_roots = {
+            "azure",
+            "bs4",
+            "pypdf",
+            "torch",
+            "transformers",
+            "xgboost",
+            "yfinance",
+            "market_predictor.catalyst_model_lab",
+            "market_predictor.collection_cli",
+            "market_predictor.research_cli",
+        }
+        offending = sorted(
+            mod
+            for mod in loaded
+            if any(mod == root or mod.startswith(f"{root}.") for root in forbidden_roots)
+        )
+        self.assertEqual(offending, [])
 
 
 if __name__ == "__main__":
