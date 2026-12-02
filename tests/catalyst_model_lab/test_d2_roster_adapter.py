@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 from datetime import date
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -11,23 +13,57 @@ import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
+from market_predictor.catalyst_model_lab import d2_roster_adapter
 from market_predictor.catalyst_model_lab.d2_roster_adapter import (
     DEFAULT_AUG15_EVENTS_REL,
     DEFAULT_AUG15_MEMBERSHIP_REL,
     DEFAULT_AUG15_RAW_ARCHIVE_REL,
+    DEFAULT_JULY_MEMBERSHIP_REL,
     DEFAULT_LIVE_ROSTER_SPANS_REL,
     DEFAULT_SP500_OBSERVED_REL,
     build_proposed_sp500_session_delta,
 )
-from market_predictor.catalyst_model_lab.hashing import file_sha256
+from market_predictor.catalyst_model_lab.hashing import file_sha256, json_sha256
+from market_predictor.catalyst_model_lab.prospective_manifest import (
+    build_sp500_prospective_manifest,
+    build_sp500_prospective_manifests_for_sessions,
+)
 from market_predictor.research_cli import app as research_app
+from market_predictor.sources.spglobal.archive import SEARCH_PAGE_SIZE
 from tests.catalyst_model_lab.test_prospective_manifest_and_collector import (
     BASELINE_SP500_MANIFEST_PATH,
     _materialize_manifest_archive_fixture,
 )
 
 
-def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
+def _write_json(path: Path, payload: Any) -> None:
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _seal_observed_snapshot(snapshot: Path, manifest: dict[str, Any]) -> None:
+    units = [json.loads(path.read_bytes()) for path in (snapshot / "units").glob("*.json")]
+    ordered = [
+        unit for role in ("search_page", "release", "anchor", "identity_anchor")
+        for unit in sorted((u for u in units if u["role"] == role), key=lambda u: u.get("source_url", u["unit_id"]))
+    ]
+    request = json.loads((snapshot / "_request.json").read_bytes())
+    _write_json(snapshot / "memberships.parquet.manifest.json", {
+        "artifact_sha256": manifest["membership_sha256"],
+        "rows": manifest["membership_intervals"],
+        "inputs": {
+            "base_membership_table_sha256": request["base_membership_table_sha256"],
+            "request_sha256": request["request_sha256"],
+            "observation_unit_set_sha256": json_sha256(ordered),
+        },
+    })
+    _write_json(snapshot / "_manifest.json", manifest)
+    _write_json(snapshot / "_authority.json", {
+        "state": "observed_membership_complete", "artifact": "_manifest.json",
+        "artifact_sha256": file_sha256(snapshot / "_manifest.json"), "request_sha256": request["request_sha256"],
+    })
+
+
+def _build_synthetic_d2_mp_root(base_dir: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """Build a self-contained Market Predictor + TradingFlow fixture tree with full D2 S&P 500 authorities."""
     mp_root, tf_root = _materialize_manifest_archive_fixture(base_dir / "mp", base_dir / "tf")
     baseline = json.loads(BASELINE_SP500_MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -83,6 +119,31 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
     mem_pq = mem_dir / "memberships.parquet"
     pd.DataFrame(aug_rows).to_parquet(mem_pq, index=False)
 
+    july_dir = mp_root / DEFAULT_JULY_MEMBERSHIP_REL
+    july_dir.mkdir(parents=True)
+    july_membership = july_dir / "memberships.parquet"
+    july_memberships = pd.DataFrame(aug_rows[:-1])
+    july_memberships.to_parquet(july_membership, index=False)
+    july_pins = {
+        "schema": "edge_rebuild.sp500_membership_extension_parent.v1",
+        "start_date": "2018-05-29",
+        "cutoff_date": "2026-07-08",
+        "membership_table_sha256": file_sha256(july_membership),
+        "universe_sha256": json_sha256(list(zip(july_memberships["ticker"], july_memberships["security_id"], strict=True))),
+    }
+    _write_json(july_dir / "_manifest.json", {
+        "status": "complete", "start_date": july_pins["start_date"], "cutoff_date": july_pins["cutoff_date"],
+        "membership_artifact": {"sha256": july_pins["membership_table_sha256"]},
+        "universe_sha256": july_pins["universe_sha256"],
+    })
+    july_pins["manifest_sha256"] = file_sha256(july_dir / "_manifest.json")
+    _write_json(july_dir / "_authority.json", {
+        "state": "membership_complete", "artifact_sha256": july_pins["manifest_sha256"],
+        "universe_sha256": july_pins["universe_sha256"],
+    })
+    july_pins["authority_sha256"] = file_sha256(july_dir / "_authority.json")
+    monkeypatch.setattr(d2_roster_adapter, "_JULY_PARENT_PINS", july_pins)
+
     exclusions = [
         {"effective_at_utc": "2026-03-23T04:00:00+00:00", "reason": "addition_absent_from_cutoff_anchor_replay", "ticker": t}
         for t in ("SATS", "CDAY", "BMS", "GDI", "FLT")
@@ -96,7 +157,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "status": "complete",
                 "cutoff_date": "2026-08-15",
                 "excluded_security_count": 5,
-                "extension_parent": {"cutoff_date": "2026-07-08", "manifest_sha256": "097e" * 16},
+                "extension_parent": july_pins,
                 "membership_artifact": {"path": "memberships.parquet", "sha256": file_sha256(mem_pq)},
                 "exclusion_artifact": {"path": "security_exclusions.json", "sha256": file_sha256(excl_p)},
             },
@@ -167,6 +228,10 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
         ),
         encoding="utf-8",
     )
+    _write_json(raw_dir / "_authority.json", {
+        "release_set_sha256": rel_set_sha, "state": "raw_complete",
+        "artifact_sha256": file_sha256(raw_dir / "_manifest.json"),
+    })
 
     # 3. `live_roster_spans.parquet` with expired 2020 SN row (`0001528837`, Sanchez Energy)
     lrs_p = mp_root / DEFAULT_LIVE_ROSTER_SPANS_REL
@@ -191,6 +256,54 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
         sdir = mp_root / DEFAULT_SP500_OBSERVED_REL / name
         (sdir / "units").mkdir(parents=True, exist_ok=True)
         (sdir / "bodies").mkdir(parents=True, exist_ok=True)
+        request = {
+            "base_membership_table_sha256": file_sha256(mem_pq),
+            "closed_cutoff_date": "2026-08-15",
+            "closed_events_sha256": file_sha256(ev_p),
+        }
+        request_sha = json_sha256(request)
+        _write_json(sdir / "_request.json", {**request, "request_sha256": request_sha})
+
+        def receipt(role: str, unit_id: str, url: str, body: bytes, time: str, **fields: Any) -> str:
+            body_path = sdir / "bodies" / f"{unit_id}.bin"
+            body_path.write_bytes(body)
+            digest = file_sha256(body_path)
+            _write_json(sdir / "units" / f"{unit_id}.json", {
+                "schema": "edge_rebuild.sp500_observed_http_unit", "status_code": 200,
+                "role": role, "unit_id": unit_id, "request_sha256": request_sha,
+                "body_path": body_path.relative_to(sdir).as_posix(), "body_sha256": digest,
+                "body_length": len(body), "retrieved_at_utc": time, "final_url": url, **fields,
+            })
+            return digest
+
+        published_urls = [sn_url, vylr_url] + [
+            f"https://press.spglobal.com/2026-08-15-synthetic-archive-entry-{i}" for i in range(SEARCH_PAGE_SIZE - 2)
+        ]
+        search_body = "<html>" + "".join(f'<a href="{url}">Test archive entry</a>' for url in published_urls) + "</html>"
+        receipt("search_page", "search-0", "https://press.spglobal.com/", search_body.encode(), obs_utc, page_number=0)
+        vylr_at = "2026-11-22T20:42:30.532909+00:00"
+        sn_at = "2026-11-27T18:20:19.365202+00:00"
+
+        def table(headings: tuple[str, ...], rows: list[tuple[str, ...]], *, table_id: str = "") -> bytes:
+            header = "<tr>" + "".join(f"<th>{escape(title)}</th>" for title in headings) + "</tr>"
+            body = "".join("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in row) + "</tr>" for row in rows)
+            return f'<html><table id="{table_id}">{header}{body}</table></html>'.encode()
+
+        release_headings = ("Effective Date", "Index Name", "Action", "Company Name", "Ticker", "GICS Sector")
+        vylr_body = table(release_headings, [
+            ("2026-10-01", "S&P 500", "Addition", "Vylor", "VYLR", "Consumer Staples"),
+            ("2026-10-06", "S&P 500", "Addition", "Twilio", "TWLO", "Information Technology"),
+            ("2026-10-06", "S&P 500", "Deletion", "Corteva", "CTVA", "Materials"),
+            ("2026-10-06", "S&P 500", "Deletion", "Warner Bros. Discovery", "WBD", "Communication Services"),
+        ])
+        sn_body = table(release_headings, [
+            ("2026-12-02", "S&P 500", "Addition", "SharkNinja", "SN", "Consumer Discretionary"),
+            ("2026-12-02", "S&P 500", "Deletion", "AES", "AES", "Utilities"),
+        ])
+        vylr_sha = receipt("release", "release-vylr", vylr_url, vylr_body, vylr_at,
+                           source_url=vylr_url, published_date="2026-10-01")
+        sn_sha = receipt("release", "release-sn", sn_url, sn_body, sn_at,
+                         source_url=sn_url, published_date="2026-11-23")
 
         obs_df = pd.DataFrame(aug_rows).copy()
         # Add VYLR + TWLO and remove CTVA + WBD so active line count remains 503
@@ -248,19 +361,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "8": {"cik_str": 906107, "ticker": "VMRK", "title": "VERIMARK RESIDENTIAL"},
             }
         ).encode("utf-8")
-        body_p = sdir / "bodies/sec_ct.json"
-        body_p.write_bytes(ct_body)
-        (sdir / "units/identity_anchor.json").write_text(
-            json.dumps(
-                {
-                    "role": "identity_anchor",
-                    "body_path": "bodies/sec_ct.json",
-                    "body_sha256": file_sha256(body_p),
-                    "retrieved_at_utc": obs_utc,
-                }
-            ),
-            encoding="utf-8",
-        )
+        receipt("identity_anchor", "identity_anchor", "https://www.sec.gov/files/company_tickers.json", ct_body, obs_utc)
 
         # Anchor CSV
         act_obs = obs_df[obs_df["effective_to_utc"].isna()]
@@ -275,6 +376,12 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
             for r in act_obs.itertuples(index=False)
         ]
         pd.DataFrame(anc_rows).to_csv(sdir / "current_anchor.csv", index=False)
+        anchor_body = table(
+            ("Symbol", "Security", "GICS Sector", "GICS Sub-Industry", "CIK"),
+            [(r["ticker"], r["company"], r["sector"], r["industry"], r["cik"]) for r in anc_rows],
+            table_id="constituents",
+        )
+        receipt("anchor", "anchor", "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", anchor_body, obs_utc)
 
         observed_events = [
             {
@@ -284,7 +391,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Consumer Staples",
                 "effective_at_utc": "2026-10-01T04:00:00+00:00",
                 "source_published_date": "2026-10-01",
-                "source_sha256": "953d" * 16,
+                "source_sha256": vylr_sha,
                 "source_url": vylr_url,
             },
             {
@@ -294,7 +401,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Information Technology",
                 "effective_at_utc": "2026-10-06T04:00:00+00:00",
                 "source_published_date": "2026-10-01",
-                "source_sha256": "953d" * 16,
+                "source_sha256": vylr_sha,
                 "source_url": vylr_url,
             },
             {
@@ -304,7 +411,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Materials",
                 "effective_at_utc": "2026-10-06T04:00:00+00:00",
                 "source_published_date": "2026-10-01",
-                "source_sha256": "953d" * 16,
+                "source_sha256": vylr_sha,
                 "source_url": vylr_url,
             },
             {
@@ -314,7 +421,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Communication Services",
                 "effective_at_utc": "2026-10-06T04:00:00+00:00",
                 "source_published_date": "2026-10-01",
-                "source_sha256": "953d" * 16,
+                "source_sha256": vylr_sha,
                 "source_url": vylr_url,
             },
         ]
@@ -326,7 +433,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Consumer Discretionary",
                 "effective_at_utc": "2026-12-02T05:00:00+00:00",
                 "source_published_date": "2026-11-23",
-                "source_sha256": "344c" * 16,
+                "source_sha256": sn_sha,
                 "source_url": sn_url,
             },
             {
@@ -336,7 +443,7 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                 "sector": "Utilities",
                 "effective_at_utc": "2026-12-02T05:00:00+00:00",
                 "source_published_date": "2026-11-23",
-                "source_sha256": "344c" * 16,
+                "source_sha256": sn_sha,
                 "source_url": sn_url,
             },
         ]
@@ -348,16 +455,16 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
                     {
                         "source_url": vylr_url,
                         "published_date": "2026-10-01",
-                        "source_sha256": "953d" * 16,
-                        "first_observed_at_utc": "2026-11-22T20:42:30.532909+00:00",
+                        "source_sha256": vylr_sha,
+                        "first_observed_at_utc": vylr_at,
                         "disposition": "membership_event",
                         "event_count": 4,
                     },
                     {
                         "source_url": sn_url,
                         "published_date": "2026-11-23",
-                        "source_sha256": "344c" * 16,
-                        "first_observed_at_utc": "2026-11-27T18:20:19.365202+00:00",
+                        "source_sha256": sn_sha,
+                        "first_observed_at_utc": sn_at,
                         "disposition": "membership_event",
                         "event_count": 2,
                     },
@@ -366,31 +473,44 @@ def _build_synthetic_d2_mp_root(base_dir: Path) -> tuple[Path, Path]:
             ),
             encoding="utf-8",
         )
-        (sdir / "_manifest.json").write_text(
-            json.dumps(
-                {
+        _seal_observed_snapshot(sdir, {
+                    "schema": "market_predictor.research_lane.sp500_observed_manifest.v1",
                     "status": "complete",
+                    "request_sha256": request_sha,
+                    "closed_cutoff_date": "2026-08-15",
                     "observed_at_utc": obs_utc,
                     "effective_horizon_date": horizon_d,
                     "anchor_constituent_count": len(anc_rows),
                     "membership_sha256": file_sha256(obs_pq),
+                    "membership_intervals": len(obs_df),
+                    "security_count": int(obs_df["security_id"].nunique()),
+                    "ticker_count": int(obs_df["ticker"].nunique()),
+                    "observed_event_count": len(observed_events) + len(pending),
+                    "pending_change_count": len(pending),
+                    "official_search_page_count": 1,
+                    "new_release_count": 2,
+                    **{key: {"path": filename, "sha256": file_sha256(sdir / filename)}
+                        for key, filename in (
+                            ("membership_artifact", "memberships.parquet"), ("anchor_artifact", "current_anchor.csv"),
+                            ("event_artifact", "observed_events.json"), ("outcome_artifact", "release_outcomes.json"),
+                            ("pending_artifact", "pending_changes.json"),
+                        )},
                     "production_ready": False,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        })
 
     # Snapshot 1: Nov 27 18:20:20Z (early observation of SN/AES pending change)
     _write_obs_snapshot("sp500_observed_20261127T182014Z", "2026-11-27T18:20:20.421745+00:00", "2026-11-27")
     # Snapshot 2: Nov 30 21:35:36Z (LATE for Dec 1's 20:40:00Z freeze!)
     _write_obs_snapshot("sp500_observed_20261130T213529Z", "2026-11-30T21:35:36.767007+00:00", "2026-11-30")
+    _write_obs_snapshot("sp500_observed_20261201T213518Z", "2026-12-01T21:35:24.000000+00:00", "2026-12-01")
     return mp_root, tf_root
 
 
-def test_d2_adapter_blocks_late_nov30_capture_for_dec1_and_same_day_oct1_without_intraday_proof(tmp_path: Path) -> None:
+def test_d2_adapter_blocks_late_nov30_capture_for_dec1_and_same_day_oct1_without_intraday_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify Nov 30 21:35:36Z fails closed for Dec 1 (20:40Z freeze) and Oct 1 VYLR fails without pre-freeze proof."""
-    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path / "env1")
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path / "env1", monkeypatch)
     deltas_dir = tmp_path / "deltas"
     rosters_dir = tmp_path / "verified_rosters"
 
@@ -420,86 +540,40 @@ def test_d2_adapter_blocks_late_nov30_capture_for_dec1_and_same_day_oct1_without
     assert res_oct1.manifest.eligible_for_live_capture is False
     assert res_oct1.verified_roster_path is None
 
-    # 3. Aug 5 (`FERG`/`EA` in closed archive retrieved 2026-08-16T06:58Z) fails closed without timely proof,
-    #    and succeeds when explicit timestamped timely proof <= 2026-08-04T19:40:00Z is provided!
-    res_aug5_unproven = build_proposed_sp500_session_delta(
-        entry_session_date=date(2026, 8, 5),
-        mp_root=mp_root,
-        tf_root=tf_root,
-        delta_output_dir=deltas_dir,
+    # The saved August archive was observed after this entry session's roster freeze.
+    res_aug5 = build_proposed_sp500_session_delta(
+        entry_session_date=date(2026, 8, 5), mp_root=mp_root, tf_root=tf_root, delta_output_dir=deltas_dir,
     )
-    assert res_aug5_unproven.manifest.eligible_for_live_capture is False
-    assert res_aug5_unproven.manifest.manifest_status == "BLOCKED_LATE_DELTA_VERIFICATION_AFTER_FREEZE"
-
-    proof_p = tmp_path / "aug5_timely_proof.json"
-    proof_p.write_text(
-        json.dumps(
-            {
-                "proofs": [
-                    {
-                        "source_url": "interval://2026-07-09..2026-08-15",
-                        "verified_available_at_utc": "2026-08-04T19:00:00+00:00",
-                        "proof_reference": "archived-press-feed-20260804",
-                    },
-                    {
-                        "source_url": "https://press.spglobal.com/2026-07-31-Ferguson-Set-to-Join-S-P-500",
-                        "verified_available_at_utc": "2026-07-31T21:15:00+00:00",
-                        "proof_reference": "spglobal-wire-20260731T2115Z",
-                    },
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    # Before Aug 5 (`2026-08-04`, with proof at `2026-08-03T19:00Z`): EA still active, FERG not yet active!
-    proof_aug4 = tmp_path / "aug4_timely_proof.json"
-    proof_aug4.write_text(
-        json.dumps(
-            {
-                "proofs": [
-                    {
-                        "source_url": "interval://2026-07-09..2026-08-15",
-                        "verified_available_at_utc": "2026-08-03T19:00:00+00:00",
-                        "proof_reference": "archived-press-feed-20260803",
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    res_aug4_ok = build_proposed_sp500_session_delta(
-        entry_session_date=date(2026, 8, 4),
-        mp_root=mp_root,
-        tf_root=tf_root,
-        timely_proof_path=proof_aug4,
-        delta_output_dir=deltas_dir,
-        verified_roster_output_dir=rosters_dir,
-    )
-    assert res_aug4_ok.manifest.eligible_for_live_capture is True
-    assert res_aug4_ok.manifest.constituent_issuer_count == 500
-    assert res_aug4_ok.manifest.total_active_share_lines == 503
-    assert res_aug4_ok.manifest.resolve_ticker("EA")[0] is not None
-    assert res_aug4_ok.manifest.resolve_ticker("FERG")[0] is None
-
-    res_aug5_ok = build_proposed_sp500_session_delta(
-        entry_session_date=date(2026, 8, 5),
-        mp_root=mp_root,
-        tf_root=tf_root,
-        timely_proof_path=proof_p,
-        delta_output_dir=deltas_dir,
-        verified_roster_output_dir=rosters_dir,
-    )
-    assert res_aug5_ok.manifest.eligible_for_live_capture is True
-    assert res_aug5_ok.manifest.constituent_issuer_count == 500
-    assert res_aug5_ok.manifest.total_active_share_lines == 503
-    assert res_aug5_ok.manifest.resolve_ticker("FERG")[0] is not None
-    assert res_aug5_ok.manifest.resolve_ticker("EA")[0] is None
+    assert res_aug5.manifest.manifest_status == "BLOCKED_LATE_DELTA_VERIFICATION_AFTER_FREEZE"
 
 
-def test_d2_adapter_sn_addition_aes_deletion_dec2_and_expired_sn_cik_rejection(tmp_path: Path) -> None:
-    """Verify timely pre-freeze snapshots qualify Dec 1 (pre-SN/AES) and Dec 2 (SN=0001957132 added, AES removed)."""
-    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path / "env2")
+@pytest.mark.parametrize("scope", ["interval", "release"])
+def test_d2_adapter_rejects_self_attested_timely_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str,
+) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    raw_dir = mp_root / DEFAULT_AUG15_RAW_ARCHIVE_REL
+    interval_digest = file_sha256(raw_dir / "_manifest.json")
+    release = json.loads((raw_dir / "_manifest.json").read_bytes())["releases"][0]
+    proof_path = tmp_path / "timely_proof.json"
+    url, digest = ("interval://2026-07-09..2026-08-15", interval_digest) if scope == "interval" else (release["url"], release["sha256"])
+    proof = {"source_url": url, "proof_sha256": digest, "verified_available_at_utc": "2026-08-03T19:00:00+00:00"}
+    _write_json(proof_path, {"proofs": [proof]})
+    with pytest.raises(ValueError, match="Timely proof does not match the retained source digest and observation time"):
+        build_proposed_sp500_session_delta(
+            entry_session_date=date(2026, 8, 5), mp_root=mp_root, tf_root=tf_root, timely_proof_path=proof_path,
+        )
 
+    proof["verified_available_at_utc"] = release["retrieved_at_utc"]
+    _write_json(proof_path, {"proofs": [proof]})
+    result = build_proposed_sp500_session_delta(
+        entry_session_date=date(2026, 8, 5), mp_root=mp_root, tf_root=tf_root, timely_proof_path=proof_path,
+    )
+    assert result.delta_document["upstream_evidence"]["timely_proof_sha256"] == file_sha256(proof_path)
+    assert result.manifest.manifest_status == "BLOCKED_LATE_DELTA_VERIFICATION_AFTER_FREEZE"
+
+
+def _add_timely_december_snapshots(mp_root: Path) -> None:
     # Add timely pre-freeze snapshots on Nov 30 at 20:35Z (<= 20:40Z freeze for Dec 1)
     # and Dec 1 at 20:35Z (<= 20:40Z freeze for Dec 2)!
     obs_root = mp_root / DEFAULT_SP500_OBSERVED_REL
@@ -509,17 +583,149 @@ def test_d2_adapter_sn_addition_aes_deletion_dec2_and_expired_sn_cik_rejection(t
         ("sp500_observed_20261201T203500Z", "2026-12-01T20:35:00+00:00", "2026-12-01"),
     ):
         dst = obs_root / snap_name
-        dst.mkdir(parents=True, exist_ok=True)
-        for sub in ("units", "bodies"):
-            (dst / sub).mkdir(parents=True, exist_ok=True)
-            for fp in (nov30_late / sub).iterdir():
-                (dst / sub / fp.name).write_bytes(fp.read_bytes())
-        for fn in ("memberships.parquet", "current_anchor.csv", "observed_events.json", "pending_changes.json", "release_outcomes.json"):
-            (dst / fn).write_bytes((nov30_late / fn).read_bytes())
+        shutil.copytree(nov30_late, dst)
         man = json.loads((nov30_late / "_manifest.json").read_text(encoding="utf-8"))
         man["observed_at_utc"] = obs_ts
         man["effective_horizon_date"] = horizon_s
-        (dst / "_manifest.json").write_text(json.dumps(man, indent=2), encoding="utf-8")
+        for path in (dst / "units").glob("*.json"):
+            unit = json.loads(path.read_bytes())
+            if unit["role"] != "release":
+                unit["retrieved_at_utc"] = obs_ts
+                _write_json(path, unit)
+        _seal_observed_snapshot(dst, man)
+
+
+@pytest.mark.parametrize("pin", ["manifest_sha256", "membership_table_sha256", "authority_sha256", "universe_sha256"])
+def test_d2_adapter_rejects_wrong_july_parent_pin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    _add_timely_december_snapshots(mp_root)
+    parent_path = mp_root / DEFAULT_AUG15_MEMBERSHIP_REL / "_manifest.json"
+    parent = json.loads(parent_path.read_bytes())
+    parent["extension_parent"][pin] = "0" * 64
+    parent_path.write_text(json.dumps(parent), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="July.*parent"):
+        build_proposed_sp500_session_delta(entry_session_date=date(2026, 12, 2), mp_root=mp_root, tf_root=tf_root)
+
+
+@pytest.mark.parametrize("mutation", ["missing_pending", "truncated_events", "wrong_event", "missing_receipt", "coordinated_strip"])
+def test_d2_adapter_rejects_incomplete_observed_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str,
+) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    _add_timely_december_snapshots(mp_root)
+    observed = mp_root / DEFAULT_SP500_OBSERVED_REL / "sp500_observed_20261201T203500Z"
+    if mutation == "missing_pending":
+        (observed / "pending_changes.json").unlink()
+    elif mutation == "missing_receipt":
+        (observed / "release_outcomes.json").unlink()
+    else:
+        events_path = observed / "observed_events.json"
+        events = json.loads(events_path.read_bytes())
+        if mutation in {"truncated_events", "coordinated_strip"}:
+            events = [event for event in events if event["ticker"] not in {"SN", "AES"}]
+        else:
+            next(event for event in events if event["ticker"] == "SN")["ticker"] = "ZZZ"
+        events_path.write_text(json.dumps(events), encoding="utf-8")
+        if mutation == "coordinated_strip":
+            pending_path = observed / "pending_changes.json"
+            _write_json(pending_path, [])
+            outcomes_path = observed / "release_outcomes.json"
+            outcomes = json.loads(outcomes_path.read_bytes())
+            for outcome in outcomes:
+                if "SharkNinja" in outcome["source_url"]:
+                    outcome["event_count"] = 0
+                    outcome["disposition"] = "no_membership_event_verified_by_anchor"
+            _write_json(outcomes_path, outcomes)
+            manifest = json.loads((observed / "_manifest.json").read_bytes())
+            for key, path in (("event_artifact", events_path), ("pending_artifact", pending_path), ("outcome_artifact", outcomes_path)):
+                manifest[key]["sha256"] = file_sha256(path)
+            manifest["observed_event_count"] = len(events)
+            manifest["pending_change_count"] = 0
+            _seal_observed_snapshot(observed, manifest)
+
+    with pytest.raises(ValueError, match="Observed S&P 500"):
+        build_proposed_sp500_session_delta(entry_session_date=date(2026, 12, 2), mp_root=mp_root, tf_root=tf_root)
+
+
+def test_d2_adapter_retry_revokes_the_published_roster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    _add_timely_december_snapshots(mp_root)
+    observed = mp_root / DEFAULT_SP500_OBSERVED_REL / "sp500_observed_20261201T203500Z"
+    late_observed = tmp_path / "late-observed"
+    late_observed.mkdir()
+    for snapshot in (mp_root / DEFAULT_SP500_OBSERVED_REL).iterdir():
+        if "203500Z" not in snapshot.name:
+            shutil.copytree(snapshot, late_observed / snapshot.name)
+    session = date(2026, 12, 2)
+    deltas = tmp_path / "deltas"
+    rosters = tmp_path / "rosters"
+
+    def publish(observed_root: Path) -> Any:
+        return build_proposed_sp500_session_delta(
+            entry_session_date=session, mp_root=mp_root, tf_root=tf_root,
+            observed_root=observed_root, delta_output_dir=deltas, verified_roster_output_dir=rosters,
+        )
+
+    def read() -> Any:
+        return build_sp500_prospective_manifests_for_sessions(
+            session_dates=[session], mp_root=mp_root, tf_root=tf_root,
+            constituent_changes_path=deltas / f"{session}.json",
+        )[session]
+
+    good = publish(observed.parent)
+    assert read() == good.manifest and good.manifest.eligible_for_live_capture
+    good_pointer = json.loads(good.decision_path.read_bytes())
+    late = publish(late_observed)
+    assert read() == late.manifest and not late.manifest.eligible_for_live_capture
+    assert late.manifest.manifest_status == "BLOCKED_LATE_DELTA_VERIFICATION_AFTER_FREEZE"
+    assert json.loads(late.decision_path.read_bytes())["roster_file_sha256"] is None
+    assert late.verified_roster_path is None
+    assert not (rosters / f"sp500_manifest_{session}.json").exists()
+
+    regenerated = publish(observed.parent)
+    assert read() == regenerated.manifest and regenerated.manifest.eligible_for_live_capture
+    regenerated_pointer = json.loads(regenerated.decision_path.read_bytes())
+    for generation, pointer in ((good, good_pointer), (regenerated, regenerated_pointer)):
+        assert generation.verified_roster_path is not None and generation.verified_roster_path.is_file()
+        assert pointer["roster_file_sha256"] == file_sha256(generation.verified_roster_path)
+        assert pointer["delta_sha256"] == file_sha256(generation.delta_path) == generation.delta_sha256
+        assert next(
+            p["sha256"] for p in generation.manifest.input_provenance if p["category"] == "dated_sp500_constituent_changes"
+        ) == file_sha256(generation.delta_path)
+    assert good.delta_path != regenerated.delta_path
+    with pytest.raises(ValueError, match="audit artifact"):
+        build_sp500_prospective_manifest(
+            entry_session_date=session, mp_root=mp_root, tf_root=tf_root, constituent_changes_path=good.delta_path,
+        )
+
+    raw = regenerated.delta_path.read_bytes()
+    regenerated.delta_path.write_bytes(raw + b" ")
+    with pytest.raises(ValueError, match="delta hash"):
+        read()
+    regenerated.delta_path.write_bytes(raw)
+    (regenerated.delta_path.parent / "manifest.json").write_bytes(b"{}\n")
+    with pytest.raises(ValueError, match="manifest or delta provenance"):
+        read()
+
+    (observed / "pending_changes.json").unlink()
+    with pytest.raises(ValueError, match="Observed S&P 500"):
+        publish(observed.parent)
+    with pytest.raises(ValueError, match="D2 session .*blocked"):
+        read()
+
+    prior_session = build_proposed_sp500_session_delta(
+        entry_session_date=date(2026, 12, 1), mp_root=mp_root, tf_root=tf_root, delta_output_dir=deltas,
+    )
+    assert prior_session.manifest.eligible_for_live_capture
+
+
+def test_d2_adapter_sn_addition_aes_deletion_dec2_and_expired_sn_cik_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify timely pre-freeze snapshots qualify Dec 1 (pre-SN/AES) and Dec 2 (SN=0001957132 added, AES removed)."""
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path / "env2", monkeypatch)
+    _add_timely_december_snapshots(mp_root)
 
     deltas_dir = tmp_path / "deltas"
     rosters_dir = tmp_path / "rosters"
@@ -572,22 +778,32 @@ def test_d2_adapter_sn_addition_aes_deletion_dec2_and_expired_sn_cik_rejection(t
     assert cli_res.exit_code == 0, cli_res.output
     cli_payload = json.loads(cli_res.stdout)
     assert cli_payload["sessions"][0]["eligible_for_live_capture"] is True
+    assert Path(cli_payload["sessions"][0]["decision_path"]) == deltas_dir / "2026-12-02.json"
 
-    delta_dec2 = json.loads((deltas_dir / "2026-12-02.json").read_text(encoding="utf-8"))
+    delta_dec2 = json.loads(Path(cli_payload["sessions"][0]["delta_path"]).read_bytes())
     sn_changes = [c for c in delta_dec2["changes"] if c.get("ticker") == "SN"]
     assert len(sn_changes) == 1
     assert sn_changes[0]["sec_cik"] == "0001957132"
     assert sn_changes[0]["effective_from_utc"] == "2026-12-02T05:00:00+00:00"
     assert sn_changes[0]["announced_at_utc"] == "2026-11-27T18:20:19.365202+00:00"
+    aes_changes = [c for c in delta_dec2["changes"] if c.get("ticker") == "AES"]
+    assert len(aes_changes) == 1 and aes_changes[0]["sec_cik"] == "0000874761"
+    assert aes_changes[0]["effective_from_utc"] == "2026-12-02T05:00:00+00:00"
     rejected_ciks = {r["cik"] for r in delta_dec2["expired_roster_span_conflicts_rejected"]}
     assert "0001528837" in rejected_ciks
 
-    roster_dec2 = json.loads((rosters_dir / "sp500_manifest_2026-12-02.json").read_text(encoding="utf-8"))
+    published_dec2 = build_sp500_prospective_manifest(
+        entry_session_date=date(2026, 12, 2), constituent_changes_path=deltas_dir,
+    )
+    roster_dec2 = published_dec2.to_dict()
     assert roster_dec2["constituent_issuer_count"] == 500
     assert roster_dec2["total_active_share_lines"] == 503
     sn_const = [c for c in roster_dec2["constituents"] if c["primary_ticker"] == "SN"]
     assert len(sn_const) == 1 and sn_const[0]["sec_cik"] == "0001957132"
     assert [c for c in roster_dec2["constituents"] if c["primary_ticker"] == "AES"] == []
+    for primary, secondary in (("GOOGL", "GOOG"), ("FOXA", "FOX"), ("NWSA", "NWS")):
+        issuer = published_dec2.resolve_ticker(primary)[0]
+        assert issuer is not None and issuer == published_dec2.resolve_ticker(secondary)[0]
 
     # 3. Tampering with August 15 security_exclusions.json MUST fail integrity check
     excl_p = mp_root / DEFAULT_AUG15_MEMBERSHIP_REL / "security_exclusions.json"

@@ -19,6 +19,7 @@ Guarantees (Owner Decisions D3 & W6):
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -29,33 +30,43 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Final
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import exchange_calendars as xcals
 import pandas as pd
 
 from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp, resolve_overnight_window
-from market_predictor.catalyst_model_lab.hashing import canonical_json_bytes, json_sha256
+from market_predictor.catalyst_model_lab.hashing import bytes_sha256, json_sha256
 from market_predictor.catalyst_model_lab.prospective_collector import (
+    ALPACA_OPRA_PROBE_ENDPOINT,
+    ALPACA_SIP_PROBE_ENDPOINT,
     BROKER_ENABLED,
+    MAX_PROBE_QUOTE_AGE_SECONDS,
+    _evaluate_d3_probe_legs,
+    _evaluate_retention_terms,
+    _evidence_utc,
+    _is_raw_capture_request,
     archive_raw_capture_payload,
     assert_broker_disabled_endpoint,
     assert_live_capture_authorized,
     evaluate_d3_signoff,
     evaluate_prospective_capture_check,
 )
+from market_predictor.catalyst_model_lab.prospective_collector import (
+    redact_data_url as redact_data_url,
+)
 from market_predictor.catalyst_model_lab.prospective_manifest import ProspectiveSp500Manifest
+from market_predictor.heavy_jobs import heavy_job_runtime_dir
+from market_predictor.locking import LockTimeout, file_lock
 
 COLLECTOR_DRY_RUN_SCHEMA_VERSION: Final = "catalyst_model_lab.collector_dry_run.v1"
 DEFAULT_COLLECTOR_OUTPUT_REL: Final = Path("data/raw/catalyst_model_lab_prospective")
 DEFAULT_COLLECTOR_LEASE_REL: Final = Path("data/runtime/catalyst_lab_collector/collector.lease.lock")
 MAX_CLOCK_SKEW_SECONDS: Final = 5.0
-MAX_PROBE_QUOTE_AGE_SECONDS: Final = 300.0
-ALPACA_OPRA_PROBE_ENDPOINT: Final = "https://data.alpaca.markets/v1beta1/options/quotes/latest"
-ALPACA_SIP_PROBE_ENDPOINT: Final = "https://data.alpaca.markets/v2/stocks/quotes/latest"
-
-_SENSITIVE_QUERY_KEY_RE: Final = re.compile(r"(key|secret|token|pass|auth|sig)", re.IGNORECASE)
+_OUTPUT_LOCK_TARGET: Final = ".collector-output"
+_SCHEDULER_PATH_NAMES: Final = frozenset({"heavy-job", "heavy-job.lock", "heavy-job.owner.json"})
 _DOTNET_SQLITE_UTC_RE: Final = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:Z|([+-]\d{2}:\d{2}))?$"
 )
@@ -63,6 +74,30 @@ _DOTNET_SQLITE_UTC_RE: Final = re.compile(
 
 class CollectorLeaseBusyError(RuntimeError):
     """Raised when another Catalyst Model Lab collector writer holds the dedicated lease."""
+
+
+def _collector_path(path: Path) -> Path:
+    resolved = path.resolve()
+    scheduler_root = heavy_job_runtime_dir()
+    scheduler_paths = {(scheduler_root / name).resolve() for name in _SCHEDULER_PATH_NAMES}
+    if any(part.lower() in _SCHEDULER_PATH_NAMES for part in (*path.parts, *resolved.parts)) or any(
+        resolved.is_relative_to(protected) for protected in scheduler_paths
+    ):
+        raise ValueError(f"Collector path conflicts with the scheduled heavy-job lease: {resolved}")
+    return resolved
+
+
+@contextmanager
+def _collector_output_lease(output_dir: Path) -> Iterator[None]:
+    target = output_dir / _OUTPUT_LOCK_TARGET
+    lock_path = target.with_suffix(".lock")
+    if _collector_path(lock_path) != lock_path:
+        raise ValueError(f"Collector output lock must resolve inside its output directory: {lock_path}")
+    try:
+        with file_lock(target, timeout=0.0):
+            yield
+    except LockTimeout as exc:
+        raise CollectorLeaseBusyError(f"Another collector writer holds the output directory at {output_dir}") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,24 +133,6 @@ class MarketDataBudgetPlan:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def redact_data_url(raw_url: str) -> str:
-    """Redact any query-string credentials while preserving safe endpoint & feed parameters."""
-    parts = urlsplit(raw_url.strip())
-    netloc = parts.hostname or ""
-    if parts.port:
-        netloc = f"{netloc}:{parts.port}"
-    if not parts.query:
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-    cleaned: list[str] = []
-    for seg in parts.query.split("&"):
-        if "=" in seg:
-            k, v = seg.split("=", 1)
-            cleaned.append(f"{k}=REDACTED" if _SENSITIVE_QUERY_KEY_RE.search(k) else f"{k}={v}")
-        elif seg:
-            cleaned.append(seg)
-    return urlunsplit((parts.scheme, netloc, parts.path, "&".join(cleaned), ""))
 
 
 def compute_closing_window_schedule(entry_session_date: date) -> ClosingWindowSchedule:
@@ -179,9 +196,9 @@ def catalyst_lab_collector_lease(
     owner_label: str = "catalyst-lab-data-only-collector",
 ) -> Iterator[dict[str, Any]]:
     """Acquire dedicated non-blocking single-writer lease isolated from `heavy_job_lease`."""
-    resolved = lease_path.resolve()
-    if "heavy_job" in resolved.name.lower():
-        raise ValueError("Collector lease must stay strictly separate from scheduled heavy_job_lease")
+    resolved = _collector_path(lease_path)
+    if resolved.name.lower() == f"{_OUTPUT_LOCK_TARGET}.lock":
+        raise ValueError("The fixed collector output lock is reserved")
     resolved.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "owner": owner_label,
@@ -204,12 +221,10 @@ def catalyst_lab_collector_lease(
         ) from exc
 
     try:
-        os.write(fd, encoded)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-    try:
+        with os.fdopen(fd, "wb") as lease_file:
+            lease_file.write(encoded)
+            lease_file.flush()
+            os.fsync(lease_file.fileno())
         yield metadata
     finally:
         try:
@@ -226,137 +241,20 @@ def validate_d3_1_live_probe_responses(
     max_quote_age_seconds: float = MAX_PROBE_QUOTE_AGE_SECONDS,
 ) -> dict[str, Any]:
     """Validate read-only operator D3-1 OPRA + SIP probe responses without enabling retention alone."""
-    blockers: list[str] = []
-
-    def _check_leg(
-        leg: Mapping[str, Any],
-        *,
-        label: str,
-        expected_feed: str,
-        quotes_key: str,
-        required_symbols: Sequence[str],
-    ) -> dict[str, Any]:
-        req_url = redact_data_url(str(leg.get("request_url") or ""))
-        assert_broker_disabled_endpoint(req_url)
-        status_code = int(leg.get("http_status") or 0)
-        req_utc = parse_utc_timestamp(leg.get("request_utc"))
-        rec_utc = parse_utc_timestamp(leg.get("receipt_utc"))
-        body = leg.get("payload")
-        if status_code != 200:
-            blockers.append(f"{label}_http_status_{status_code}")
-            return {"passed": False, "request_url": req_url, "http_status": status_code}
-        if req_utc is None or rec_utc is None or rec_utc < req_utc:
-            blockers.append(f"{label}_invalid_request_or_receipt_utc")
-            return {"passed": False, "request_url": req_url, "http_status": status_code}
-        if not isinstance(body, Mapping):
-            blockers.append(f"{label}_empty_or_non_object_payload")
-            return {"passed": False, "request_url": req_url, "http_status": status_code}
-
-        feed_returned = str(body.get("feed") or leg.get("feed_returned") or "").strip().lower()
-        if feed_returned != expected_feed:
-            blockers.append(f"{label}_disqualified_feed_{feed_returned or 'missing'}")
-            return {"passed": False, "request_url": req_url, "feed_returned": feed_returned}
-        if bool(body.get("delayed")) or "delayed" in str(body.get("status") or "").lower():
-            blockers.append(f"{label}_delayed_feed_response")
-            return {"passed": False, "request_url": req_url, "feed_returned": feed_returned}
-
-        quotes_obj = body.get(quotes_key)
-        if not isinstance(quotes_obj, Mapping) or not quotes_obj:
-            blockers.append(f"{label}_empty_quotes_map")
-            return {"passed": False, "request_url": req_url, "feed_returned": feed_returned}
-
-        verified_symbols: dict[str, Any] = {}
-        for sym in required_symbols:
-            q = quotes_obj.get(sym)
-            if not isinstance(q, Mapping):
-                blockers.append(f"{label}_missing_symbol_{sym}")
-                continue
-            try:
-                bp = float(q["bp"])
-                ap = float(q["ap"])
-                bs = int(q["bs"])
-                ask_s = int(q["as"])
-            except (KeyError, TypeError, ValueError):
-                blockers.append(f"{label}_malformed_quote_fields_{sym}")
-                continue
-            qt = parse_utc_timestamp(q.get("t"))
-            if qt is None:
-                blockers.append(f"{label}_missing_quote_timestamp_{sym}")
-                continue
-            age_s = (rec_utc - qt).total_seconds()
-            if age_s < -MAX_CLOCK_SKEW_SECONDS:
-                blockers.append(f"{label}_clock_skew_future_quote_{sym}")
-                continue
-            if age_s > max_quote_age_seconds:
-                blockers.append(f"{label}_stale_quote_{sym}")
-                continue
-            if not (math.isfinite(bp) and math.isfinite(ap) and 0.0 < bp < ap and bs > 0 and ask_s > 0):
-                blockers.append(f"{label}_non_positive_or_crossed_quote_{sym}")
-                continue
-            verified_symbols[sym] = {
-                "bid": bp,
-                "ask": ap,
-                "bid_size": bs,
-                "ask_size": ask_s,
-                "quote_utc": qt.isoformat(),
-                "quote_age_seconds": round(age_s, 3),
-            }
-
-        leg_ok = len(verified_symbols) == len(required_symbols)
-        return {
-            "passed": leg_ok,
-            "request_url": req_url,
-            "http_status": status_code,
-            "requested_feed": expected_feed,
-            "feed_returned": feed_returned,
-            "request_utc": req_utc.isoformat(),
-            "receipt_utc": rec_utc.isoformat(),
-            "verified_symbols": verified_symbols,
-        }
-
-    occ_sym = str(opra_probe.get("occ_symbol") or "").strip()
-    if not occ_sym:
-        blockers.append("opra_missing_occ_symbol")
-    opra_res = _check_leg(
-        opra_probe,
-        label="opra",
-        expected_feed="opra",
-        quotes_key="quotes",
-        required_symbols=[occ_sym] if occ_sym else [],
-    )
-    sip_res = _check_leg(
-        sip_probe,
-        label="sip",
-        expected_feed="sip",
-        quotes_key="quotes",
-        required_symbols=["SPY", "AAPL"],
-    )
-
-    d3_1_passed = bool(opra_res.get("passed") and sip_res.get("passed") and not blockers)
-    combined_d3 = evaluate_d3_signoff(
-        {
-            "gate_d3_1": {
-                "opra_http_status": opra_res.get("http_status"),
-                "opra_feed_returned": opra_res.get("feed_returned"),
-                "opra_two_sided_quote_verified": bool(opra_res.get("passed")),
-                "sip_http_status": sip_res.get("http_status"),
-                "sip_feed_returned": sip_res.get("feed_returned"),
-                "sip_nbbo_verified": bool(sip_res.get("passed")),
-                "verified_at_utc": sip_res.get("receipt_utc") or opra_res.get("receipt_utc"),
-            },
-            "gate_d3_2": dict(d3_2_terms) if isinstance(d3_2_terms, Mapping) else {},
-        }
-    )
-    # Critical invariant: a successful HTTP probe alone NEVER enables raw-quote retention!
-    raw_retention_enabled = bool(d3_1_passed and combined_d3.gate_d3_2_retention_terms_passed)
+    opra, sip, probe_blockers = _evaluate_d3_probe_legs(opra_probe, sip_probe, max_quote_age_seconds)
+    retention_passed, _ = _evaluate_retention_terms(d3_2_terms if isinstance(d3_2_terms, Mapping) else {})
+    blockers = list(probe_blockers)
+    if not retention_passed:
+        blockers.append("gate_d3_2_retention_and_replay_terms_unconfirmed")
+    authorized = not probe_blockers and retention_passed
     return {
-        "gate_d3_1_probe_passed": d3_1_passed,
-        "gate_d3_2_retention_passed": combined_d3.gate_d3_2_retention_terms_passed,
-        "raw_retention_enabled": raw_retention_enabled,
-        "live_capture_authorized": combined_d3.live_capture_authorized and d3_1_passed,
-        "blockers": sorted(set([*blockers, *combined_d3.blockers])),
-        "opra_probe_summary": opra_res,
-        "sip_probe_summary": sip_res,
+        "gate_d3_1_probe_passed": not probe_blockers,
+        "gate_d3_2_retention_passed": retention_passed,
+        "raw_retention_enabled": authorized,
+        "live_capture_authorized": authorized,
+        "blockers": blockers,
+        "opra_probe_summary": opra,
+        "sip_probe_summary": sip,
     }
 
 
@@ -387,16 +285,18 @@ def poll_tradingflow_relay_readonly(
     """Read scheduled calendar & news relay rows from TradingFlow SQLite strictly read-only (`?mode=ro`)."""
     if not tf_db_path.is_file():
         return [], []
-    obs_iso = ensure_utc(collector_observed_at_utc).isoformat()
+    observed = ensure_utc(collector_observed_at_utc)
+    obs_iso = observed.isoformat()
     entry_d = manifest.entry_session_date
     prior_d = manifest.prior_session_date
+    win = resolve_overnight_window(date.fromisoformat(entry_d))
 
     valid_tickers: set[str] = set()
     for c in manifest.constituents:
         valid_tickers.add(c.primary_ticker)
         valid_tickers.update(c.secondary_tickers)
 
-    uri = f"file:{tf_db_path.resolve().as_posix()}?mode=ro"
+    uri = f"{tf_db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -416,14 +316,16 @@ def poll_tradingflow_relay_readonly(
                 if str(rep_d) == entry_d and str(rel_win) != "BeforeMarketOpen":
                     continue
                 fs_iso = _normalize_sqlite_utc(first_seen)
-                # Independent local receipt is bounded below by collector observation if relay lacked FirstSeenAtUtc
-                rec_iso = fs_iso if fs_iso is not None else obs_iso
+                first_seen_utc = parse_utc_timestamp(fs_iso)
+                if first_seen_utc is not None and first_seen_utc > observed:
+                    continue
                 sched_rows.append(
                     {
                         "event_id": str(eid),
                         "ticker": t_up,
                         "entry_session_date": entry_d,
-                        "calendar_first_seen_utc": rec_iso,
+                        "calendar_first_seen_utc": obs_iso,
+                        "relay_first_seen_at_utc": fs_iso,
                         "scheduled_release_utc": _normalize_sqlite_utc(sched_utc),
                         "collector_observed_at_utc": obs_iso,
                     }
@@ -433,8 +335,8 @@ def poll_tradingflow_relay_readonly(
         if "NewsItems" in tables:
             cur_n = conn.execute(
                 "SELECT Id, Ticker, Timestamp, Headline, Provider, Source, IngestedAt FROM NewsItems "
-                "WHERE Timestamp >= ?",
-                (f"{prior_d} 00:00:00",),
+                "WHERE Timestamp >= ? AND Timestamp < ?",
+                (f"{prior_d} 00:00:00", f"{win.entry_session_date + timedelta(days=1)} 00:00:00"),
             )
             for nid, tkr, pub_ts, headline, provider, src, ing_ts in cur_n.fetchall():
                 t_up = str(tkr or "").strip().upper()
@@ -442,17 +344,22 @@ def poll_tradingflow_relay_readonly(
                     continue
                 pub_iso = _normalize_sqlite_utc(pub_ts)
                 ing_iso = _normalize_sqlite_utc(ing_ts)
-                if pub_iso is None:
+                published = parse_utc_timestamp(pub_iso)
+                ingested = parse_utc_timestamp(ing_iso)
+                if (
+                    published is None
+                    or not win.prior_session_close_utc <= published < win.entry_session_open_utc
+                    or published > observed
+                    or (ingested is not None and ingested > observed)
+                ):
                     continue
-                # Conservative causal local receipt: max(relay_ingested_utc, pub_utc) when present, else collector clock
-                local_rec = ing_iso if ing_iso is not None else obs_iso
                 news_rows.append(
                     {
                         "event_id": str(nid),
                         "ticker": t_up,
                         "entry_session_date": entry_d,
                         "published_at_utc": pub_iso,
-                        "local_receipt_utc": local_rec,
+                        "local_receipt_utc": obs_iso,
                         "relay_ingested_at_utc": ing_iso,
                         "collector_observed_at_utc": obs_iso,
                         "headline": str(headline or ""),
@@ -463,6 +370,230 @@ def poll_tradingflow_relay_readonly(
         conn.close()
 
     return sched_rows, news_rows
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturePage:
+    record: Mapping[str, Any]
+    request_uri: str
+    identity: str
+    request_token: str | None
+    next_token: str | None
+    received_at: datetime
+    payload: dict[str, Any]
+    raw_bytes: bytes | None
+
+
+def _read_capture_page(record: Mapping[str, Any], request_uri: str) -> _CapturePage | None:
+    received = _evidence_utc(record.get("local_receipt_utc"))
+    if received is None:
+        return None
+    raw = record.get("payload_bytes")
+    encoded = record.get("payload_base64")
+    supplied = record.get("payload")
+    if encoded is not None:
+        if raw is not None or not isinstance(encoded, str):
+            return None
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return None
+    if raw is not None and not isinstance(raw, bytes):
+        return None
+    if isinstance(raw, bytes):
+        try:
+            payload = json.loads(raw)
+        except (UnicodeError, ValueError):
+            return None
+        if supplied is not None and payload != supplied:
+            return None
+    elif isinstance(supplied, dict):
+        payload = supplied
+    else:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    next_token = payload.get("next_page_token")
+    if next_token is not None and not isinstance(next_token, str):
+        return None
+
+    url = urlsplit(request_uri)
+    query = parse_qsl(url.query, keep_blank_values=True)
+    page_tokens = [value for key, value in query if key == "page_token"]
+    if len(page_tokens) > 1 or page_tokens == [""] or (next_token and not next_token.strip()):
+        return None
+    identity = json_sha256({
+        "endpoint": (url.scheme, url.hostname, url.port, url.path),
+        "params": sorted((key, value) for key, value in query if key != "page_token"),
+        "explicit_feed": record.get("explicit_feed"),
+    })
+    return _CapturePage(
+        record, request_uri, identity, page_tokens[0] if page_tokens else None, next_token or None,
+        received, payload, raw,
+    )
+
+
+def _complete_capture_sweep(
+    pages: Sequence[_CapturePage | None], *, quote_field: str, explicit_sweep_id: bool,
+) -> list[_CapturePage]:
+    by_token: dict[str | None, _CapturePage] = {}
+    for page in pages:
+        if page is None:
+            return []
+        if (page.request_token is not None or page.next_token is not None) and (
+            not explicit_sweep_id or not page.record.get("request_uri")
+        ):
+            return []
+        prior = by_token.get(page.request_token)
+        if prior is not None and (page.identity != prior.identity or page.payload != prior.payload):
+            return []
+        if prior is None or (page.received_at, page.raw_bytes is None) < (prior.received_at, prior.raw_bytes is None):
+            by_token[page.request_token] = page
+
+    root = by_token.get(None)
+    if root is None:
+        return []
+    ordered: list[_CapturePage] = []
+    seen_symbols: dict[str, Any] = {}
+    token: str | None = None
+    while token in by_token:
+        page = by_token.pop(token)
+        if page.identity != root.identity or (ordered and page.received_at < ordered[-1].received_at):
+            return []
+        quotes = page.payload.get(quote_field, {})
+        if not isinstance(quotes, Mapping):
+            return []
+        if any(sym in seen_symbols and seen_symbols[sym] != quote for sym, quote in quotes.items()):
+            return []
+        seen_symbols.update(quotes)
+        ordered.append(page)
+        token = page.next_token
+        if token is None:
+            return ordered if not by_token else []
+    return []
+
+
+def _complete_feed_pages(
+    records: Sequence[Mapping[str, Any]], *, feed: str, quote_field: str,
+) -> tuple[list[_CapturePage], list[_CapturePage], int, int]:
+    default_endpoint = ALPACA_OPRA_PROBE_ENDPOINT if feed == "opra" else ALPACA_SIP_PROBE_ENDPOINT
+    groups: dict[tuple[str, str, str], list[_CapturePage | None]] = {}
+    reconnects = 0
+    for record in records:
+        request_uri = str(record.get("request_uri") or f"{default_endpoint}?feed={feed}")
+        assert_broker_disabled_endpoint(request_uri)
+        reconnects += bool(record.get("reconnected_before_page"))
+        page = _read_capture_page(record, request_uri)
+        session = str(record.get("entry_session_date") or "")
+        scope = str(record.get("underlying_ticker") or "").upper() if feed == "opra" else ""
+        sweep = str(record.get("sweep_id") or "")
+        if not sweep and page is not None and page.request_token is None and page.next_token is None and not scope:
+            # Saved, single-page SIP captures lacked a sweep identifier, but their symbol
+            # batches are explicit in the payload. Continuations must identify their sweep.
+            quotes = page.payload.get(quote_field)
+            if isinstance(quotes, Mapping):
+                scope = json_sha256(sorted(quotes))
+        groups.setdefault((session, scope, sweep), []).append(page)
+
+    complete_pages: list[_CapturePage] = []
+    retainable_pages: list[_CapturePage] = []
+    category = "opra_snapshots" if feed == "opra" else "sip_quotes"
+    rejected = 0
+    for (_, _, sweep), pages in sorted(groups.items()):
+        validated = _complete_capture_sweep(pages, quote_field=quote_field, explicit_sweep_id=bool(sweep))
+        if not validated:
+            rejected += 1
+        elif all(
+            page.raw_bytes is not None and page.record.get("request_uri")
+            and _is_raw_capture_request(page.request_uri, category=category)
+            for page in validated
+        ):
+            retainable_pages.extend(validated)
+        complete_pages.extend(validated)
+    return complete_pages, retainable_pages, rejected, reconnects
+
+
+def _sanitize_capture_pages(
+    pages: Sequence[_CapturePage], *, feed: str, quote_field: str,
+) -> tuple[list[dict[str, Any]], int]:
+    clean = []
+    skewed = 0
+    for page in pages:
+        kept_quotes = {}
+        payload = dict(page.payload)
+        quotes = payload.get(quote_field)
+        if isinstance(quotes, Mapping):
+            for sym, quote in quotes.items():
+                if feed == "opra" and isinstance(quote, Mapping):
+                    quote = quote.get("latestQuote")
+                stamp = _evidence_utc(quote.get("t")) if isinstance(quote, Mapping) else None
+                if stamp is not None and (stamp - page.received_at).total_seconds() > MAX_CLOCK_SKEW_SECONDS:
+                    skewed += 1
+                else:
+                    kept_quotes[sym] = quotes[sym]
+            payload[quote_field] = kept_quotes
+        record = {**page.record, "payload": payload}
+        record.pop("payload_bytes", None)
+        record.pop("payload_base64", None)
+        clean.append(record)
+    return clean, skewed
+
+
+def _archive_paired_captures(
+    *,
+    archive_dir: Path,
+    opra_pages: Sequence[_CapturePage],
+    sip_pages: Sequence[_CapturePage],
+    schedules: Sequence[ClosingWindowSchedule],
+    signoff: Mapping[str, Any],
+) -> int:
+    session_by_prior_day = {schedule.prior_session_date: schedule.entry_session_date for schedule in schedules}
+
+    def by_session(pages: Sequence[_CapturePage]) -> dict[str, list[_CapturePage]]:
+        result: dict[str, list[_CapturePage]] = {}
+        for page in pages:
+            date_inferred = session_by_prior_day.get(page.received_at.date().isoformat())
+            session = str(page.record.get("entry_session_date") or date_inferred or "")
+            if session and session == date_inferred and page.record.get("request_uri"):
+                result.setdefault(session, []).append(page)
+        return result
+
+    opra_by_session, sip_by_session = by_session(opra_pages), by_session(sip_pages)
+    paired_sessions = sorted(opra_by_session.keys() & sip_by_session.keys())
+    captures = [
+        (session, category, page, page.raw_bytes)
+        for session in paired_sessions
+        for category, pages in (("opra_snapshots", opra_by_session[session]), ("sip_quotes", sip_by_session[session]))
+        for page in pages
+        if page.raw_bytes is not None
+    ]
+    if not captures:
+        return 0
+    with TemporaryDirectory(prefix=".raw-pair-staging-", dir=archive_dir.parent) as temporary:
+        staged = Path(temporary) / "paired"
+        receipts = [
+            archive_raw_capture_payload(
+                archive_dir=staged,
+                category=category,
+                record_id=f"{session}-{index:05d}",
+                raw_bytes=raw,
+                local_receipt_utc=page.received_at,
+                request_uri=page.request_uri,
+                d3_signoff=signoff,
+                request_utc=_evidence_utc(page.record.get("request_utc")),
+            )
+            for index, (session, category, page, raw) in enumerate(captures)
+        ]
+        generation = archive_dir / f"pair-{json_sha256(receipts)}"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        if generation.exists():
+            saved = {path.relative_to(generation): bytes_sha256(path.read_bytes()) for path in generation.rglob("*") if path.is_file()}
+            prepared = {path.relative_to(staged): bytes_sha256(path.read_bytes()) for path in staged.rglob("*") if path.is_file()}
+            if saved != prepared:
+                raise ValueError(f"Existing paired raw capture generation differs from its receipts: {generation}")
+        else:
+            staged.rename(generation)
+    return len(receipts)
 
 
 def run_closing_window_collector_dry_run(
@@ -486,10 +617,12 @@ def run_closing_window_collector_dry_run(
     - Pagination completeness (`next_page_token` non-null without follow-up page flagged as partial/incomplete).
     - Clock-skew filtering (`quote_timestamp > local_receipt_utc + 5s` rejected before feature build).
     - Reconnects & out-of-order duplicate quotes (earliest valid local receipt wins).
-    - Raw retention disabled unless `allow_raw_retention_in_dry_run` or full `D3-1` + `D3-2` sign-off passes.
+    - Paired raw retention requires both D3 gates. The legacy override has no effect.
     """
-    with catalyst_lab_collector_lease(lease_path) as lease_meta:
-        output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = _collector_path(output_dir)
+    if _collector_path(lease_path).is_relative_to(output_dir):
+        raise ValueError("The collector lease must be outside the output directory")
+    with catalyst_lab_collector_lease(lease_path) as lease_meta, _collector_output_lease(output_dir):
         d3_eval = evaluate_d3_signoff(dry_run_fixture.get("d3_signoff"))
         if bool(dry_run_fixture.get("live_network_mode")):
             assert_live_capture_authorized(
@@ -498,112 +631,41 @@ def run_closing_window_collector_dry_run(
             )
 
         decision_sessions = [str(s) for s in dry_run_fixture.get("decision_sessions", [])]
+        session_manifests = {str(key): manifest for key, manifest in manifests_by_session.items()}
         schedules = [compute_closing_window_schedule(date.fromisoformat(s)) for s in decision_sessions]
 
-        # Inspect & sanitize raw OPRA and SIP page streams: enforce broker guard, detect partial pages & clock skew
-        clean_opra_caps: list[dict[str, Any]] = []
-        clean_sip_caps: list[dict[str, Any]] = []
-        reconnect_count = 0
-        partial_opra_pages = 0
-        partial_sip_pages = 0
-        clock_skew_rejected_quotes = 0
-        archived_receipts: list[dict[str, Any]] = []
-
-        # Group OPRA pages by (entry_session_date, underlying_ticker, sweep_id) to detect unfollowed next_page_token
-        opra_raw_list = list(dry_run_fixture.get("raw_opra_captures", []))
-        opra_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-        for item in opra_raw_list:
-            req_uri = str(item.get("request_uri") or f"{ALPACA_OPRA_PROBE_ENDPOINT}?feed=opra")
-            assert_broker_disabled_endpoint(req_uri)
-            if bool(item.get("reconnected_before_page")):
-                reconnect_count += 1
-            g_key = (
-                str(item.get("entry_session_date") or ""),
-                str(item.get("underlying_ticker") or "").upper(),
-                str(item.get("sweep_id") or "default"),
-            )
-            opra_groups.setdefault(g_key, []).append(item)
-
-        for _, pages in sorted(opra_groups.items()):
-            last_token = pages[-1].get("payload", {}).get("next_page_token") if isinstance(pages[-1].get("payload"), Mapping) else None
-            if last_token not in (None, ""):
-                partial_opra_pages += 1
-                # Fail closed on truncated option chain pagination so partial chain never masquerades as complete!
-                continue
-            for page in pages:
-                rec_dt = parse_utc_timestamp(page.get("local_receipt_utc"))
-                payload_obj = dict(page["payload"]) if isinstance(page.get("payload"), Mapping) else page.get("payload")
-                if rec_dt is not None and isinstance(payload_obj, dict) and isinstance(payload_obj.get("snapshots"), Mapping):
-                    kept_snaps: dict[str, Any] = {}
-                    for c_sym, snap in payload_obj["snapshots"].items():
-                        q_obj = snap.get("latestQuote") if isinstance(snap, Mapping) else None
-                        qt = parse_utc_timestamp(q_obj.get("t")) if isinstance(q_obj, Mapping) else None
-                        if qt is not None and (qt - rec_dt).total_seconds() > MAX_CLOCK_SKEW_SECONDS:
-                            clock_skew_rejected_quotes += 1
-                            continue
-                        kept_snaps[str(c_sym)] = snap
-                    payload_obj = {**payload_obj, "snapshots": kept_snaps}
-                sanitized_page = {**page, "payload": payload_obj}
-                clean_opra_caps.append(sanitized_page)
-                if (d3_eval.live_capture_authorized or allow_raw_retention_in_dry_run) and rec_dt is not None:
-                    archived_receipts.append(
-                        archive_raw_capture_payload(
-                            archive_dir=output_dir / "raw_archive",
-                            category="opra_snapshots",
-                            record_id=str(page.get("record_id") or f"opra-{len(archived_receipts)}"),
-                            raw_bytes=canonical_json_bytes(payload_obj),
-                            local_receipt_utc=rec_dt,
-                            request_uri=str(page.get("request_uri") or f"{ALPACA_OPRA_PROBE_ENDPOINT}?feed=opra"),
-                        )
-                    )
-
-        sip_raw_list = list(dry_run_fixture.get("raw_sip_captures", []))
-        sip_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for s_item in sip_raw_list:
-            req_uri = str(s_item.get("request_uri") or f"{ALPACA_SIP_PROBE_ENDPOINT}?feed=sip")
-            assert_broker_disabled_endpoint(req_uri)
-            if bool(s_item.get("reconnected_before_page")):
-                reconnect_count += 1
-            sg_key = (str(s_item.get("entry_session_date") or ""), str(s_item.get("sweep_id") or "default"))
-            sip_groups.setdefault(sg_key, []).append(s_item)
-
-        for _, s_pages in sorted(sip_groups.items()):
-            last_s_tok = (
-                s_pages[-1].get("payload", {}).get("next_page_token")
-                if isinstance(s_pages[-1].get("payload"), Mapping)
-                else None
-            )
-            if last_s_tok not in (None, ""):
-                partial_sip_pages += 1
-                continue
-            for sp in s_pages:
-                rec_dt = parse_utc_timestamp(sp.get("local_receipt_utc"))
-                p_obj = dict(sp["payload"]) if isinstance(sp.get("payload"), Mapping) else sp.get("payload")
-                if rec_dt is not None and isinstance(p_obj, dict) and isinstance(p_obj.get("quotes"), Mapping):
-                    kept_q: dict[str, Any] = {}
-                    for t_sym, q_val in p_obj["quotes"].items():
-                        qt = parse_utc_timestamp(q_val.get("t")) if isinstance(q_val, Mapping) else None
-                        if qt is not None and (qt - rec_dt).total_seconds() > MAX_CLOCK_SKEW_SECONDS:
-                            clock_skew_rejected_quotes += 1
-                            continue
-                        kept_q[str(t_sym)] = q_val
-                    p_obj = {**p_obj, "quotes": kept_q}
-                clean_sip_caps.append({**sp, "payload": p_obj})
+        opra_pages, retainable_opra_pages, partial_opra_pages, opra_reconnects = _complete_feed_pages(
+            list(dry_run_fixture.get("raw_opra_captures", [])), feed="opra", quote_field="snapshots",
+        )
+        sip_pages, retainable_sip_pages, partial_sip_pages, sip_reconnects = _complete_feed_pages(
+            list(dry_run_fixture.get("raw_sip_captures", [])), feed="sip", quote_field="quotes",
+        )
+        clean_opra_caps, skewed_opra = _sanitize_capture_pages(opra_pages, feed="opra", quote_field="snapshots")
+        clean_sip_caps, skewed_sip = _sanitize_capture_pages(sip_pages, feed="sip", quote_field="quotes")
 
         # Optional read-only TradingFlow SQLite relay poll when `tf_db_path` is provided
         sched_rows = list(dry_run_fixture.get("scheduled_calendar", []))
         news_rows = list(dry_run_fixture.get("tf_news_relay", []))
         tf_db_raw = dry_run_fixture.get("tf_sqlite_path")
         if tf_db_raw:
-            first_man = next(iter(manifests_by_session.values()))
-            poll_obs_dt = parse_utc_timestamp(dry_run_fixture.get("relay_poll_utc")) or datetime.now(UTC)
-            db_sched, db_news = poll_tradingflow_relay_readonly(
-                tf_db_path=Path(str(tf_db_raw)),
-                manifest=first_man,
-                collector_observed_at_utc=poll_obs_dt,
-            )
-            sched_rows.extend(db_sched)
-            news_rows.extend(db_news)
+            session_polls = dry_run_fixture.get("relay_poll_utc_by_session", {})
+            if not isinstance(session_polls, Mapping) or set(session_polls) - set(decision_sessions):
+                raise ValueError("relay_poll_utc_by_session must map declared session dates to observation times")
+            for session in decision_sessions:
+                manifest = session_manifests.get(session)
+                if manifest is None or manifest.entry_session_date != session:
+                    raise ValueError(f"Missing date-matched session manifest for relay poll on {session}")
+                poll_raw = session_polls.get(session, dry_run_fixture.get("relay_poll_utc"))
+                poll_obs = parse_utc_timestamp(poll_raw)
+                if poll_obs is None:
+                    raise ValueError(f"Missing collector observation timestamp on {session}")
+                db_sched, db_news = poll_tradingflow_relay_readonly(
+                    tf_db_path=Path(str(tf_db_raw)),
+                    manifest=manifest,
+                    collector_observed_at_utc=poll_obs,
+                )
+                sched_rows.extend(db_sched)
+                news_rows.extend(db_news)
 
         sanitized_bundle: dict[str, Any] = {
             "decision_sessions": decision_sessions,
@@ -628,7 +690,17 @@ def run_closing_window_collector_dry_run(
             output_dir=output_dir / "replay_check",
         )
 
-        last_man = list(manifests_by_session.values())[-1]
+        archive_count = 0
+        if d3_eval.live_capture_authorized:
+            archive_count = _archive_paired_captures(
+                archive_dir=output_dir / "raw_archive",
+                opra_pages=retainable_opra_pages,
+                sip_pages=retainable_sip_pages,
+                schedules=schedules,
+                signoff=dry_run_fixture["d3_signoff"],
+            )
+
+        last_man = session_manifests[decision_sessions[-1]]
         budget = plan_closing_window_request_budget(
             constituent_issuer_count=last_man.constituent_issuer_count,
             scheduled_overnight_candidates=len(sched_rows),
@@ -638,8 +710,8 @@ def run_closing_window_collector_dry_run(
             "schema_version": COLLECTOR_DRY_RUN_SCHEMA_VERSION,
             "broker_enabled": BROKER_ENABLED,
             "live_capture_authorized": d3_eval.live_capture_authorized,
-            "raw_retention_active": bool(archived_receipts),
-            "raw_payloads_archived_count": len(archived_receipts),
+            "raw_retention_active": bool(archive_count),
+            "raw_payloads_archived_count": archive_count,
             "lease_isolation": {
                 "lease_path": lease_meta["lease_path"],
                 "isolated_from_heavy_job_lease": True,
@@ -647,10 +719,10 @@ def run_closing_window_collector_dry_run(
             "schedules": [asdict(s) for s in schedules],
             "market_data_budget": budget.to_dict(),
             "transport_fault_diagnostics": {
-                "reconnect_events_handled": reconnect_count,
+                "reconnect_events_handled": opra_reconnects + sip_reconnects,
                 "partial_opra_sweeps_rejected": partial_opra_pages,
                 "partial_sip_sweeps_rejected": partial_sip_pages,
-                "clock_skew_quotes_rejected": clock_skew_rejected_quotes,
+                "clock_skew_quotes_rejected": skewed_opra + skewed_sip,
             },
             "replay_report_sha256": replay_report["report_sha256"],
             "feature_rows_jsonl_sha256": replay_report["feature_rows_jsonl_sha256"],
@@ -665,6 +737,14 @@ def run_closing_window_collector_dry_run(
                 "eligible_arm_b_count": replay_report["event_denominator_and_quote_coverage"]["eligible_arm_b_count"],
             },
         }
+        if d3_eval.live_capture_authorized:
+            dry_run_summary["raw_retention_diagnostics"] = {
+                "complete_opra_pages": len(opra_pages),
+                "complete_sip_pages": len(sip_pages),
+                "opra_pages_with_original_authorized_payloads": len(retainable_opra_pages),
+                "sip_pages_with_original_authorized_payloads": len(retainable_sip_pages),
+                "pages_excluded_from_paired_archive": len(opra_pages) + len(sip_pages) - archive_count,
+            }
         summary_sha = json_sha256(dry_run_summary)
         full_out = {**dry_run_summary, "dry_run_sha256": summary_sha}
         (output_dir / "collector_dry_run_report.json").write_bytes(

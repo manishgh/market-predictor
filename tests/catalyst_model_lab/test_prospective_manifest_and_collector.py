@@ -34,6 +34,7 @@ from market_predictor.catalyst_model_lab.prospective_collector import (
     parse_occ_contract_symbol,
 )
 from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifest
+from tests.catalyst_model_lab.prospective_test_fixtures import d3_signoff_fixture
 
 CANONICAL_BASELINE_MANIFEST_SHA256 = "e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9"
 CANONICAL_BASELINE_CONSTITUENTS_SHA256 = "6fb0c5cbaa2cc74b8cf2216c2c2119ad606f73806a81320b21c987f619b428b6"
@@ -208,34 +209,15 @@ def test_broker_disabled_and_d3_entitlement_gates_enforce_hard_boundaries() -> N
         assert_live_capture_authorized(None, target_url=opra_url)
 
     # Disqualified `feed="indicative"` fails Gate D3-1
-    indicative_d3 = {
-        "gate_d3_1": {
-            "opra_http_status": 200,
-            "opra_feed_returned": "indicative",
-            "opra_two_sided_quote_verified": True,
-            "verified_at_utc": "2026-12-01T15:00:00Z",
-            "sip_http_status": 200,
-            "sip_feed_returned": "sip",
-            "sip_nbbo_verified": True,
-        },
-        "gate_d3_2": {
-            "automated_local_retention_permitted": True,
-            "research_replay_permitted": True,
-            "storage_boundary": "local_workstation_only",
-            "retention_limit_days": 365,
-            "agreement_version": "alpaca-mda-2026-v1",
-        },
-    }
+    indicative_d3 = d3_signoff_fixture()
+    indicative_d3["gate_d3_1"]["opra_probe"]["payload"]["feed"] = "indicative"
     eval_ind = evaluate_d3_signoff(indicative_d3)
     assert eval_ind.gate_d3_1_technical_entitlement_passed is False
     assert eval_ind.gate_d3_2_retention_terms_passed is True
     assert eval_ind.live_capture_authorized is False
 
     # Valid D3-1 (`feed="opra"` + `feed="sip"`) and D3-2 (`local_workstation_only`, explicit retention) passes
-    valid_d3 = {
-        **indicative_d3,
-        "gate_d3_1": {**indicative_d3["gate_d3_1"], "opra_feed_returned": "opra"},
-    }
+    valid_d3 = d3_signoff_fixture()
     eval_ok = assert_live_capture_authorized(valid_d3, target_url=opra_url)
     assert eval_ok.live_capture_authorized is True
     assert eval_ok.retention_limit_days == 365
@@ -434,6 +416,7 @@ def test_raw_archiver_opra_sip_parsers_and_20_session_synthetic_coverage_check(t
     # Verify raw payload archiver writes bytes + SHA-256 receipt cleanly
     sample_raw = json.dumps({"feed": "opra", "snapshots": {}}).encode("utf-8")
     rec_meta = archive_raw_capture_payload(
+        d3_signoff=d3_signoff_fixture(),
         archive_dir=tmp_path / "raw_archive",
         category="opra_snapshots",
         record_id="AAPL-closing-p1",
@@ -765,6 +748,7 @@ def test_prospective_relay_wire_vs_8k_causality_dual_class_isolation_and_redacti
 
     # 1. Credential redaction on archive receipt sidecar
     rec = archive_raw_capture_payload(
+        d3_signoff=d3_signoff_fixture(),
         archive_dir=tmp_path / "redact_check",
         category="opra_snapshots",
         record_id="r1",

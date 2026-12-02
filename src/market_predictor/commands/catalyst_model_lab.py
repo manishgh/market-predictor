@@ -260,7 +260,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
-        constituent_changes: Path | None = typer.Option(None, help="Dated constituent delta JSON covering post-2026-07-08 sessions."),
+        constituent_changes: Path | None = typer.Option(None, help="Published D2 session decision JSON or decision directory."),
         output: Path | None = typer.Option(None, help="Optional JSON output path."),
     ) -> None:
         """Build a dated point-in-time S&P 500 + permanent SEC CIK manifest frozen before close."""
@@ -308,7 +308,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         expected_sessions: int = typer.Option(
             20, help="Required contiguous XNYS decision session count (defaults to 20; pass 1 for N=1 check)."
         ),
-        constituent_changes: Path | None = typer.Option(None, help="Optional dated constituent delta JSON."),
+        constituent_changes: Path | None = typer.Option(None, help="Optional D2 decision directory or single-session decision JSON."),
         output_dir: Path | None = typer.Option(None, help="Optional directory to write prospective coverage report."),
     ) -> None:
         """Run broker-disabled offline prospective capture replay & outcome-blind D2 coverage check."""
@@ -363,16 +363,16 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
         observed_root: Path | None = typer.Option(None, help="Optional override directory for sp500_observed snapshots."),
-        timely_proof: Path | None = typer.Option(None, help="Optional timestamped timely proof JSON."),
+        timely_proof: Path | None = typer.Option(None, help="Optional proof index matching retained source digests and observation times."),
         delta_output_dir: Path = typer.Option(
             Path("data/research/research_lane/live_cohort_authorities/catalyst_sp500_deltas"),
-            help="Output directory for proposed YYYY-MM-DD.json S&P 500 delta files.",
+            help="Output directory for dated authoritative decisions and immutable audit generations.",
         ),
         verified_roster_dir: Path | None = typer.Option(
-            None, help="Optional output directory where verified per-session manifests are written ONLY if all gates pass."
+            None, help="Optional historical export directory for manifests from eligible generations."
         ),
     ) -> None:
-        """Build proposed D2 per-session S&P 500 deltas and verify fail-closed roster eligibility."""
+        """Publish D2 S&P 500 session decisions and report their audit artifacts."""
         from market_predictor.catalyst_model_lab.d2_roster_adapter import build_proposed_sp500_session_delta
 
         mp_root = _resolve_mp_root(root)
@@ -396,6 +396,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
                     {
                         "entry_session_date": res.entry_session_date,
                         "freeze_cutoff_utc": res.freeze_cutoff_utc,
+                        "decision_path": str(res.decision_path),
                         "delta_path": str(res.delta_path),
                         "delta_sha256": res.delta_sha256,
                         "verified_at_utc": res.delta_document["verified_at_utc"],
@@ -424,7 +425,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
-        constituent_changes: Path | None = typer.Option(None, help="Optional dated constituent delta JSON."),
+        constituent_changes: Path | None = typer.Option(None, help="Optional D2 decision directory or single-session decision JSON."),
         expected_sessions: int = typer.Option(1, help="Expected contiguous XNYS sessions in dry-run fixture."),
         output_dir: Path = typer.Option(
             Path("data/reports/catalyst_model_lab/collector_dry_run"),

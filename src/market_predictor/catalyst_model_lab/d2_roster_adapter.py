@@ -12,9 +12,8 @@ through:
    `2026-12-02T05:00:00+00:00`, and same-CIK ticker renames in effective order).
 
 Causality & Fail-Closed Guarantees:
-- Source release calendar dates (`source_published_date`) NEVER establish intraday availability on
-  their own; every change requires a timestamped UTC receipt (`first_observed_at_utc` or an explicit
-  timestamped `timely_proof` receipt).
+- Source release calendar dates (`source_published_date`) never establish intraday availability on
+  their own. An optional proof index must match the retained source digest and observation time.
 - Snapshot `observed_at_utc` after a session's `[prior_close - 20m]` `freeze_cutoff_utc` (e.g.
   `2026-11-30T21:35:36Z > 2026-11-30T20:40:00Z` for `2026-12-01`) CANNOT retroactively qualify
   that session: the proposed delta records the true `verified_at_utc` and fails closed.
@@ -28,31 +27,49 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
+from uuid import uuid4
 
 import exchange_calendars as xcals
 import pandas as pd
 
 from market_predictor.catalyst_model_lab.archive_audit import resolve_default_mp_root, resolve_default_tf_root
 from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp
-from market_predictor.catalyst_model_lab.hashing import file_sha256, json_sha256
+from market_predictor.catalyst_model_lab.d2_observed_evidence import load_observed_evidence
+from market_predictor.catalyst_model_lab.d2_session_decision import (
+    D2_DELTA_SCHEMA_VERSION,
+    decision_generation_dir,
+    publish_session_decision,
+    write_artifact,
+)
+from market_predictor.catalyst_model_lab.hashing import bytes_sha256, file_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import SECTOR_TO_ETF
 from market_predictor.catalyst_model_lab.prospective_manifest import (
     VERIFIED_ARCHIVE_END_DATE,
     ProspectiveSp500Manifest,
+    _build_unpublished_d2_manifest,
     build_sp500_prospective_manifest,
     normalize_positive_sec_cik10,
 )
 
-D2_DELTA_SCHEMA_VERSION: Final = "catalyst_model_lab.sp500_session_delta.v1"
+DEFAULT_JULY_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260708_v1")
 DEFAULT_AUG15_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260815_v2")
 DEFAULT_AUG15_EVENTS_REL: Final = Path("data/canonical/index_membership/spglobal_events_20180414_20260815_v3")
 DEFAULT_AUG15_RAW_ARCHIVE_REL: Final = Path("data/raw/index_membership/spglobal_official_20180414_20260815_v2")
 DEFAULT_SP500_OBSERVED_REL: Final = Path("data/research/research_lane/live_cohort_authorities/sp500_observed")
 DEFAULT_LIVE_ROSTER_SPANS_REL: Final = Path("data/research/research_lane/live_cohort_authorities/live_roster_spans.parquet")
 DEFAULT_DELTAS_OUT_REL: Final = Path("data/research/research_lane/live_cohort_authorities/catalyst_sp500_deltas")
+_JULY_PARENT_PINS: Final = {
+    "schema": "edge_rebuild.sp500_membership_extension_parent.v1",
+    "start_date": "2018-05-29",
+    "cutoff_date": "2026-07-08",
+    "manifest_sha256": "097e10b2952dceca32af297a09fad3f30a681ff63c9ebd4ad533516d8e973984",
+    "authority_sha256": "d12e7f1fc5d056fde68bda8337de5db3b2fd856fa3bb53f7e360d4a16d5bc49a",
+    "membership_table_sha256": "c70b305cb64e54bda2c5664729bcb25ed766f6f7a56d3a57e3cf5875c06406c2",
+    "universe_sha256": "e3dcb8679327e7d72eebcaa5f170feacfe81e40a98983640ba8237b38b7a3c08",
+}
 
 EXPECTED_DUAL_CLASS_ISSUERS: Final[dict[str, tuple[str, str]]] = {
     "0001652044": ("GOOGL", "GOOG"),
@@ -72,15 +89,43 @@ class D2SessionBuildResult:
     delta_document: dict[str, Any]
     manifest: ProspectiveSp500Manifest
     verified_roster_path: Path | None
+    decision_path: Path
 
 
 def _canon_ticker(ticker: str) -> str:
     return ticker.strip().upper().replace(".", "-")
 
 
+def _verify_july_parent(mp_root: Path, parent: Any) -> None:
+    if parent != _JULY_PARENT_PINS:
+        raise ValueError("July S&P 500 trusted parent pins differ from the August extension")
+    root = mp_root / DEFAULT_JULY_MEMBERSHIP_REL
+    for field, filename in (
+        ("manifest_sha256", "_manifest.json"),
+        ("authority_sha256", "_authority.json"),
+        ("membership_table_sha256", "memberships.parquet"),
+    ):
+        path = root / filename
+        if not path.is_file() or file_sha256(path) != _JULY_PARENT_PINS[field]:
+            raise ValueError(f"July S&P 500 trusted parent file missing or SHA-256 mismatch: {path}")
+    manifest = json.loads((root / "_manifest.json").read_bytes())
+    authority = json.loads((root / "_authority.json").read_bytes())
+    if (
+        manifest.get("status") != "complete"
+        or manifest.get("cutoff_date") != parent["cutoff_date"]
+        or manifest.get("start_date") != parent["start_date"]
+        or manifest.get("membership_artifact", {}).get("sha256") != parent["membership_table_sha256"]
+        or manifest.get("universe_sha256") != parent["universe_sha256"]
+        or authority.get("state") != "membership_complete"
+        or authority.get("artifact_sha256") != parent["manifest_sha256"]
+        or authority.get("universe_sha256") != parent["universe_sha256"]
+    ):
+        raise ValueError("July S&P 500 trusted parent manifest and authority do not bind the same membership universe")
+
+
 def _verify_aug15_extension(
     mp_root: Path,
-) -> tuple[pd.DataFrame, list[dict[str, Any]], dict[str, str], dict[str, Any]]:
+) -> tuple[pd.DataFrame, list[dict[str, Any]], dict[tuple[str, str], str], dict[str, Any]]:
     """Verify the 2026-07-09..2026-08-15 canonical extension against parent hashes and exclusions."""
     mem_dir = mp_root / DEFAULT_AUG15_MEMBERSHIP_REL
     ev_dir = mp_root / DEFAULT_AUG15_EVENTS_REL
@@ -92,8 +137,9 @@ def _verify_aug15_extension(
     ev_man_path = ev_dir / "_manifest.json"
     ev_json_path = ev_dir / "events.json"
     raw_man_path = raw_dir / "_manifest.json"
+    raw_authority_path = raw_dir / "_authority.json"
 
-    for req_p in (mem_man_path, mem_pq_path, excl_path, ev_man_path, ev_json_path, raw_man_path):
+    for req_p in (mem_man_path, mem_pq_path, excl_path, ev_man_path, ev_json_path, raw_man_path, raw_authority_path):
         if not req_p.is_file():
             raise FileNotFoundError(f"Missing required D2 S&P 500 extension authority file: {req_p}")
 
@@ -102,8 +148,7 @@ def _verify_aug15_extension(
         raise ValueError(f"Invalid August 15 S&P 500 extension manifest status/cutoff in {mem_man_path}")
 
     parent = mem_man.get("extension_parent") or {}
-    if parent.get("cutoff_date") != VERIFIED_ARCHIVE_END_DATE.isoformat():
-        raise ValueError(f"August 15 extension parent cutoff {parent.get('cutoff_date')!r} != '2026-07-08'")
+    _verify_july_parent(mp_root, parent)
 
     mem_pq_sha = file_sha256(mem_pq_path)
     if mem_pq_sha != (mem_man.get("membership_artifact") or {}).get("sha256"):
@@ -123,18 +168,25 @@ def _verify_aug15_extension(
     closed_events = json.loads(ev_json_path.read_text(encoding="utf-8"))
 
     raw_man = json.loads(raw_man_path.read_text(encoding="utf-8"))
+    raw_authority = json.loads(raw_authority_path.read_bytes())
+    raw_manifest_sha = file_sha256(raw_man_path)
     if raw_man.get("discovery_complete") is not True or raw_man.get("failed_releases"):
         raise ValueError(f"Closed S&P Global raw official archive incomplete in {raw_dir}")
-    if raw_man.get("release_set_sha256") != ev_man.get("raw_release_set_sha256"):
+    if (
+        raw_man.get("release_set_sha256") != ev_man.get("raw_release_set_sha256")
+        or raw_authority.get("release_set_sha256") != raw_man.get("release_set_sha256")
+        or raw_authority.get("state") != "raw_complete"
+        or raw_authority.get("artifact_sha256") != raw_manifest_sha
+    ):
         raise ValueError("Closed S&P Global raw_release_set_sha256 lineage mismatch")
 
-    retrieved_by_url: dict[str, str] = {}
+    retrieved_by_source: dict[tuple[str, str], str] = {}
     for rel in raw_man.get("releases", []):
-        if isinstance(rel, dict) and rel.get("url") and rel.get("retrieved_at_utc"):
-            url_s = str(rel["url"])
+        if isinstance(rel, dict) and rel.get("url") and rel.get("sha256") and rel.get("retrieved_at_utc"):
+            key = (str(rel["url"]), str(rel["sha256"]))
             ret_s = str(rel["retrieved_at_utc"])
-            if url_s not in retrieved_by_url or ret_s < retrieved_by_url[url_s]:
-                retrieved_by_url[url_s] = ret_s
+            if key not in retrieved_by_source or ret_s < retrieved_by_source[key]:
+                retrieved_by_source[key] = ret_s
 
     aug15_df = pd.read_parquet(mem_pq_path)
     evidence = {
@@ -146,8 +198,32 @@ def _verify_aug15_extension(
         "extension_parent": parent,
         "closed_events_sha256": ev_sha,
         "closed_raw_release_set_sha256": str(raw_man.get("release_set_sha256")),
+        "closed_raw_manifest_sha256": raw_manifest_sha,
     }
-    return aug15_df, closed_events, retrieved_by_url, evidence
+    return aug15_df, closed_events, retrieved_by_source, evidence
+
+
+def _check_timely_proof_index(
+    path: Path | None, *, retained: dict[tuple[str, str], datetime],
+    interval_digest: str, interval_observed_at: datetime,
+) -> str | None:
+    if path is None:
+        return None
+    proof_raw = path.read_bytes()
+    doc = json.loads(proof_raw)
+    proofs = doc.get("proofs") if isinstance(doc, dict) else None
+    if not isinstance(proofs, list) or not proofs:
+        raise ValueError("Timely proof index must list retained timestamped evidence")
+    retained_index = {**retained, ("interval://2026-07-09..2026-08-15", interval_digest): interval_observed_at}
+    for item in proofs:
+        if not isinstance(item, dict):
+            raise ValueError("Timely proof entry must reference retained timestamped evidence")
+        url = item.get("source_url")
+        digest = item.get("proof_sha256")
+        observed_at = retained_index.get((url, digest)) if isinstance(url, str) and isinstance(digest, str) else None
+        if observed_at is None or parse_utc_timestamp(item.get("verified_available_at_utc")) != observed_at:
+            raise ValueError("Timely proof does not match the retained source digest and observation time")
+    return bytes_sha256(proof_raw)
 
 
 def _reconcile_baseline_500_to_503(
@@ -231,73 +307,45 @@ def _reconcile_baseline_500_to_503(
     return bridge_rows, summary
 
 
-def _load_verified_observed_snapshots(observed_root: Path) -> list[dict[str, Any]]:
-    """Load and SHA-256-verify all complete `sp500_observed_*` snapshot directories."""
+def _load_verified_observed_snapshots(
+    observed_root: Path, *, base_membership_sha256: str, closed_events_sha256: str,
+    prior_session: date, freeze_cutoff: datetime,
+) -> list[dict[str, Any]]:
     if not observed_root.is_dir():
         return []
     snapshots: list[dict[str, Any]] = []
+    relevance_cutoff: datetime | None = None
     for child in sorted(observed_root.iterdir()):
-        man_path = child / "_manifest.json"
-        mem_path = child / "memberships.parquet"
-        if not (child.is_dir() and man_path.is_file() and mem_path.is_file()):
+        if not child.is_dir() or not child.name.startswith("sp500_observed_"):
             continue
-        man = json.loads(man_path.read_text(encoding="utf-8"))
-        if man.get("status") != "complete":
-            continue
-        if file_sha256(mem_path) != man.get("membership_sha256"):
-            raise ValueError(f"Observed S&P 500 memberships.parquet SHA-256 mismatch in {child}")
-        obs_utc = parse_utc_timestamp(man.get("observed_at_utc"))
-        if obs_utc is None:
-            continue
-
-        # Parse SEC company_tickers.json (`identity_anchor` unit) when present and SHA-256 verified
-        sec_map: dict[str, tuple[str, str]] = {}
-        sec_unit_sha: str | None = None
-        units_dir = child / "units"
-        if units_dir.is_dir():
-            for u_file in sorted(units_dir.glob("*.json")):
-                u_meta = json.loads(u_file.read_text(encoding="utf-8"))
-                if u_meta.get("role") == "identity_anchor" and u_meta.get("body_path"):
-                    body_p = child / str(u_meta["body_path"])
-                    if body_p.is_file():
-                        b_sha = file_sha256(body_p)
-                        if b_sha != u_meta.get("body_sha256"):
-                            raise ValueError(f"SEC identity_anchor SHA-256 mismatch in {child}")
-                        sec_unit_sha = b_sha
-                        raw_ct = json.loads(body_p.read_text(encoding="utf-8"))
-                        for item in raw_ct.values():
-                            if isinstance(item, dict) and item.get("ticker") and item.get("cik_str") is not None:
-                                c10 = normalize_positive_sec_cik10(item["cik_str"])
-                                if c10 is not None:
-                                    t_raw = str(item["ticker"]).strip().upper()
-                                    title = str(item.get("title") or t_raw)
-                                    sec_map[t_raw] = (c10, title)
-                                    sec_map[_canon_ticker(t_raw)] = (c10, title)
-
-        outcomes_p = child / "release_outcomes.json"
-        events_p = child / "observed_events.json"
-        pending_p = child / "pending_changes.json"
-        anchor_p = child / "current_anchor.csv"
-
-        snapshots.append(
-            {
-                "dir": child,
-                "name": child.name,
-                "manifest": man,
-                "manifest_sha256": file_sha256(man_path),
-                "observed_at_utc": obs_utc,
-                "effective_horizon_date": date.fromisoformat(str(man["effective_horizon_date"])),
-                "release_outcomes": json.loads(outcomes_p.read_text(encoding="utf-8")) if outcomes_p.is_file() else [],
-                "observed_events": json.loads(events_p.read_text(encoding="utf-8")) if events_p.is_file() else [],
-                "pending_changes": json.loads(pending_p.read_text(encoding="utf-8")) if pending_p.is_file() else [],
-                "anchor_df": pd.read_csv(anchor_p, dtype=str) if anchor_p.is_file() else pd.DataFrame(),
-                "memberships_df": pd.read_parquet(mem_path),
-                "sec_company_map": sec_map,
-                "sec_identity_anchor_sha256": sec_unit_sha,
-            }
+        captured_start = datetime.strptime(child.name.removeprefix("sp500_observed_").split("_")[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        # A collection started after a verified covering snapshot and the freeze cannot
+        # contribute to the decision or to the earliest diagnostic showing why it was late.
+        if relevance_cutoff is not None and captured_start > relevance_cutoff:
+            break
+        snapshot = load_observed_evidence(
+            child, base_membership_sha256=base_membership_sha256, closed_events_sha256=closed_events_sha256,
         )
-    snapshots.sort(key=lambda s: s["observed_at_utc"])
-    return snapshots
+        observed_at = snapshot["observed_at_utc"]
+        if observed_at < captured_start:
+            raise ValueError(f"Observed S&P 500 receipt predates the snapshot collection start in {child}")
+        if snapshot["effective_horizon_date"] >= prior_session:
+            bound = max(observed_at, freeze_cutoff)
+            relevance_cutoff = bound if relevance_cutoff is None else min(relevance_cutoff, bound)
+        sec_map: dict[str, tuple[str, str]] = {}
+        for item in snapshot.pop("sec_identity").values():
+            if not isinstance(item, dict) or not isinstance(item.get("ticker"), str):
+                raise ValueError(f"Observed S&P 500 SEC identity record is malformed in {child}")
+            c10 = normalize_positive_sec_cik10(item.get("cik_str"))
+            ticker = _canon_ticker(item["ticker"])
+            if c10 is None or not ticker:
+                raise ValueError(f"Observed S&P 500 SEC identity record is malformed in {child}")
+            title = str(item.get("title") or ticker)
+            if ticker in sec_map and sec_map[ticker][0] != c10:
+                raise ValueError(f"Observed S&P 500 SEC identity is ambiguous for {ticker} in {child}")
+            sec_map[ticker] = (c10, title)
+        snapshots.append({**snapshot, "name": child.name, "sec_company_map": sec_map})
+    return sorted(snapshots, key=lambda snap: snap["observed_at_utc"])
 
 
 def _inspect_expired_roster_span_conflicts(
@@ -340,17 +388,11 @@ def build_proposed_sp500_session_delta(
     delta_output_dir: Path | None = None,
     verified_roster_output_dir: Path | None = None,
 ) -> D2SessionBuildResult:
-    """Build proposed `catalyst_sp500_deltas/YYYY-MM-DD.json` and evaluate its frozen manifest.
-
-    Fails closed whenever evidence is late (`verified_at_utc > freeze_cutoff_utc`), incomplete
-    (`coverage_through_date < entry_session_date`), or lacks timely pre-freeze announcement proof.
-    Writes a dated verified roster JSON ONLY when `manifest.eligible_for_live_capture` is True.
-    """
+    """Stage and publish a new authoritative D2 decision, including for blocked retries."""
     resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
     resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     obs_dir = observed_root if observed_root is not None else (resolved_mp / DEFAULT_SP500_OBSERVED_REL)
     out_deltas_dir = delta_output_dir if delta_output_dir is not None else (resolved_mp / DEFAULT_DELTAS_OUT_REL)
-
     cal = xcals.get_calendar("XNYS")
     entry_ts = pd.Timestamp(entry_session_date)
     if not cal.is_session(entry_ts):
@@ -359,7 +401,35 @@ def build_proposed_sp500_session_delta(
         raise ValueError(
             f"entry_session_date {entry_session_date.isoformat()} is within the frozen 2026-07-08 archive; no post-archive delta needed"
         )
+    decision_path = out_deltas_dir / f"{entry_session_date.isoformat()}.json"
+    try:
+        return _build_session_generation(
+            entry_session_date=entry_session_date, resolved_mp=resolved_mp, resolved_tf=resolved_tf,
+            obs_dir=obs_dir, timely_proof_path=timely_proof_path, decision_path=decision_path,
+            verified_roster_output_dir=verified_roster_output_dir,
+        )
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        generation = uuid4().hex
+        generation_dir = decision_generation_dir(decision_path, generation)
+        generation_dir.mkdir(parents=True, exist_ok=False)
+        sha = write_artifact(generation_dir / "delta.json", {
+            "schema_version": D2_DELTA_SCHEMA_VERSION,
+            "target_entry_session_date": entry_session_date.isoformat(),
+            "evidence_error": str(exc),
+        })
+        publish_session_decision(
+            decision_path, generation=generation, delta_sha256=sha, manifest=None,
+            manifest_file_sha256=None, error=str(exc),
+        )
+        raise
 
+
+def _build_session_generation(
+    *, entry_session_date: date, resolved_mp: Path, resolved_tf: Path, obs_dir: Path,
+    timely_proof_path: Path | None, decision_path: Path, verified_roster_output_dir: Path | None,
+) -> D2SessionBuildResult:
+    cal = xcals.get_calendar("XNYS")
+    entry_ts = pd.Timestamp(entry_session_date)
     prior_ts = cal.previous_session(entry_ts)
     prior_d = prior_ts.date()
     prior_close_utc = ensure_utc(cal.session_close(prior_ts).to_pydatetime())
@@ -367,23 +437,13 @@ def build_proposed_sp500_session_delta(
     entry_open_utc = ensure_utc(cal.session_open(entry_ts).to_pydatetime())
     decision_cutoff_utc = ensure_utc(entry_open_utc + timedelta(minutes=5))
 
-    aug15_df, closed_events, closed_retrieved_by_url, aug15_evidence = _verify_aug15_extension(resolved_mp)
-    snapshots = _load_verified_observed_snapshots(obs_dir)
-
-    timely_proof_by_url: dict[str, dict[str, str]] = {}
-    timely_proof_sha: str | None = None
-    if timely_proof_path is not None and timely_proof_path.is_file():
-        timely_proof_sha = file_sha256(timely_proof_path)
-        tp_doc = json.loads(timely_proof_path.read_text(encoding="utf-8"))
-        for item in tp_doc.get("proofs", []):
-            if isinstance(item, dict) and item.get("source_url") and item.get("verified_available_at_utc"):
-                p_ts = parse_utc_timestamp(item["verified_available_at_utc"])
-                if p_ts is not None:
-                    timely_proof_by_url[str(item["source_url"])] = {
-                        "verified_available_at_utc": p_ts.isoformat(),
-                        "proof_reference": str(item.get("proof_reference") or timely_proof_path.name),
-                        "proof_sha256": str(item.get("proof_sha256") or timely_proof_sha),
-                    }
+    aug15_df, closed_events, closed_retrieved_at, aug15_evidence = _verify_aug15_extension(resolved_mp)
+    snapshots = (
+        _load_verified_observed_snapshots(
+            obs_dir, base_membership_sha256=aug15_evidence["aug15_memberships_sha256"],
+            closed_events_sha256=aug15_evidence["closed_events_sha256"], prior_session=prior_d, freeze_cutoff=freeze_cutoff_utc,
+        ) if entry_session_date > date(2026, 8, 15) else []
+    )
 
     # Earliest local observation timestamp per press-release URL across timely snapshots (or all up to selected)
     timely_snapshots = [s for s in snapshots if s["observed_at_utc"] <= freeze_cutoff_utc]
@@ -407,8 +467,6 @@ def build_proposed_sp500_session_delta(
         consolidated_sec_map.update(snap["sec_company_map"])
         if snap is selected_snapshot:
             break
-    if not consolidated_sec_map and snapshots:
-        consolidated_sec_map.update(snapshots[-1]["sec_company_map"])
 
     # Also index CIKs from verified `aug15_df` and `selected_snapshot` anchor
     anchor_cik_by_ticker: dict[str, tuple[str, str, str]] = {}
@@ -437,11 +495,14 @@ def build_proposed_sp500_session_delta(
         sec_company_map=consolidated_sec_map,
     )
 
-    earliest_obs_by_url: dict[str, tuple[datetime, str]] = {}
-    for url_s, ret_s in closed_retrieved_by_url.items():
+    earliest_obs_by_source: dict[tuple[str, str], datetime] = {}
+    for key, ret_s in closed_retrieved_at.items():
         dt_r = parse_utc_timestamp(ret_s)
         if dt_r is not None:
-            earliest_obs_by_url[url_s] = (dt_r, "spglobal_official_20180414_20260815_v2")
+            earliest_obs_by_source[key] = dt_r
+    if not earliest_obs_by_source:
+        raise ValueError("Closed S&P Global raw archive lacks timestamped release receipts")
+    closed_archive_observed_at = max(earliest_obs_by_source.values())
 
     snaps_for_urls = snapshots if selected_snapshot is None else [
         s for s in snapshots if s["observed_at_utc"] <= selected_snapshot["observed_at_utc"]
@@ -449,24 +510,23 @@ def build_proposed_sp500_session_delta(
     for snap in snaps_for_urls:
         for out_item in snap["release_outcomes"]:
             if isinstance(out_item, dict) and out_item.get("source_url") and out_item.get("first_observed_at_utc"):
-                u_s = str(out_item["source_url"])
+                key = (out_item["source_url"], out_item["source_sha256"])
                 fo_dt = parse_utc_timestamp(out_item["first_observed_at_utc"])
                 if fo_dt is not None:
-                    cur = earliest_obs_by_url.get(u_s)
-                    if cur is None or fo_dt < cur[0]:
-                        earliest_obs_by_url[u_s] = (fo_dt, str(out_item.get("source_sha256") or ""))
+                    cur = earliest_obs_by_source.get(key)
+                    if cur is None or fo_dt < cur:
+                        earliest_obs_by_source[key] = fo_dt
 
-    def _resolve_announced_utc(source_url: str) -> tuple[datetime, str]:
-        candidates: list[tuple[datetime, str]] = []
-        if source_url in earliest_obs_by_url:
-            candidates.append((earliest_obs_by_url[source_url][0], "local_archive_first_observed_utc"))
-        if source_url in timely_proof_by_url:
-            tp_dt = parse_utc_timestamp(timely_proof_by_url[source_url]["verified_available_at_utc"])
-            if tp_dt is not None:
-                candidates.append((tp_dt, f"timely_proof:{timely_proof_by_url[source_url]['proof_reference']}"))
-        if not candidates:
+    timely_proof_sha = _check_timely_proof_index(
+        timely_proof_path, retained=earliest_obs_by_source,
+        interval_digest=aug15_evidence["closed_raw_manifest_sha256"], interval_observed_at=closed_archive_observed_at,
+    )
+
+    def _resolve_announced_utc(source_url: str, source_sha256: str) -> tuple[datetime, str]:
+        first_observed = earliest_obs_by_source.get((source_url, source_sha256))
+        if first_observed is None:
             raise ValueError(f"No timestamped observation receipt found for S&P 500 source URL: {source_url}")
-        return min(candidates, key=lambda item: item[0])
+        return first_observed, "local_archive_first_observed_utc"
 
     def _resolve_addition_identity(
         ticker: str, fallback_company: str, fallback_sector: str, eff_d: date
@@ -545,9 +605,9 @@ def build_proposed_sp500_session_delta(
                     continue
                 act_norm = "add" if str(o_item.get("action")) == "addition" else "remove"
                 t_can = _canon_ticker(str(o_item.get("ticker") or ""))
-                key = (eff_dt.isoformat(), act_norm, t_can)
-                if key not in raw_event_records:
-                    raw_event_records[key] = {
+                event_key = (eff_dt.isoformat(), act_norm, t_can)
+                if event_key not in raw_event_records:
+                    raw_event_records[event_key] = {
                         "action": act_norm,
                         "ticker": t_can,
                         "company": str(o_item.get("company") or t_can),
@@ -561,13 +621,7 @@ def build_proposed_sp500_session_delta(
     # Determine verification timestamp and coverage horizon honestly (never fabricating early timestamps!)
     if entry_session_date <= date(2026, 8, 15):
         # Closed archive was retrieved 2026-08-16T06:58Z unless separate timely proof covers the interval
-        aug15_ret_times = [parse_utc_timestamp(ts) for ts in closed_retrieved_by_url.values()]
-        aug15_ver_dt = max(dt for dt in aug15_ret_times if dt is not None)
-        if timely_proof_path is not None and timely_proof_by_url.get("interval://2026-07-09..2026-08-15"):
-            tp_iv = parse_utc_timestamp(timely_proof_by_url["interval://2026-07-09..2026-08-15"]["verified_available_at_utc"])
-            if tp_iv is not None:
-                aug15_ver_dt = min(aug15_ver_dt, tp_iv)
-        verified_at_dt = aug15_ver_dt
+        verified_at_dt = closed_archive_observed_at
         cov_through_d = date(2026, 8, 15)
         source_name = "spglobal_official_closed_extension_20260815_v2"
         source_ref = f"{DEFAULT_AUG15_MEMBERSHIP_REL.as_posix()}@{aug15_evidence['aug15_manifest_sha256'][:16]}"
@@ -621,7 +675,7 @@ def build_proposed_sp500_session_delta(
 
     for _, rec in sorted(raw_event_records.items(), key=lambda kv: (kv[0][0], 0 if kv[0][1] == "remove" else 1, kv[0][2])):
         eff_dt = rec["effective_dt"]
-        ann_dt, ann_basis = _resolve_announced_utc(rec["source_url"])
+        ann_dt, ann_basis = _resolve_announced_utc(rec["source_url"], rec["source_sha256"])
         is_catchup = ann_dt > eff_dt and max(eff_dt, ann_dt) <= freeze_cutoff_utc
         entry_obj: dict[str, Any] = {
             "action": rec["action"],
@@ -647,6 +701,13 @@ def build_proposed_sp500_session_delta(
             entry_obj["sector"] = sector
             entry_obj["sector_etf"] = SECTOR_TO_ETF[sector]
         else:
+            deletion = _canon_ticker(rec["ticker"])
+            sec_hit = consolidated_sec_map.get(deletion)
+            august_hit = aug15_cik_by_ticker.get(deletion)
+            if august_hit is not None:
+                if sec_hit is not None and sec_hit[0] != august_hit[0]:
+                    raise ValueError(f"Observed S&P 500 deletion for {deletion} conflicts with its archived issuer identity")
+                entry_obj["sec_cik"] = august_hit[0]
             if rec["company"]:
                 entry_obj["company_name"] = rec["company"]
             if rec["sector"]:
@@ -672,6 +733,7 @@ def build_proposed_sp500_session_delta(
                 old_t = _canon_ticker(str(closed_same_sid.iloc[0]["ticker"]))
                 cik10_ren = normalize_positive_sec_cik10(sid.split(":", 1)[1]) if sid.startswith("cik:") else None
                 anc_hit = anchor_cik_by_ticker.get(new_t)
+                rename_seen_at = selected_snapshot["observed_at_utc"]
                 changes_out.append(
                     {
                         "action": "rename",
@@ -681,9 +743,10 @@ def build_proposed_sp500_session_delta(
                         "company_name": anc_hit[1] if anc_hit is not None else new_t,
                         "sector": str(r_new.sector),
                         "effective_from_utc": ren_eff.isoformat(),
-                        "announced_at_utc": ren_eff.isoformat(),
+                        "announced_at_utc": rename_seen_at.isoformat(),
                         "announcement_evidence_basis": "observed_anchor_sec_cik_continuity",
-                        "source_sha256": selected_snapshot["manifest"]["membership_sha256"],
+                        "historical_catchup_observed_after_effective": ren_eff < rename_seen_at <= freeze_cutoff_utc,
+                        "source_sha256": selected_snapshot["artifact_sha256s"]["membership_artifact"],
                     }
                 )
 
@@ -698,6 +761,7 @@ def build_proposed_sp500_session_delta(
         "source": source_name,
         "source_reference": source_ref,
         "verified_at_utc": verified_at_dt.isoformat(),
+        "observed_evidence_bound": selected_snapshot is None or selected_snapshot["artifacts_bound"],
         "zero_changes_verified": zero_changes,
         "research_only": True,
         "production_ready": False,
@@ -714,10 +778,15 @@ def build_proposed_sp500_session_delta(
                 {
                     "name": selected_snapshot["name"],
                     "manifest_sha256": selected_snapshot["manifest_sha256"],
-                    "membership_sha256": selected_snapshot["manifest"]["membership_sha256"],
+                    "membership_sha256": selected_snapshot["artifact_sha256s"]["membership_artifact"],
                     "observed_at_utc": selected_snapshot["observed_at_utc"].isoformat(),
                     "effective_horizon_date": selected_snapshot["effective_horizon_date"].isoformat(),
                     "sec_identity_anchor_sha256": selected_snapshot["sec_identity_anchor_sha256"],
+                    "request_sha256": selected_snapshot["request_sha256"],
+                    "authority_sha256": selected_snapshot.get("authority_sha256"),
+                    "membership_manifest_sha256": selected_snapshot["membership_manifest_sha256"],
+                    "raw_unit_set_sha256": selected_snapshot["raw_unit_set_sha256"],
+                    "artifact_sha256s": selected_snapshot["artifact_sha256s"],
                 }
                 if selected_snapshot is not None
                 else None
@@ -727,25 +796,34 @@ def build_proposed_sp500_session_delta(
         "changes": changes_out,
     }
 
-    out_deltas_dir.mkdir(parents=True, exist_ok=True)
-    delta_path = out_deltas_dir / f"{entry_session_date.isoformat()}.json"
-    delta_bytes = json.dumps(delta_doc, indent=2, sort_keys=True).encode("utf-8") + b"\n"
-    delta_path.write_bytes(delta_bytes)
-    delta_sha = json_sha256(delta_doc)
+    generation = uuid4().hex
+    generation_dir = decision_generation_dir(decision_path, generation)
+    generation_dir.mkdir(parents=True, exist_ok=False)
+    delta_path = generation_dir / "delta.json"
+    delta_sha = write_artifact(delta_path, delta_doc)
 
-    manifest = build_sp500_prospective_manifest(
+    manifest = _build_unpublished_d2_manifest(
         entry_session_date=entry_session_date,
         mp_root=resolved_mp,
         tf_root=resolved_tf,
-        constituent_changes_path=delta_path,
-        output_path=None,
+        delta_path=delta_path,
     )
+    manifest_body = manifest.to_dict()
+    manifest_path = generation_dir / "manifest.json"
+    manifest_file_sha = write_artifact(manifest_path, manifest_body)
 
     roster_out_path: Path | None = None
-    if manifest.eligible_for_live_capture and verified_roster_output_dir is not None:
-        verified_roster_output_dir.mkdir(parents=True, exist_ok=True)
-        roster_out_path = verified_roster_output_dir / f"sp500_manifest_{entry_session_date.isoformat()}.json"
-        roster_out_path.write_bytes(json.dumps(manifest.to_dict(), indent=2, sort_keys=True).encode("utf-8") + b"\n")
+    if manifest.eligible_for_live_capture:
+        roster_out_path = manifest_path
+        if verified_roster_output_dir is not None:
+            export_dir = verified_roster_output_dir / entry_session_date.isoformat() / generation
+            export_dir.mkdir(parents=True, exist_ok=False)
+            roster_out_path = export_dir / "manifest.json"
+            write_artifact(roster_out_path, manifest_body)
+    publish_session_decision(
+        decision_path, generation=generation, delta_sha256=delta_sha,
+        manifest=manifest_body, manifest_file_sha256=manifest_file_sha,
+    )
 
     return D2SessionBuildResult(
         entry_session_date=entry_session_date.isoformat(),
@@ -755,4 +833,5 @@ def build_proposed_sp500_session_delta(
         delta_document=delta_doc,
         manifest=manifest,
         verified_roster_path=roster_out_path,
+        decision_path=decision_path,
     )
