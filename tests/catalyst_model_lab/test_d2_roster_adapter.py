@@ -27,6 +27,7 @@ from market_predictor.catalyst_model_lab.d2_roster_adapter import (
 )
 from market_predictor.catalyst_model_lab.hashing import file_sha256, json_sha256
 from market_predictor.catalyst_model_lab.prospective_manifest import (
+    _build_unpublished_d2_manifest,
     build_sp500_prospective_manifest,
     build_sp500_prospective_manifests_for_sessions,
 )
@@ -740,10 +741,9 @@ def test_d2_adapter_serializes_overlapping_session_retries(tmp_path: Path, monke
     original_pointer = first.decision_path.read_bytes()
     held = Event()
     release = Event()
-    build_manifest = d2_roster_adapter._build_unpublished_d2_manifest
 
     def hold_first_eligible_writer(**kwargs: Any) -> Any:
-        manifest = build_manifest(**kwargs)
+        manifest = _build_unpublished_d2_manifest(**kwargs)
         if kwargs["entry_session_date"] == session and manifest.eligible_for_live_capture and not held.is_set():
             held.set()
             assert release.wait(25), "test did not release the session writer"
