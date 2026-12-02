@@ -85,3 +85,22 @@ Get-FileHash docs/catalyst_model_lab/PLAN.md -Algorithm SHA256
 # 8. Replay an offline 20-session prospective capture bundle (outcomes unread, broker disabled)
 .venv\Scripts\python.exe -B -m market_predictor.research_cli replay-catalyst-lab-prospective --root . --trading-flow-root ..\trading_flow --input <bundle.json> --expected-sessions 20 --output-dir data\reports\catalyst_model_lab\prospective_check
 ```
+
+---
+
+## 5. Pre-`W6` Breadth, Coverage & `80%`-Power Sample-Size Governance Rule
+
+Before reading any prospective post-entry returns (`OutcomeBlindnessViolationError` enforced), the outcome-blind `N = 1` reconciled event check and `20` consecutive XNYS session capture check are evaluated under the following predeclared rule (`src/market_predictor/catalyst_model_lab/w4_power_governance.py`):
+
+1. **Complete Denominator Retention:**
+   - Retain all zero-event XNYS trading sessions (`sessions_with_zero_scheduled_events`) and all unconfirmed scheduled S&P 500 calendar events (`unconfirmed_release`) in reported denominators.
+2. **Recorded Coverage, Concentration & Choice-Changing Breadth Metrics (*Proposed Pre-`W6` Thresholds for Owner Sign-Off*):**
+   - **Timely Release Capture:** `timely_confirmed_overnight_events / independently_verified_overnight_events >= 95%` (aligned with [continuous_catalyst_research_plan_20261130.md](research_briefs/continuous_catalyst_research_plan_20261130.md) §3).
+   - **Usable Straddle Ratio:** `confirmed_usable_straddle_events / timely_confirmed_overnight_events >= 70%`.
+   - **Issuer & Sector Concentration:** Report Herfindahl-Hirschman Index (`HHI`), effective count `1 / HHI`, max single-issuer share (`<= 25%` proposed), and max single-GICS-sector share (`<= 60%` proposed).
+   - **Top-5 Choice-Changing Breadth:** Report both `sessions_ge_5_eligible_common_cohort` (able to fill 5 slots) and `sessions_ge_6_choice_changing_common_cohort` (`>= 6` eligible common-cohort stocks so `Arm B` has at least one eligible alternative to change a top-5 choice vs `Arm A`; proposed minimum `>= 2` sessions per `20`-session check).
+3. **Sample-Size & `80%`-Power Rule (`W4`):**
+   - **Target Power & Multiplicity:** `80%` power (`1 - beta = 0.80`) at one-sided familywise `alpha = 0.05` split across `M = 2` primary comparisons (`Arm B - Arm A` and `Arm D - Arm C`, `alpha_adj = 0.025`) for a proposed minimum economic lift of `+1.50 bps/session` net of costs.
+   - **Block Dependence:** Computed under both `20`-session primary and `40`-session sensitivity non-overlapping/moving session blocks (`binding_required_decision_sessions = max(N_20d, N_40d)`), plus a mandatory **`10`-session outcome-maturation tail** before any outcome inspection.
+   - **No Historical `C - A` Variance Substitution:** Historical daily-bar `Arm C - Arm A` variance is **never** substituted to size prospective `Arm B - Arm A` (`HistoricalVarianceSubstitutionError`). Only supportable development-only `B - A` block variance can satisfy the power calculation.
+   - **Default Open State & Separate Top-`1,000` Study Boundary:** Because historical archives contain zero raw OPRA straddle quotes, defensible `B - A` variance is currently unavailable and **`W4` remains open (`prospective_sample_size_locked = false`)**. After `D2`, `D3-1`, and `D3-2` are authorized and `20` outcome-blind XNYS sessions are captured, a passing breadth/feasibility check permits proposing a frozen S&P 500 horizon and `10`-session tail for owner sign-off; otherwise, continue outcome-blind S&P 500 observation or propose a **strictly separate** top-`1,000` trailing-`60`-session dollar-volume Nasdaq study governed by [continuous_catalyst_research_plan_20261130.md](research_briefs/continuous_catalyst_research_plan_20261130.md) with separate universe, dates, trial count, and results.
