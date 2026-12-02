@@ -93,6 +93,7 @@
     "compare-saved-swing-returns",
     "derive-saved-issuer-candidates",
     "diagnose-investment-predictions",
+    "dry-run-catalyst-lab-collector",
     "evaluate-forward-research-scores",
     "evaluate-investment-exclusions",
     "evaluate-investment-predictions",

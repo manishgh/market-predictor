@@ -414,3 +414,57 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         typer.echo(json.dumps({"sessions": results_summary}, indent=2, sort_keys=True))
         if any_blocked:
             raise typer.Exit(code=2)
+
+    @app.command("dry-run-catalyst-lab-collector")
+    def dry_run_catalyst_lab_collector(
+        input_path: Path = typer.Option(..., "--input", help="Path to offline collector dry-run fixture JSON."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
+        trading_flow_root: Path | None = typer.Option(
+            None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
+        ),
+        constituent_changes: Path | None = typer.Option(None, help="Optional dated constituent delta JSON."),
+        expected_sessions: int = typer.Option(1, help="Expected contiguous XNYS sessions in dry-run fixture."),
+        output_dir: Path = typer.Option(
+            Path("data/reports/catalyst_model_lab/collector_dry_run"),
+            help="Dedicated output directory for collector dry-run report.",
+        ),
+        lease_path: Path = typer.Option(
+            Path("data/runtime/catalyst_lab_collector/collector.lease.lock"),
+            help="Dedicated single-writer collector lease path (disjoint from heavy_job_lease).",
+        ),
+    ) -> None:
+        """Execute broker-disabled closing-window collector dry-run with isolated single-writer lease."""
+        from market_predictor.catalyst_model_lab.prospective_live_collector import (
+            CollectorLeaseBusyError,
+            run_closing_window_collector_dry_run,
+        )
+        from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifests_for_sessions
+
+        mp_root = _resolve_mp_root(root)
+        tf_root = _resolve_tf_root(mp_root, trading_flow_root)
+        try:
+            fixture = json.loads(input_path.read_text(encoding="utf-8"))
+            sess_dates = [date.fromisoformat(str(s)) for s in fixture.get("decision_sessions", [])]
+            manifests = build_sp500_prospective_manifests_for_sessions(
+                session_dates=sess_dates,
+                mp_root=mp_root,
+                tf_root=tf_root,
+                constituent_changes_path=constituent_changes,
+            )
+            rep = run_closing_window_collector_dry_run(
+                dry_run_fixture=fixture,
+                manifests_by_session=manifests,
+                output_dir=output_dir,
+                lease_path=lease_path,
+                expected_session_count=expected_sessions,
+            )
+        except CollectorLeaseBusyError as busy:
+            typer.echo(str(busy), err=True)
+            raise typer.Exit(code=75) from busy
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=2) from error
+
+        typer.echo(json.dumps(rep, indent=2, sort_keys=True))
