@@ -30,7 +30,42 @@ def _resolve_tf_root(root: Path, trading_flow_root: Path | None) -> Path:
 
 
 def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
-    """Register all seven Catalyst Model Lab research workflows without importing modeling libraries."""
+    """Register Catalyst Model Lab research workflows without importing modeling libraries."""
+
+    @app.command("check-catalyst-lab-preclose-roster")
+    def check_catalyst_lab_preclose_roster(
+        entry_session_date: str = typer.Option(..., help="Target XNYS entry session date (YYYY-MM-DD)."),
+        output_dir: Path = typer.Option(..., help="Dedicated directory for measurements and attempt evidence."),
+        root: Path | None = typer.Option(None, help="Market Predictor root containing the retained August parents."),
+        trading_flow_root: Path | None = typer.Option(None, help="TradingFlow repository root."),
+        maximum_pages: int = typer.Option(12, min=1, max=20, help="Maximum S&P release search pages."),
+    ) -> None:
+        """Check a fresh S&P 500 roster against the target entry session's pre-close D2 freeze."""
+        from market_predictor.catalyst_model_lab.preclose_roster import check_preclose_roster
+
+        payload: dict[str, Any]
+        try:
+            entry_date = date.fromisoformat(entry_session_date)
+            if entry_date.isoformat() != entry_session_date:
+                raise ValueError("Use YYYY-MM-DD for --entry-session-date.")
+        except ValueError as error:
+            payload = {"status": "BLOCKED_INVALID_SESSION", "reason": str(error), "eligible_for_live_capture": False}
+        else:
+            mp_root = _resolve_mp_root(root)
+            try:
+                payload = check_preclose_roster(
+                    entry_session_date=entry_date,
+                    mp_root=mp_root,
+                    tf_root=_resolve_tf_root(mp_root, trading_flow_root),
+                    output_dir=output_dir,
+                    maximum_pages=maximum_pages,
+                )
+            except OSError as error:
+                payload = {"status": "BLOCKED_OUTPUT_IO", "reason": str(error), "eligible_for_live_capture": False}
+        payload.setdefault("scope", "d2_roster_only")
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+        if payload["eligible_for_live_capture"] is not True:
+            raise typer.Exit(code=2)
 
     @app.command("audit-catalyst-lab-coverage")
     def audit_catalyst_lab_coverage(

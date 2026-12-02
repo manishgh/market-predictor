@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime
 from html import escape
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from typing import Any
 
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
-from market_predictor.catalyst_model_lab import d2_roster_adapter
+from market_predictor.catalyst_model_lab import d2_roster_adapter, d2_session_decision, preclose_roster
 from market_predictor.catalyst_model_lab.d2_roster_adapter import (
     DEFAULT_AUG15_EVENTS_REL,
     DEFAULT_AUG15_MEMBERSHIP_REL,
@@ -25,6 +25,7 @@ from market_predictor.catalyst_model_lab.d2_roster_adapter import (
     DEFAULT_SP500_OBSERVED_REL,
     build_proposed_sp500_session_delta,
 )
+from market_predictor.catalyst_model_lab.d2_session_decision import read_session_decision
 from market_predictor.catalyst_model_lab.hashing import file_sha256, json_sha256
 from market_predictor.catalyst_model_lab.prospective_manifest import (
     _build_unpublished_d2_manifest,
@@ -596,6 +597,155 @@ def _add_timely_december_snapshots(mp_root: Path) -> None:
                 unit["retrieved_at_utc"] = obs_ts
                 _write_json(path, unit)
         _seal_observed_snapshot(dst, man)
+
+
+def _check_preclose_cli(mp_root: Path, tf_root: Path, out: Path, entry: str = "2026-12-02") -> tuple[int, dict[str, Any]]:
+    result = CliRunner().invoke(research_app, [
+        "check-catalyst-lab-preclose-roster", "--entry-session-date", entry,
+        "--root", str(mp_root), "--trading-flow-root", str(tf_root), "--output-dir", str(out),
+    ])
+    assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+    status = json.loads(result.output)
+    assert json.loads(Path(status["status_path"]).read_bytes()) == status
+    assert status["scope"] == "d2_roster_only"
+    return result.exit_code, status
+
+
+@pytest.mark.parametrize(("clock_case", "blocker"), [
+    (None, None),
+    ("late_acquisition", "BLOCKED_FREEZE_PASSED"),
+    ("late_decision", "BLOCKED_FREEZE_PASSED"),
+    ("late_publication", "BLOCKED_FREEZE_PASSED"),
+    ("acquisition_rollback", "BLOCKED_ACQUISITION"),
+    ("decision_rollback", "BLOCKED_D2"),
+])
+def test_preclose_cli_binds_only_fresh_timely_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock_case: str | None, blocker: str | None,
+) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    _add_timely_december_snapshots(mp_root)
+    source = mp_root / DEFAULT_SP500_OBSERVED_REL / "sp500_observed_20261201T203500Z"
+    acquired_at = "2026-12-01T20:35:00+00:00"
+    clock = datetime.fromisoformat("2026-12-01T20:34:59+00:00")
+    late = datetime.fromisoformat("2026-12-01T20:40:00.000001+00:00")
+    acquired_finish = datetime.fromisoformat("2026-12-01T20:35:02+00:00")
+    out = tmp_path / "preclose"
+
+    def collect(*, output_directory: Path, **kwargs: Any) -> dict[str, Any]:
+        nonlocal clock
+        assert kwargs["base_membership_directory"] == mp_root / DEFAULT_AUG15_MEMBERSHIP_REL
+        assert kwargs["closed_event_directory"] == mp_root / DEFAULT_AUG15_EVENTS_REL
+        shutil.copytree(source, output_directory)
+        clock = {
+            "late_acquisition": late,
+            "acquisition_rollback": datetime.fromisoformat("2026-12-01T20:34:59.500000+00:00"),
+        }.get(clock_case, acquired_finish)
+        return json.loads((output_directory / "_manifest.json").read_bytes())
+
+    def verify(*args: Any) -> dict[str, Any]:
+        nonlocal clock
+        value = read_session_decision(*args)
+        if clock_case == "late_decision":
+            clock = late
+        if clock_case == "decision_rollback":
+            clock = datetime.fromisoformat("2026-12-01T20:35:01+00:00")
+        return value
+
+    def build(**kwargs: Any) -> d2_roster_adapter.D2SessionBuildResult:
+        nonlocal clock
+        result = build_proposed_sp500_session_delta(**kwargs)
+        if clock_case == "late_publication":
+            clock = late
+        return result
+
+    monkeypatch.setattr(preclose_roster, "_utc_now", lambda: clock)
+    monkeypatch.setattr(preclose_roster, "_collect_research_lane_observed_sp500_membership", collect)
+    monkeypatch.setattr(d2_session_decision, "read_session_decision", verify)
+    monkeypatch.setattr(preclose_roster, "build_proposed_sp500_session_delta", build)
+    code, status = _check_preclose_cli(mp_root, tf_root, out)
+    attempt = Path(status["status_path"]).parent
+    assert status["observed_at_utc"] == acquired_at
+    assert status["freeze_cutoff_utc"] == "2026-12-01T20:40:00+00:00"
+    assert status["started_at_utc"] != status["observed_at_utc"] != status["acquisition_finished_at_utc"]
+    if blocker is not None:
+        assert code == 2 and status["status"] == blocker
+        assert not status["eligible_for_live_capture"]
+        assert not (attempt / "observed").exists()
+        assert list((attempt / "acquisition").glob("sp500_observed_*/_manifest.json"))
+        pointer = attempt / "decision" / "2026-12-02.json"
+        if clock_case == "late_publication":
+            assert not pointer.exists()
+            assert pointer.with_suffix(".unpublished").is_file()
+            assert status["decision_publication_finished_at_utc"] == late.isoformat()
+        if pointer.exists():
+            with pytest.raises(ValueError, match="blocked"):
+                read_session_decision(pointer, pointer.read_bytes(), date(2026, 12, 2))
+        return
+
+    assert code == 0 and status["eligible_for_live_capture"]
+    pointer = Path(status["decision_path"])
+    decision = read_session_decision(pointer, pointer.read_bytes(), date(2026, 12, 2))
+    assert decision["eligible_for_live_capture"] is True
+    assert Path(status["observation_path"]).is_dir()
+
+    # Even a failed acquisition that leaves complete-looking bytes cannot
+    # reuse either the previous success or its own uncommitted observation.
+    def fail_after_writing(*, output_directory: Path, **kwargs: Any) -> dict[str, Any]:
+        collect(output_directory=output_directory, **kwargs)
+        raise RuntimeError("fresh acquisition failed")
+
+    monkeypatch.setattr(preclose_roster, "_collect_research_lane_observed_sp500_membership", fail_after_writing)
+    code, retry = _check_preclose_cli(mp_root, tf_root, out)
+    retry_attempt = Path(retry["status_path"]).parent
+    assert code == 2 and retry["status"] == "BLOCKED_ACQUISITION"
+    assert not retry["eligible_for_live_capture"]
+    assert retry_attempt != attempt
+    assert list((retry_attempt / "acquisition").glob("sp500_observed_*/_manifest.json"))
+    assert not (retry_attempt / "observed").exists()
+    assert not (retry_attempt / "decision").exists()
+    assert pointer.exists()
+
+
+def test_preclose_cli_checks_xnys_early_close_before_acquisition(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_acquisition(**kwargs: Any) -> None:
+        pytest.fail(f"Unexpected acquisition: {kwargs}")
+
+    monkeypatch.setattr(preclose_roster, "_utc_now", lambda: datetime.fromisoformat("2026-11-27T17:40:00.000001+00:00"))
+    monkeypatch.setattr(preclose_roster, "_collect_research_lane_observed_sp500_membership", unexpected_acquisition)
+    code, status = _check_preclose_cli(tmp_path, tmp_path, tmp_path / "preclose", entry="2026-11-30")
+    assert code == 2 and status["status"] == "BLOCKED_FREEZE_PASSED"
+    assert status["prior_session_date"] == "2026-11-27"
+    assert status["freeze_cutoff_utc"] == "2026-11-27T17:40:00+00:00"
+
+
+def test_preclose_overlap_isolates_acquisitions_and_decisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mp_root, tf_root = _build_synthetic_d2_mp_root(tmp_path, monkeypatch)
+    _add_timely_december_snapshots(mp_root)
+    source = mp_root / DEFAULT_SP500_OBSERVED_REL / "sp500_observed_20261201T203500Z"
+    barrier = Barrier(2)
+    clock = datetime.fromisoformat("2026-12-01T20:35:00+00:00")
+
+    def collect(*, output_directory: Path, **kwargs: Any) -> dict[str, Any]:
+        shutil.copytree(source, output_directory)
+        if barrier.wait(timeout=10) == 0:
+            raise RuntimeError("one acquisition failed")
+        return json.loads((output_directory / "_manifest.json").read_bytes())
+
+    def check() -> dict[str, Any]:
+        return preclose_roster.check_preclose_roster(
+            entry_session_date=date(2026, 12, 2),
+            mp_root=mp_root, tf_root=tf_root, output_dir=tmp_path / "preclose", maximum_pages=12,
+        )
+
+    monkeypatch.setattr(preclose_roster, "_utc_now", lambda: clock)
+    monkeypatch.setattr(preclose_roster, "_collect_research_lane_observed_sp500_membership", collect)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(check) for _ in range(2)]
+        blocked, eligible = sorted((attempt.result(timeout=30) for attempt in attempts), key=lambda s: s["eligible_for_live_capture"])
+    assert blocked["status"] == "BLOCKED_ACQUISITION"
+    assert eligible["eligible_for_live_capture"] is True
+    assert not (Path(blocked["status_path"]).parent / "observed").exists()
+    assert Path(eligible["observation_path"]).is_dir()
 
 
 @pytest.mark.parametrize("pin", ["manifest_sha256", "membership_table_sha256", "authority_sha256", "universe_sha256"])

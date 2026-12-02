@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any, Final
@@ -42,6 +43,7 @@ def publish_session_decision(
     manifest: dict[str, Any] | None,
     manifest_file_sha256: str | None,
     error: str | None = None,
+    before_eligible_publish: Callable[[], None] | None = None,
 ) -> None:
     eligible = manifest is not None and manifest["eligible_for_live_capture"] is True
     body = {
@@ -61,6 +63,8 @@ def publish_session_decision(
         write_artifact(temp, {**body, "decision_sha256": json_sha256(body)})
         if manifest is not None:
             read_session_decision(decision_path, temp.read_bytes(), date.fromisoformat(decision_path.stem))
+        if eligible and before_eligible_publish is not None:
+            before_eligible_publish()
         temp.replace(decision_path)
     finally:
         temp.unlink(missing_ok=True)

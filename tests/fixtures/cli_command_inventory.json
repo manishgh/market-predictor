@@ -83,6 +83,7 @@
     "canonicalize-fundamentals",
     "canonicalize-memberships",
     "canonicalize-source-collections",
+    "check-catalyst-lab-preclose-roster",
     "collect-research-lane-cboe-term-structure",
     "collect-research-lane-free-sp500",
     "collect-research-lane-sec-catalysts",

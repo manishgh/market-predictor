@@ -87,11 +87,18 @@ Get-FileHash docs/catalyst_model_lab/PLAN.md -Algorithm SHA256
 
 # 9. Publish an offline D2 decision for a post-archive session from retained evidence
 .venv\Scripts\python.exe -B -m market_predictor.research_cli build-catalyst-lab-sp500-deltas --root . --trading-flow-root ..\trading_flow --entry-session-date 2026-12-02 --delta-output-dir <decision-directory>
+
+# 10. Run a fresh roster-only check on the prior XNYS session before its freeze
+.venv\Scripts\python.exe -B -m market_predictor.research_cli check-catalyst-lab-preclose-roster --root . --trading-flow-root ..\trading_flow --entry-session-date 2026-12-03 --output-dir <dedicated-attempt-directory>
 ```
 
 Use the reported `decision_path` as `--constituent-changes` when building a manifest for one post-archive session. For an offline replay spanning several sessions, pass the decision directory as `--constituent-changes`. The dated decision names one immutable generation and binds its status, delta and manifest hashes. The reader verifies both files and the manifest’s reference to the delta. One writer at a time can evaluate and publish a given session in that decision directory. An overlapping attempt receives a busy error. A blocked retry advances the dated decision without exposing an eligible roster. The reported `delta_path` and any `--verified-roster-dir` export are generation-specific audit files.
 
 The D2 adapter checks the July parent manifest, membership, authority and universe pins, then checks the observation inventory, raw receipts, artifact hashes and change counts. An optional `--timely-proof` index must match the digest and timestamp of already retained evidence. The retained December 1 and December 2 entry-session decisions remain blocked because their covering captures arrived after the roster freeze.
+
+The fresh check uses the retained August parents and collects the public S&P releases, independent roster and SEC identities. Use the New York date of the prior XNYS session. The freeze is 20 minutes before that session's actual close, including early closes. Acquisition, D2 verification and decision publication must finish by the freeze. The command records the last source receipt, acquisition finish, decision check, decision publication finish and command finish as separate UTC timestamps. It uses `SEC_USER_AGENT` from the process environment or the Market Predictor root's `.env`.
+
+Each invocation creates its own attempt and prints the same JSON status it saves to that attempt. Exit code 0 means the D2 reader verified an eligible binding. The status has scope `d2_roster_only`. Eligibility applies to the roster prerequisite, and W6 requires separate authorization. Exit code 2 reports a blocker. Use the decision and observation paths from the current successful result. Retries and overlapping invocations acquire fresh evidence in separate directories. Partial and rejected acquisitions stay under their own attempt's `acquisition` directory. This is a research roster check with no market quote collection or task scheduling.
 
 ---
 

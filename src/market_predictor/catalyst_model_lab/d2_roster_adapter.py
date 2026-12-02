@@ -26,6 +26,7 @@ Causality & Fail-Closed Guarantees:
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -62,6 +63,7 @@ DEFAULT_AUG15_RAW_ARCHIVE_REL: Final = Path("data/raw/index_membership/spglobal_
 DEFAULT_SP500_OBSERVED_REL: Final = Path("data/research/research_lane/live_cohort_authorities/sp500_observed")
 DEFAULT_LIVE_ROSTER_SPANS_REL: Final = Path("data/research/research_lane/live_cohort_authorities/live_roster_spans.parquet")
 DEFAULT_DELTAS_OUT_REL: Final = Path("data/research/research_lane/live_cohort_authorities/catalyst_sp500_deltas")
+D2_FREEZE_BEFORE_CLOSE: Final = timedelta(minutes=20)
 _JULY_PARENT_PINS: Final = {
     "schema": "edge_rebuild.sp500_membership_extension_parent.v1",
     "start_date": "2018-05-29",
@@ -388,6 +390,7 @@ def build_proposed_sp500_session_delta(
     timely_proof_path: Path | None = None,
     delta_output_dir: Path | None = None,
     verified_roster_output_dir: Path | None = None,
+    before_eligible_publish: Callable[[], None] | None = None,
 ) -> D2SessionBuildResult:
     """Stage and publish a new authoritative D2 decision, including for blocked retries."""
     resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
@@ -410,6 +413,7 @@ def build_proposed_sp500_session_delta(
                     entry_session_date=entry_session_date, resolved_mp=resolved_mp, resolved_tf=resolved_tf,
                     obs_dir=obs_dir, timely_proof_path=timely_proof_path, decision_path=decision_path,
                     verified_roster_output_dir=verified_roster_output_dir,
+                    before_eligible_publish=before_eligible_publish,
                 )
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 generation = uuid4().hex
@@ -432,13 +436,14 @@ def build_proposed_sp500_session_delta(
 def _build_session_generation(
     *, entry_session_date: date, resolved_mp: Path, resolved_tf: Path, obs_dir: Path,
     timely_proof_path: Path | None, decision_path: Path, verified_roster_output_dir: Path | None,
+    before_eligible_publish: Callable[[], None] | None,
 ) -> D2SessionBuildResult:
     cal = xcals.get_calendar("XNYS")
     entry_ts = pd.Timestamp(entry_session_date)
     prior_ts = cal.previous_session(entry_ts)
     prior_d = prior_ts.date()
     prior_close_utc = ensure_utc(cal.session_close(prior_ts).to_pydatetime())
-    freeze_cutoff_utc = ensure_utc(prior_close_utc - timedelta(minutes=20))
+    freeze_cutoff_utc = ensure_utc(prior_close_utc - D2_FREEZE_BEFORE_CLOSE)
     entry_open_utc = ensure_utc(cal.session_open(entry_ts).to_pydatetime())
     decision_cutoff_utc = ensure_utc(entry_open_utc + timedelta(minutes=5))
 
@@ -828,6 +833,7 @@ def _build_session_generation(
     publish_session_decision(
         decision_path, generation=generation, delta_sha256=delta_sha,
         manifest=manifest_body, manifest_file_sha256=manifest_file_sha,
+        before_eligible_publish=before_eligible_publish,
     )
 
     return D2SessionBuildResult(
