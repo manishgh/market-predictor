@@ -755,7 +755,7 @@ def _has_sp500_membership_assertion(body: Tag, source_title: str) -> bool:
         for sentence in sentences:
             if _is_sp500_membership_clause(sentence):
                 return True
-            if index_heading_level and _MEMBERSHIP_ACTION.search(sentence) and not _OTHER_INDEX_TARGET.search(sentence):
+            if index_heading_level and _MEMBERSHIP_ACTION.search(sentence):
                 return True
             # Keep explicit references to the previous sentence or HTML block in scope.
             if _continues_index_assertion(previous, sentence) and _is_sp500_membership_clause(f"{previous} {sentence}"):

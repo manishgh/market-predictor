@@ -1631,6 +1631,7 @@ def test_observed_non_sp500_action_has_empty_outcome(title: str, body: str) -> N
         "<p>S&amp;P 500: constituent update. Another Company will be removed from this index.</p>",
         "<p>Changes to the index. The index in question is the S&amp;P 500.</p>",
         "<h2>S&amp;P 500</h2><p>Effective on Monday.</p><ul><li>Old Company will be deleted.</li></ul>",
+        "<h2>S&amp;P 500</h2><p>Effective tomorrow.</p><p>Alpha will move to the S&amp;P MidCap 400.</p>",
     ],
 )
 def test_observed_sp500_assertion_without_supported_rows_fails_closed(body: str) -> None:
