@@ -37,8 +37,10 @@ def test_forward_powershell_script_parses(name: str) -> None:
 def test_forward_runner_and_installer_contracts() -> None:
     runner = (ROOT / "scripts" / SCRIPTS[0]).read_text(encoding="utf-8")
     assert "$childExitCode = $LASTEXITCODE" in runner
+    assert "refresh-live-research-authorities" in runner
     assert "record-forward-research-scores" in runner
     assert "evaluate-forward-research-scores" in runner
+    assert "forward_records_prospective" in runner
     assert "--skip-existing" in runner
     assert "Activate.ps1" not in runner
 
