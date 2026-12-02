@@ -1,0 +1,19 @@
+{
+  "version": "sector-five-v1",
+  "first_decision": "2026-11-27",
+  "universe": "prospectively recorded eligible mid/small US equities outside the S&P 500, with SEC coverage for every eligible peer",
+  "model_manifest_sha256": "1126df8e2f262c2c75e101bb2a553f4d467e3b6e16ac556858e25e9df4c12c12",
+  "feature_contract_sha256": "d244cea55bde7b79c22167da6bc83ad315f5165b33fbb3a39826b32d022b868e",
+  "score": "10-session May 29 residual plus recorded equal-rank-24 beta-neutral baseline, centered rank across all scored peers",
+  "decile": 0.9,
+  "max_names": 5,
+  "sector_sessions": 20,
+  "holding_sessions": 10,
+  "selection": "Average percentile rank strictly above decile. Both lists sort descending score then ascending security_id. The sector list additionally requires positive sector ETF adjusted close-to-close return minus SPY across the exact endpoints. Missing endpoint blocks publication.",
+  "sector_etfs": {"Information Technology":"XLK","Health Care":"XLV","Consumer Discretionary":"XLY","Consumer Staples":"XLP","Industrials":"XLI","Financials":"XLF","Energy":"XLE","Utilities":"XLU","Materials":"XLB","Real Estate":"XLRE","Communication Services":"XLC"},
+  "portfolio": "Long-only, no VIX or options. Equal weight qualifying selections, all cash if empty. Enter next XNYS open, rebalance every ten sessions at the open. A missed publication is a gap in the test.",
+  "fee_per_unit_absolute_weight_change": 0.001,
+  "accounting": "Subtract fee times sum of absolute changes in risky weights versus prior gross drifted weights. First entry from cash. Cash merger proceeds accrue zero interest. Continuous open-to-open comparison, no terminal liquidation fee. Uncosted SPY over identical opens.",
+  "evidence": "Freeze reported SEC filings and issuer news available by decision close in preceding 20-session lookback including both endpoints. Only SEC/earnings, news coverage and sector strength are descriptive variables. No catalyst or macro discretionary overrides.",
+  "outcomes": "Compare after-cost returns of sector and unfiltered model lists paired by date, and each against SPY. A stock win is a strictly positive gross spread over same-period SPY. Count each issuer once per decision in flag groups. Report counts, hit rates and mean spread by sector leadership, captured SEC filing, positive earnings 8-K reaction and linked news with known coverage. Measure paired date results separately; associations are exploratory."
+}
