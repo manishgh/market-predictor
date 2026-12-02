@@ -260,7 +260,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         trading_flow_root: Path | None = typer.Option(
             None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
         ),
-        constituent_changes: Path | None = typer.Option(None, help="Dated constituent delta JSON covering post-2026-07-08 sessions."),
+        constituent_changes: Path | None = typer.Option(None, help="Published D2 session decision JSON or decision directory."),
         output: Path | None = typer.Option(None, help="Optional JSON output path."),
     ) -> None:
         """Build a dated point-in-time S&P 500 + permanent SEC CIK manifest frozen before close."""
@@ -308,7 +308,7 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         expected_sessions: int = typer.Option(
             20, help="Required contiguous XNYS decision session count (defaults to 20; pass 1 for N=1 check)."
         ),
-        constituent_changes: Path | None = typer.Option(None, help="Optional dated constituent delta JSON."),
+        constituent_changes: Path | None = typer.Option(None, help="Optional D2 decision directory or single-session decision JSON."),
         output_dir: Path | None = typer.Option(None, help="Optional directory to write prospective coverage report."),
     ) -> None:
         """Run broker-disabled offline prospective capture replay & outcome-blind D2 coverage check."""
@@ -352,3 +352,120 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
             "report_sha256": report["report_sha256"],
         }
         typer.echo(json.dumps(summary, indent=2, sort_keys=True))
+
+    @app.command("build-catalyst-lab-sp500-deltas")
+    def build_catalyst_lab_sp500_deltas(
+        entry_session_date: list[str] = typer.Option(..., "--entry-session-date", help="Target XNYS entry session date(s) (YYYY-MM-DD)."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
+        trading_flow_root: Path | None = typer.Option(
+            None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
+        ),
+        observed_root: Path | None = typer.Option(None, help="Optional override directory for sp500_observed snapshots."),
+        timely_proof: Path | None = typer.Option(None, help="Optional proof index matching retained source digests and observation times."),
+        delta_output_dir: Path = typer.Option(
+            Path("data/research/research_lane/live_cohort_authorities/catalyst_sp500_deltas"),
+            help="Output directory for dated authoritative decisions and immutable audit generations.",
+        ),
+        verified_roster_dir: Path | None = typer.Option(
+            None, help="Optional historical export directory for manifests from eligible generations."
+        ),
+    ) -> None:
+        """Publish D2 S&P 500 session decisions and report their audit artifacts."""
+        from market_predictor.catalyst_model_lab.d2_roster_adapter import build_proposed_sp500_session_delta
+
+        mp_root = _resolve_mp_root(root)
+        tf_root = _resolve_tf_root(mp_root, trading_flow_root)
+        results_summary: list[dict[str, Any]] = []
+        any_blocked = False
+        try:
+            for ds_raw in entry_session_date:
+                res = build_proposed_sp500_session_delta(
+                    entry_session_date=date.fromisoformat(ds_raw.strip()),
+                    mp_root=mp_root,
+                    tf_root=tf_root,
+                    observed_root=observed_root,
+                    timely_proof_path=timely_proof,
+                    delta_output_dir=delta_output_dir,
+                    verified_roster_output_dir=verified_roster_dir,
+                )
+                if not res.manifest.eligible_for_live_capture:
+                    any_blocked = True
+                results_summary.append(
+                    {
+                        "entry_session_date": res.entry_session_date,
+                        "freeze_cutoff_utc": res.freeze_cutoff_utc,
+                        "decision_path": str(res.decision_path),
+                        "delta_path": str(res.delta_path),
+                        "delta_sha256": res.delta_sha256,
+                        "verified_at_utc": res.delta_document["verified_at_utc"],
+                        "manifest_status": res.manifest.manifest_status,
+                        "eligible_for_live_capture": res.manifest.eligible_for_live_capture,
+                        "constituent_issuer_count": res.manifest.constituent_issuer_count,
+                        "total_active_share_lines": res.manifest.total_active_share_lines,
+                        "status_reason": res.manifest.status_reason,
+                        "verified_roster_path": str(res.verified_roster_path) if res.verified_roster_path else None,
+                    }
+                )
+        except (OSError, ValueError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=2) from error
+
+        typer.echo(json.dumps({"sessions": results_summary}, indent=2, sort_keys=True))
+        if any_blocked:
+            raise typer.Exit(code=2)
+
+    @app.command("dry-run-catalyst-lab-collector")
+    def dry_run_catalyst_lab_collector(
+        input_path: Path = typer.Option(..., "--input", help="Path to offline collector dry-run fixture JSON."),
+        root: Path | None = typer.Option(
+            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
+        ),
+        trading_flow_root: Path | None = typer.Option(
+            None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
+        ),
+        constituent_changes: Path | None = typer.Option(None, help="Optional D2 decision directory or single-session decision JSON."),
+        expected_sessions: int = typer.Option(1, help="Expected contiguous XNYS sessions in dry-run fixture."),
+        output_dir: Path = typer.Option(
+            Path("data/reports/catalyst_model_lab/collector_dry_run"),
+            help="Dedicated output directory for collector dry-run report.",
+        ),
+        lease_path: Path = typer.Option(
+            Path("data/runtime/catalyst_lab_collector/collector.lease.lock"),
+            help="Dedicated single-writer collector lease path (disjoint from heavy_job_lease).",
+        ),
+    ) -> None:
+        """Execute broker-disabled closing-window collector dry-run with isolated single-writer lease."""
+        from market_predictor.catalyst_model_lab.prospective_live_collector import (
+            CollectorLeaseBusyError,
+            run_closing_window_collector_dry_run,
+        )
+        from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifests_for_sessions
+
+        mp_root = _resolve_mp_root(root)
+        tf_root = _resolve_tf_root(mp_root, trading_flow_root)
+        try:
+            fixture = json.loads(input_path.read_text(encoding="utf-8"))
+            sess_dates = [date.fromisoformat(str(s)) for s in fixture.get("decision_sessions", [])]
+            manifests = build_sp500_prospective_manifests_for_sessions(
+                session_dates=sess_dates,
+                mp_root=mp_root,
+                tf_root=tf_root,
+                constituent_changes_path=constituent_changes,
+            )
+            rep = run_closing_window_collector_dry_run(
+                dry_run_fixture=fixture,
+                manifests_by_session=manifests,
+                output_dir=output_dir,
+                lease_path=lease_path,
+                expected_session_count=expected_sessions,
+            )
+        except CollectorLeaseBusyError as busy:
+            typer.echo(str(busy), err=True)
+            raise typer.Exit(code=75) from busy
+        except (OSError, ValueError, RuntimeError, PermissionError) as error:
+            typer.echo(str(error), err=True)
+            raise typer.Exit(code=2) from error
+
+        typer.echo(json.dumps(rep, indent=2, sort_keys=True))

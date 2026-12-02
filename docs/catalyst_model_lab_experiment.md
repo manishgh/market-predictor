@@ -19,9 +19,9 @@
    - **`W1–W3` & `W5a–W5b` (Complete Offline):** Feature builder, duplicate-quote receipt deduplication, reconciled `3,545 -> 3,230` historical cohort, causal `Arm A` vs `Arm C` diagnostics, point-in-time S&P 500 + permanent SEC CIK manifest builder, and broker-disabled OPRA/SIP prospective replay harness are verified offline.
    - **`W4` Sample-Size Lock (`OPEN_PENDING_REVIEW`, `prospective_sample_size_locked = false`):** Historical daily-bar `Arm C − Arm A` lift is near zero (`+0.02 bps/d` linear, `-0.33 bps/d` boosted at `20 bps`) with negative one-sided 95% lower bounds (`-0.08` and `-0.68 bps/d`) and low top-5 swap frequency (`9 / 718` linear sessions, `109 / 718` boosted sessions). Prospective `Arm B − Arm A` sample size is **not** locked from `C − A` and awaits empirical usable-straddle coverage from the `20`-session S&P 500 check (`W6`, outcomes unread).
    - **`W6` Live Prospective Capture (`ON HOLD`):** Remains gated on:
-     1. **`D2` Post-Archive Roster History:** Verified dated S&P 500 constituent changes covering `2026-07-09` through the target entry session with `verified_at_utc <= freeze_cutoff_utc`.
-     2. **`D3-1` Technical Feed Entitlement:** Confirmed HTTP `200` live two-sided option quotes on `feed=opra` (never `indicative`) and equity NBBO on `feed=sip`.
-     3. **`D3-2` Retention & Replay Rights:** Confirmed account terms permitting automated local workstation retention and research replay of raw quotes (with documented retention-day limit).
+     1. **`D2` Post-Archive Roster History.** Each entry session requires an eligible published decision covering the gaps after `2026-07-08`. All observed evidence must reach the collector by the roster freeze, 20 minutes before the prior XNYS close.
+     2. **`D3-1` Technical Feed Entitlement.** The owner must confirm the documented Alpaca data host and endpoints returned fresh two-sided OPRA quotes for a listed, unexpired OCC contract and SIP quotes for its underlying in a regular XNYS session.
+     3. **`D3-2` Retention and Replay Rights.** Before actual raw capture, the owner must document account-specific rights for both feeds, the subscriber class, permitted users and storage, retention duration, research replay and deletion obligations. Offline derived replay and synthetic tests can run while those terms are pending.
 
 ---
 
@@ -84,4 +84,30 @@ Get-FileHash docs/catalyst_model_lab/PLAN.md -Algorithm SHA256
 
 # 8. Replay an offline 20-session prospective capture bundle (outcomes unread, broker disabled)
 .venv\Scripts\python.exe -B -m market_predictor.research_cli replay-catalyst-lab-prospective --root . --trading-flow-root ..\trading_flow --input <bundle.json> --expected-sessions 20 --output-dir data\reports\catalyst_model_lab\prospective_check
+
+# 9. Publish an offline D2 decision for a post-archive session from retained evidence
+.venv\Scripts\python.exe -B -m market_predictor.research_cli build-catalyst-lab-sp500-deltas --root . --trading-flow-root ..\trading_flow --entry-session-date 2026-12-02 --delta-output-dir <decision-directory>
 ```
+
+Use the reported `decision_path` as `--constituent-changes` when building a manifest for one post-archive session. For an offline replay spanning several sessions, pass the decision directory as `--constituent-changes`. The dated decision names one immutable generation and binds its status, delta and manifest hashes. The reader verifies both files and the manifest’s reference to the delta. One writer at a time can evaluate and publish a given session in that decision directory. An overlapping attempt receives a busy error. A blocked retry advances the dated decision without exposing an eligible roster. The reported `delta_path` and any `--verified-roster-dir` export are generation-specific audit files.
+
+The D2 adapter checks the July parent manifest, membership, authority and universe pins, then checks the observation inventory, raw receipts, artifact hashes and change counts. An optional `--timely-proof` index must match the digest and timestamp of already retained evidence. The retained December 1 and December 2 entry-session decisions remain blocked because their covering captures arrived after the roster freeze.
+
+---
+
+## 5. Pre-`W6` Breadth, Coverage & `80%`-Power Sample-Size Governance Rule
+
+Before reading any prospective post-entry returns (`OutcomeBlindnessViolationError` enforced), the outcome-blind `N = 1` reconciled event check and `20` consecutive XNYS session capture check are evaluated under the following predeclared rule (`src/market_predictor/catalyst_model_lab/w4_power_governance.py`):
+
+1. **Complete Denominator Retention:**
+   - Verify `report_sha256` and the canonical feature JSONL digest in `feature_rows_jsonl_sha256`. Reconcile the report's session-manifest digest, counts and event rows against exactly 20 consecutive XNYS sessions. Retain every zero-event session and unconfirmed scheduled event. Reject duplicate event IDs.
+2. **Recorded Coverage, Concentration & Choice-Changing Breadth Metrics (*Proposed Pre-`W6` Thresholds for Owner Sign-Off*):**
+   - **Timely Release Capture:** `timely_confirmed_overnight_events / independently_verified_overnight_events >= 95%` (aligned with [continuous_catalyst_research_plan_20261130.md](research_briefs/continuous_catalyst_research_plan_20261130.md) §3).
+   - **Usable Straddle Ratio:** `confirmed_usable_straddle_events / timely_confirmed_overnight_events >= 70%`.
+   - **Issuer & Sector Concentration:** Report Herfindahl-Hirschman Index (`HHI`), effective count `1 / HHI`, max single-issuer share (`<= 25%` proposed), and max single-GICS-sector share (`<= 60%` proposed).
+   - **Top-5 Choice-Changing Breadth.** Count distinct permanent issuer CIKs eligible for both arms within each session. Five issuers fill five slots. Six issuers give Arm B at least one alternative. The proposed gate requires two sessions with six or more eligible issuers in the 20-session grid.
+3. **Sample-Size & `80%`-Power Rule (`W4`):**
+   - **Target Power and Multiplicity.** Size for `80%` power at one-sided familywise `alpha = 0.05` and proposed minimum net lift `+1.50 bps/session`. The default trial has two primary comparisons, `B−A` and `D−C`, with Bonferroni-adjusted `alpha = 0.025` per comparison.
+   - **Development Evidence.** Supply the development run reference, registered trial IDs and a SHA-256-bound series of paired daily net basis points for arms A and B. The series must cover at least 80 consecutive XNYS sessions before the prospective grid. W4 uses the standard deviation of empirical 20-session and 40-session moving-block means. Historical `C−A` estimates remain separate development diagnostics.
+   - **Sample-Size Method.** A one-sided normal approximation estimates the independent blocks required at each block length. Propose the larger decision-session count across the 20-session primary and 40-session sensitivity checks, plus a 10-session outcome-maturation tail.
+   - **Default Open State & Separate Top-`1,000` Study Boundary:** Because historical archives contain zero raw OPRA straddle quotes, defensible `B - A` variance is currently unavailable and **`W4` remains open (`prospective_sample_size_locked = false`)**. After `D2`, `D3-1`, and `D3-2` are authorized and `20` outcome-blind XNYS sessions are captured, a passing breadth/feasibility check permits proposing a frozen S&P 500 horizon and `10`-session tail for owner sign-off; otherwise, continue outcome-blind S&P 500 observation or propose a **strictly separate** top-`1,000` trailing-`60`-session dollar-volume Nasdaq study governed by [continuous_catalyst_research_plan_20261130.md](research_briefs/continuous_catalyst_research_plan_20261130.md) with separate universe, dates, trial count, and results.

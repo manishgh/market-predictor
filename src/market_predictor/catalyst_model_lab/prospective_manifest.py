@@ -27,6 +27,11 @@ from market_predictor.catalyst_model_lab.archive_audit import (
     resolve_default_tf_root,
 )
 from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp
+from market_predictor.catalyst_model_lab.d2_session_decision import (
+    D2_DECISION_SCHEMA_VERSION,
+    D2_DELTA_SCHEMA_VERSION,
+    read_session_decision,
+)
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, file_sha256, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import SECTOR_TO_ETF
 from market_predictor.catalyst_model_lab.schemas import IssuerIdStatus, MembershipStatus
@@ -114,8 +119,14 @@ class ProspectiveSp500Manifest:
         if not self.eligible_for_live_capture:
             return None, "missing_identity_mapping", "unverified_membership"
         t_up = ticker.strip().upper()
+        t_canon = t_up.replace(".", "-")
         for c in self.constituents:
-            if c.primary_ticker == t_up or t_up in c.secondary_tickers:
+            if (
+                c.primary_ticker == t_up
+                or t_up in c.secondary_tickers
+                or c.primary_ticker.replace(".", "-") == t_canon
+                or any(st.replace(".", "-") == t_canon for st in c.secondary_tickers)
+            ):
                 return c, "verified_permanent_id", "verified_member"
         return None, "missing_identity_mapping", "not_member"
 
@@ -149,7 +160,7 @@ def _load_tf_security_master_tradable_map(
     if not catalog_path.exists():
         return {}, None
 
-    conn = sqlite3.connect(f"file:{catalog_path.as_posix()}?mode=ro&immutable=1", uri=True)
+    conn = sqlite3.connect(f"{catalog_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     try:
         row = conn.execute(
             "SELECT dataset_id, canonical_json FROM datasets WHERE substr(dataset_id, 1, 10) = ?",
@@ -405,6 +416,10 @@ def _build_single_manifest_from_loaded(
             }
         )
 
+        from_d2_adapter = delta_doc.get("schema_version") == D2_DELTA_SCHEMA_VERSION
+        if from_d2_adapter and delta_doc.get("target_entry_session_date") != entry_session_date.isoformat():
+            return _finalize("BLOCKED_D2_DELTA_DATE_MISMATCH", False, [], 0, "D2 delta target date differs from the requested session")
+
         # 1. Explicit `changes` list is mandatory (an omitted/null change list never clears the roster gap)
         if "changes" not in delta_doc or not isinstance(delta_doc["changes"], list):
             return _finalize(
@@ -524,6 +539,12 @@ def _build_single_manifest_from_loaded(
                 ),
             )
 
+        if from_d2_adapter and delta_doc.get("observed_evidence_bound") is not True:
+            return _finalize(
+                "BLOCKED_UNBOUND_OBSERVED_D2_EVIDENCE", False, [], 0,
+                "Observed S&P 500 evidence lacks immutable artifact SHA-256 bindings",
+            )
+
         if len(changes) == 0:
             if beyond_archive:
                 manifest_status = "VERIFIED_PIT_MANIFEST_WITH_SOURCED_ZERO_CHANGES"
@@ -548,14 +569,16 @@ def _build_single_manifest_from_loaded(
                         0,
                         f"Change index {idx_c} missing valid UTC effective_from_utc or announced_at_utc",
                     )
+                is_hist_catchup = ch.get("historical_catchup_observed_after_effective") is True
                 if ann_utc > eff_utc:
-                    return _finalize(
-                        "BLOCKED_RETROACTIVE_DELTA_ANNOUNCEMENT",
-                        False,
-                        [],
-                        0,
-                        f"Change index {idx_c} has announced_at_utc > effective_from_utc",
-                    )
+                    if not is_hist_catchup or max(eff_utc, ann_utc) > effective_freeze_utc:
+                        return _finalize(
+                            "BLOCKED_RETROACTIVE_DELTA_ANNOUNCEMENT",
+                            False,
+                            [],
+                            0,
+                            f"Change index {idx_c} has announced_at_utc > effective_from_utc without prior catchup clearance",
+                        )
 
                 action_pre = str(ch.get("action") or "").strip().lower()
                 if action_pre == "add":
@@ -628,8 +651,8 @@ def _build_single_manifest_from_loaded(
                         "sector_etf": str(ch.get("sector_etf") or SECTOR_TO_ETF[sector_s]),
                         "liquidity_bucket": str(ch.get("liquidity_bucket") or "sp500_constituent"),
                         "market_cap_bucket": str(ch.get("market_cap_bucket") or "large_cap_sp500"),
-                        "membership_effective_from_utc": eff_utc.isoformat(),
-                        "identity_effective_from_utc": eff_utc.isoformat(),
+                        "membership_effective_from_utc": max(eff_utc, ann_utc).isoformat(),
+                        "identity_effective_from_utc": max(eff_utc, ann_utc).isoformat(),
                     }
                 elif action == "rename":
                     old_tkr = str(ch.get("old_ticker") or "").strip().upper()
@@ -694,6 +717,56 @@ def _build_single_manifest_from_loaded(
     return _finalize(manifest_status, True, constituents, len(active_lines), None)
 
 
+def _read_manifest_input(
+    path: Path | None, entry_session_date: date,
+) -> tuple[Path | None, bytes | None, ProspectiveSp500Manifest | None]:
+    if path is None:
+        return None, None, None
+    if path.is_dir():
+        path = path / f"{entry_session_date.isoformat()}.json"
+        if not path.is_file() and entry_session_date <= VERIFIED_ARCHIVE_END_DATE:
+            return None, None, None
+    raw = path.read_bytes()
+    try:
+        parsed = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return path, raw, None  # The manifest builder records its malformed-delta diagnosis.
+    if isinstance(parsed, dict):
+        schema = parsed.get("schema_version")
+        if schema == D2_DELTA_SCHEMA_VERSION:
+            raise ValueError(f"D2 delta {path} is an audit artifact. Supply the published per-session decision file or its directory")
+        if schema == D2_DECISION_SCHEMA_VERSION:
+            payload = read_session_decision(path, raw, entry_session_date)
+            constituents = tuple(
+                ManifestConstituent(**{**row, "secondary_tickers": tuple(row["secondary_tickers"])})
+                for row in payload["constituents"]
+            )
+            manifest = ProspectiveSp500Manifest(
+                **{**payload, "constituents": constituents, "input_provenance": tuple(payload["input_provenance"])},
+            )
+            return None, None, manifest
+    return path, raw, None
+
+
+def _build_unpublished_d2_manifest(
+    *, entry_session_date: date, mp_root: Path, tf_root: Path, delta_path: Path,
+) -> ProspectiveSp500Manifest:
+    """Prepare a manifest against its immutable delta before publishing the decision."""
+    mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=mp_root, tf_root=tf_root)
+    return _build_single_manifest_from_loaded(
+        cal=xcals.get_calendar("XNYS"),
+        entry_session_date=entry_session_date,
+        mem_df=mem_df,
+        id_df=id_df,
+        base_provenance=base_provenance,
+        tradable_map=tradable_map,
+        constituent_changes_path=delta_path,
+        delta_raw_bytes=delta_path.read_bytes(),
+        freeze_cutoff_utc=None,
+        output_path=None,
+    )
+
+
 def build_sp500_prospective_manifest(
     *,
     entry_session_date: date,
@@ -704,11 +777,18 @@ def build_sp500_prospective_manifest(
     output_path: Path | None = None,
 ) -> ProspectiveSp500Manifest:
     """Build and optionally persist a SHA-256-bound point-in-time S&P 500 + permanent SEC CIK manifest."""
+    delta_path, delta_bytes, published = _read_manifest_input(constituent_changes_path, entry_session_date)
+    if published is not None:
+        if freeze_cutoff_utc is not None and ensure_utc(freeze_cutoff_utc).isoformat() != published.freeze_cutoff_utc:
+            raise ValueError("An override cannot change the freeze cutoff of a published D2 session decision")
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(json.dumps(published.to_dict(), indent=2, sort_keys=True).encode("utf-8") + b"\n")
+        return published
     resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
     resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     cal = xcals.get_calendar("XNYS")
     mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=resolved_mp, tf_root=resolved_tf)
-    delta_bytes = constituent_changes_path.read_bytes() if constituent_changes_path is not None else None
     return _build_single_manifest_from_loaded(
         cal=cal,
         entry_session_date=entry_session_date,
@@ -716,7 +796,7 @@ def build_sp500_prospective_manifest(
         id_df=id_df,
         base_provenance=base_provenance,
         tradable_map=tradable_map,
-        constituent_changes_path=constituent_changes_path,
+        constituent_changes_path=delta_path,
         delta_raw_bytes=delta_bytes,
         freeze_cutoff_utc=freeze_cutoff_utc,
         output_path=output_path,
@@ -734,14 +814,26 @@ def build_sp500_prospective_manifests_for_sessions(
     """Build one distinct, session-bound frozen S&P 500 manifest per XNYS session date."""
     if not session_dates:
         raise ValueError("session_dates must be non-empty")
+    freeze_map = freeze_cutoff_by_session or {}
+    inputs = {
+        d: _read_manifest_input(constituent_changes_path, d) for d in sorted(set(session_dates))
+    }
+    out: dict[date, ProspectiveSp500Manifest] = {}
+    pending: dict[date, tuple[Path | None, bytes | None]] = {}
+    for d, (delta_path, delta_bytes, published) in inputs.items():
+        if published is None:
+            pending[d] = (delta_path, delta_bytes)
+        else:
+            if d in freeze_map and ensure_utc(freeze_map[d]).isoformat() != published.freeze_cutoff_utc:
+                raise ValueError("An override cannot change the freeze cutoff of a published D2 session decision")
+            out[d] = published
+    if not pending:
+        return out
     resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
     resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     cal = xcals.get_calendar("XNYS")
     mem_df, id_df, base_provenance, tradable_map = _load_manifest_archive_inputs(mp_root=resolved_mp, tf_root=resolved_tf)
-    delta_bytes = constituent_changes_path.read_bytes() if constituent_changes_path is not None else None
-    freeze_map = freeze_cutoff_by_session or {}
-    out: dict[date, ProspectiveSp500Manifest] = {}
-    for d in sorted(set(session_dates)):
+    for d, (delta_path, delta_bytes) in pending.items():
         out[d] = _build_single_manifest_from_loaded(
             cal=cal,
             entry_session_date=d,
@@ -749,9 +841,9 @@ def build_sp500_prospective_manifests_for_sessions(
             id_df=id_df,
             base_provenance=base_provenance,
             tradable_map=tradable_map,
-            constituent_changes_path=constituent_changes_path,
+            constituent_changes_path=delta_path,
             delta_raw_bytes=delta_bytes,
             freeze_cutoff_utc=freeze_map.get(d),
             output_path=None,
         )
-    return out
+    return dict(sorted(out.items()))
