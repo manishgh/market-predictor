@@ -86,6 +86,7 @@ def load_canonical_artifact(
     expected_type: str | None = None,
     allow_research: bool = False,
     columns: Sequence[str] | None = None,
+    allow_legacy_v1_schema: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
     manifest_path = manifest_path_for(path)
     if not path.exists() or not manifest_path.exists():
@@ -94,9 +95,11 @@ def load_canonical_artifact(
     if not isinstance(loaded, dict):
         raise DataReadinessError(f"canonical manifest must contain an object: {manifest_path}")
     manifest = {str(key): value for key, value in loaded.items()}
-    if manifest.get("schema") != CANONICAL_MANIFEST_SCHEMA:
+    legacy_schema = allow_legacy_v1_schema and manifest.get("schema") == "market_data.artifact_manifest.v1"
+    if not legacy_schema and manifest.get("schema") != CANONICAL_MANIFEST_SCHEMA:
         raise DataReadinessError(f"unsupported canonical manifest schema: {manifest_path}")
-    if manifest.get("canonical_schema_version") != CANONICAL_SCHEMA_VERSION:
+    expected_version = "market_data.v1" if legacy_schema else CANONICAL_SCHEMA_VERSION
+    if manifest.get("canonical_schema_version") != expected_version:
         raise DataReadinessError(f"canonical schema version mismatch: {manifest_path}")
     if expected_type is not None and manifest.get("artifact_type") != expected_type.strip().lower():
         raise DataReadinessError(f"canonical artifact type mismatch: expected {expected_type}")

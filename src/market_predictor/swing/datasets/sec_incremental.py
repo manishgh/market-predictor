@@ -30,8 +30,9 @@ import pandas as pd
 
 from market_predictor.canonical.store import file_sha256
 from market_predictor.catalysts.sec_filings.collection import (
-    SEC_COLLECTION_MANIFEST_SCHEMA,
+    LEGACY_SEC_COLLECTION_SCHEMA,
     SEC_COLLECTION_SCHEMA,
+    SEC_MANIFEST_SCHEMA_BY_COLLECTION,
     SecFilingCollectionConfig,
     _json_sha256,
     _relation_sha256,
@@ -52,6 +53,7 @@ from market_predictor.sources.http import HttpClient
 from market_predictor.sources.sec import SecRawResponse, SecRequestGovernor, SecSource, SecSourceResponseError, validate_sec_user_agent
 
 SCHEMA = "market_predictor.sec_incremental"
+LEGACY_SCHEMA = "market_predictor.sec_incremental.v1"
 _DAY = timedelta(days=1)
 _FILES = {
     "events": "filing_events.parquet",
@@ -187,10 +189,14 @@ def verify_archive(config: SecIncrementalConfig, *, guard: Callable[[], None] = 
     manifest = _read(manifest_path)
     authority = _read(directory / "_authority.json")
     request = _object(manifest.get("request"))
+    collector_schema = authority.get("schema")
     if (
-        manifest.get("schema") != SEC_COLLECTION_MANIFEST_SCHEMA or manifest.get("state") != "complete"
+        not isinstance(collector_schema, str)
+        or collector_schema not in SEC_MANIFEST_SCHEMA_BY_COLLECTION
+        or manifest.get("schema") != SEC_MANIFEST_SCHEMA_BY_COLLECTION[collector_schema]
+        or request.get("schema") != collector_schema
+        or manifest.get("state") != "complete"
         or manifest.get("failed_issuers") != 0 or manifest.get("production_ready") is not False
-        or authority.get("schema") != SEC_COLLECTION_SCHEMA
         or authority.get("manifest_sha256") != config.archive_manifest_sha256
         or authority.get("production_ready") is not False
         or _json_sha256(request) != manifest.get("request_sha256")
@@ -269,10 +275,20 @@ def _binding(config: SecIncrementalConfig) -> dict[str, object]:
     }
 
 
+def _matches_saved_contract(actual: object, expected: Mapping[str, object], legacy_schema: str) -> bool:
+    """Compare every field, accepting only the known prior name for the same contract."""
+    if not isinstance(actual, dict):
+        return False
+    if actual.get("schema") == legacy_schema:
+        return {**actual, "schema": expected["schema"]} == expected
+    return actual == expected
+
+
 def _replay(
     attempt: Path, request: Mapping[str, Any], expected: Mapping[str, object],
 ) -> bool:
-    if request.get("collection_request") != expected:
+    saved_request = request.get("collection_request")
+    if not _matches_saved_contract(saved_request, expected, LEGACY_SEC_COLLECTION_SCHEMA):
         raise DataReadinessError("SEC completed request differs from current pinned request")
     receipts = list(attempt.glob("result.*.json"))
     if len(receipts) > 1:
@@ -291,7 +307,7 @@ def _replay(
         return False
     collection_path = verify_tree_containment(attempt / "collection", label="SEC attempt collection")
     collection = load_sec_filing_collection(collection_path)
-    if collection.manifest.get("request") != expected:
+    if collection.manifest.get("request") != saved_request:
         raise DataReadinessError("SEC replay collection request mismatch")
     success = (
         collection.manifest.get("failed_issuers") == 0
@@ -329,7 +345,7 @@ def _checkpoint(
                 raise DataReadinessError("SEC attempt missing request")
             continue
         request = _read(attempt / "request.json")
-        if request.get("binding") != _binding(config):
+        if not _matches_saved_contract(request.get("binding"), _binding(config), LEGACY_SCHEMA):
             raise DataReadinessError("SEC attempt belongs to different pinned inputs")
         canonical = _object(request.get("collection_request"))
         start = datetime.fromisoformat(str(canonical.get("requested_start_utc"))).date()
@@ -399,7 +415,7 @@ def _snapshot_request(config: SecIncrementalConfig, now: datetime, *, offline: b
     if requests:
         request = _read_pinned(requests[0])
         cutoff = datetime.fromisoformat(str(request.get("capture_cutoff_utc")))
-        if (request.get("binding") != _binding(config) or cutoff.tzinfo is None
+        if (not _matches_saved_contract(request.get("binding"), _binding(config), LEGACY_SCHEMA) or cutoff.tzinfo is None
                 or cutoff.date() != now.date() or cutoff > now
                 or request.get("partial_current_day") is not True
                 or request.get("coverage_complete") is not False

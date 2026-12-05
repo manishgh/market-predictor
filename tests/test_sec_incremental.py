@@ -424,3 +424,102 @@ def test_offline_replays_relocated_archive_relations_and_extension(fixture):
     (storage / "canonical/relations.parquet").unlink()
     with pytest.raises(DataReadinessError, match="pin mismatch"):
         _run(fixture, through=date(2026, 7, 10), offline=True, data_root=storage)
+
+def _convert_fixture_collection_to_legacy(directory):
+    manifest_path = directory / "_manifest.json"
+    manifest = inc._read(manifest_path)
+    collector = "edge_rebuild.sec_filing_collection.v2"
+    manifest["schema"] = "edge_rebuild.sec_filing_collection_manifest.v2"
+    manifest["request"]["schema"] = collector
+    manifest["request_sha256"] = inc._json_sha256(manifest["request"])
+    for key in ("events", "source_collections", "raw_inventory"):
+        artifact = manifest["artifacts"][key]
+        path = (directory / artifact["path"]).with_suffix(".parquet.manifest.json")
+        child = inc._read(path)
+        child["schema"] = "market_data.artifact_manifest.v1"
+        child["canonical_schema_version"] = "market_data.v1"
+        child["inputs"]["collector_schema"] = collector
+        child["inputs"]["collection_request_sha256"] = manifest["request_sha256"]
+        path.write_text(json.dumps(child), encoding="utf-8")
+        artifact["manifest_sha256"] = file_sha256(path)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    authority_path = directory / "_authority.json"
+    authority = inc._read(authority_path)
+    authority["schema"] = collector
+    authority["manifest_sha256"] = file_sha256(manifest_path)
+    authority_path.write_text(json.dumps(authority), encoding="utf-8")
+    return manifest
+
+
+def test_pinned_legacy_archive_and_extensions_resume_with_current_writer(fixture):
+    archive = _convert_fixture_collection_to_legacy(fixture.archive)
+    digest = file_sha256(fixture.archive / "_manifest.json")
+    fixture.path.write_text(
+        fixture.path.read_text().replace(fixture.config.archive_manifest_sha256, digest), encoding="utf-8",
+    )
+    config = inc.load_config(fixture.path, root=fixture.root)
+    assert inc.verify_archive(config) == archive
+    assert load_sec_filing_collection(fixture.archive).manifest == archive
+
+    first = _run(fixture, through=date(2026, 7, 10))
+    assert first["status"] == "complete"
+    attempt = next((config.output_root / CIKS[0]).iterdir())
+    collection = _convert_fixture_collection_to_legacy(attempt / "collection")
+    request_path = attempt / "request.json"
+    request = inc._read(request_path)
+    request["binding"]["schema"] = "market_predictor.sec_incremental.v1"
+    request["collection_request"] = collection["request"]
+    request_path.write_text(json.dumps(request), encoding="utf-8")
+    result_path = next(attempt.glob("result.*.json"))
+    result = inc._read_pinned(result_path)
+    result["request_sha256"] = file_sha256(request_path)
+    result["collection_manifest_sha256"] = file_sha256(attempt / "collection" / "_manifest.json")
+    result_path.unlink()
+    inc._write_pinned(attempt, "result", result)
+
+    existing = {path: file_sha256(path) for path in attempt.rglob("*") if path.is_file()}
+    fixture.source.calls.clear()
+    replay = _run(fixture, through=date(2026, 7, 10), offline=True)
+    assert replay["status"] == "complete" and not fixture.source.calls
+    assert all(file_sha256(path) == digest for path, digest in existing.items())
+
+    second = _run(fixture, through=date(2026, 7, 11))
+    assert second["status"] == "complete"
+    assert fixture.source.calls == [(cik, date(2026, 7, 11), date(2026, 7, 11)) for cik in CIKS]
+    assert all(file_sha256(path) == digest for path, digest in existing.items())
+    fresh = set((config.output_root / CIKS[0]).glob("*/request.json")) - {request_path}
+    assert [inc._read(path)["collection_request"]["schema"] for path in fresh] == [inc.SEC_COLLECTION_SCHEMA]
+
+    # Rewriting a signed child association invalidates the immutable parent hash.
+    child_path = attempt / "collection/filing_events.parquet.manifest.json"
+    with child_path.open("ab") as handle:
+        handle.write(b" ")
+    with pytest.raises(DataReadinessError, match="SEC child artifact does not verify"):
+        _run(fixture, through=date(2026, 7, 11), offline=True)
+
+
+def test_legacy_snapshot_request_does_not_ignore_other_binding_fields(fixture):
+    directory = fixture.config.output_root / "snapshots" / NOW.date().isoformat()
+    inc._snapshot_request(fixture.config, NOW, offline=False)
+    request_path = next(directory.glob("request.*.json"))
+    request = inc._read_pinned(request_path)
+    request["binding"]["schema"] = "market_predictor.sec_incremental.v1"
+    request_path.unlink()
+    inc._write_pinned(directory, "request", request)
+    assert inc._snapshot_request(fixture.config, NOW, offline=True) == request
+
+    next(directory.glob("request.*.json")).unlink()
+    request["binding"]["archive_manifest_sha256"] = "0" * 64
+    inc._write_pinned(directory, "request", request)
+    with pytest.raises(DataReadinessError, match="snapshot request does not verify"):
+        inc._snapshot_request(fixture.config, NOW, offline=True)
+
+
+def test_pinned_mixed_collection_schema_is_rejected(fixture):
+    _convert_fixture_collection_to_legacy(fixture.archive)
+    authority_path = fixture.archive / "_authority.json"
+    authority = inc._read(authority_path)
+    authority["schema"] = inc.SEC_COLLECTION_SCHEMA
+    authority_path.write_text(json.dumps(authority), encoding="utf-8")
+    with pytest.raises(DataReadinessError, match="manifest is incomplete"):
+        load_sec_filing_collection(fixture.archive)
