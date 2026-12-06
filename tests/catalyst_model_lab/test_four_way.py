@@ -23,8 +23,8 @@ def _panel() -> tuple[pd.DataFrame, tuple[date, ...]]:
         decision = pd.Timestamp(f"{day} 09:35", tz="America/New_York").tz_convert("UTC")
         for issuer in range(7):
             ticker = f"C{issuer}"
-            options_covered = issuer != 1
-            vix_covered = issuer != 2
+            options_covered = not (position == 13 and issuer == 1)
+            vix_covered = not (position == 13 and issuer == 2)
             rows.append({
                 **{name: float(issuer) for name in four_way.FEATURES["A"]},
                 "episode_id": f"{day}-{ticker}",
@@ -90,10 +90,16 @@ def test_common_cohorts_repeatable_rankings_and_outcome_blind_picks(tmp_path: Pa
         assert pd.Timestamp(fold["latest_training_label_available_at"]) < pd.Timestamp(fold["fit_cutoff"])
         assert (2, sessions[-1].isoformat()) in summary["scored_sessions"]
         rows = [row for row in ranked if row["cohort"] == cohort]
-        if cohort != "vix_covered":
-            assert all(row["issuer_id"] != "1" for row in rows)
-        if cohort != "options_covered":
-            assert all(row["issuer_id"] != "2" for row in rows)
+        assert all(row["entry_session_date"] != sessions[13].isoformat() for row in rows)
+        assert all(session != sessions[13].isoformat() for _, session in summary["scored_sessions"])
+        assert {row["issuer_id"] for row in rows} == {str(i) for i in range(7)}
+        for family, arms in summary["selected_pick_outcomes"].items():
+            for arm, result in arms.items():
+                picks = [r for r in rows if r["learner_family"] == family and r["arm"] == arm and r["selected"]]
+                assert result["matched_filled_pick_count"] == result["selected_pick_count"] == len(picks)
+                assert result["mean_after_cost_security_return_minus_spy"] == pytest.approx(
+                    sum(r["training_target"] for r in picks) / len(picks)
+                )
 
     repeat = tmp_path / "repeat"
     repeated = _run(panel.sample(frac=1, random_state=7), sessions, repeat)
@@ -132,3 +138,28 @@ def test_no_options_or_mature_labels_cannot_generate_ranks(tmp_path: Path) -> No
     assert report["cohorts"]["vix_covered"]["status"] == "NO_ESTIMABLE_RANKINGS"
     assert report["oof_ranked_candidate_rows"] == 0
     assert report["membership_swap_rows"] == 0
+
+
+def test_single_ticker_archive_cannot_stand_in_for_universe(tmp_path: Path) -> None:
+    panel, sessions = _panel()
+    observed = panel[panel["ticker"].eq("C0")]
+    report = four_way.run_four_way_comparison(
+        observed, sessions, universe=panel, metadata={"mode": "archived_replay"}, output_dir=tmp_path / "subset",
+        n_splits=2, min_train_sessions=3,
+    )
+    coverage = report["universe_coverage"]
+    assert coverage["eligible_episodes"] == len(panel)
+    assert coverage["distinct_issuers"] == 7
+    assert coverage["missing_candidate_records"] == len(panel) - len(observed)
+    assert coverage["options_covered"]["partial_event_sessions"] == 15
+    assert coverage["options_covered"]["complete_event_sessions"] == 0
+    assert report["oof_ranked_candidate_rows"] == report["membership_swap_rows"] == 0
+    ledger = _read_jsonl(tmp_path / "subset" / "universe_candidates.jsonl")
+    assert {row["episode_id"] for row in ledger} == set(panel["episode_id"])
+    with pytest.raises(ValueError, match="independent eligible universe"):
+        four_way.run_four_way_comparison(observed, sessions, metadata={"mode": "archived_replay"}, output_dir=tmp_path / "no-universe")
+    with pytest.raises(ValueError, match="identity or session"):
+        four_way.run_four_way_comparison(
+            observed.assign(ticker="WRONG"), sessions, universe=panel,
+            metadata={"mode": "archived_replay"}, output_dir=tmp_path / "wrong-identity",
+        )

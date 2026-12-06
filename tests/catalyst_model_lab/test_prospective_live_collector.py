@@ -37,6 +37,23 @@ from tests.catalyst_model_lab.test_prospective_manifest_and_collector import (
 __all__ = ['_configure_portable_manifest_archive_roots', '_generated_manifest_archive_roots']
 
 
+@pytest.mark.parametrize("ticker", ["MSFT", "XOM", "SPY"])
+def test_feed_probe_matches_the_actual_option_underlying(ticker: str) -> None:
+    doc = d3_signoff_fixture()
+    gate = doc["gate_d3_1"]
+    original = gate["opra_probe"]["occ_symbol"]
+    contract = original.replace("AAPL", ticker)
+    opra = gate["opra_probe"]
+    opra["occ_symbol"] = opra["contract_listing"]["symbol"] = contract
+    opra["request_url"] = opra["request_url"].replace(original, contract)
+    opra["payload"]["quotes"][contract] = opra["payload"]["quotes"].pop(original)
+    sip = gate["sip_probe"]
+    sip["request_url"] = sip["request_url"].replace("SPY,AAPL", "SPY" if ticker == "SPY" else f"SPY,{ticker}")
+    sip["payload"]["quotes"][ticker] = sip["payload"]["quotes"].pop("AAPL")
+    result = validate_d3_1_live_probe_responses(**gate, d3_2_terms=doc["gate_d3_2"])
+    assert result["gate_d3_1_probe_passed"]
+
+
 def test_d3_1_live_probe_validator_enforces_opra_sip_and_keeps_retention_off_without_d3_2() -> None:
     """Verify D3-1 probe validator rejects indicative/stale/crossed/denied responses and requires D3-2 for retention."""
     doc = d3_signoff_fixture()

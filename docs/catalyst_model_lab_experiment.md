@@ -1,5 +1,13 @@
 # Catalyst Model Lab · Overnight Earnings Options & VIX Research Specification
 
+## Options test scope
+
+The universe is the point-in-time S&P 500, with no separate market-cap minimum. The historical options experiment includes every decision-eligible overnight earnings episode in that universe. Build the candidate inventory first, measure pre-release options coverage across all names, then compare top-five membership and after-cost outcomes with and without options on fully covered dates. A narrower research universe requires an explicit owner decision. [Run the whole-universe comparison](catalyst_model_lab/offline_four_way.md)
+
+The earlier May 29 equity model and its June–November backtest remain the baseline for the original strategy. The four-way options experiment evaluates a separate candidate model. [Earlier model and portfolio results](reviews/active_edge_rebuild_handoff.md#junenovember-2026-historical-backtest)
+
+## Study baseline
+
 - **Canonical Source of Truth:** `C:\project\market-predictor` (`src/market_predictor/catalyst_model_lab/`, `src/market_predictor/commands/catalyst_model_lab.py`, `tests/catalyst_model_lab/`)
 - **Migrated From Reviewed Lab Commit:** `c8a80424aaad7d2947d082abb2b5125d3aebcfce` (`C:\project\catalyst-model-lab`)
 - **Frozen Protocol Authority:** [PLAN.md](catalyst_model_lab/PLAN.md) (`SHA-256 = f5f10564047690f464aaa87e6d2306c98f4a1de1d47ad2be8b38f7a62044b7d2`)
@@ -117,4 +125,4 @@ Before reading any prospective post-entry returns (`OutcomeBlindnessViolationErr
    - **Target Power and Multiplicity.** Size for `80%` power at one-sided familywise `alpha = 0.05` and proposed minimum net lift `+1.50 bps/session`. The default trial has two primary comparisons, `B−A` and `D−C`, with Bonferroni-adjusted `alpha = 0.025` per comparison.
    - **Development Evidence.** Supply the development run reference, registered trial IDs and a SHA-256-bound series of paired daily net basis points for arms A and B. The series must cover at least 80 consecutive XNYS sessions before the prospective grid. W4 uses the standard deviation of empirical 20-session and 40-session moving-block means. Historical `C−A` estimates remain separate development diagnostics.
    - **Sample-Size Method.** A one-sided normal approximation estimates the independent blocks required at each block length. Propose the larger decision-session count across the 20-session primary and 40-session sensitivity checks, plus a 10-session outcome-maturation tail.
-   - **Default Open State & Separate Top-`1,000` Study Boundary:** Because historical archives contain zero raw OPRA straddle quotes, defensible `B - A` variance is currently unavailable and **`W4` remains open (`prospective_sample_size_locked = false`)**. After `D2`, `D3-1`, and `D3-2` are authorized and `20` outcome-blind XNYS sessions are captured, a passing breadth/feasibility check permits proposing a frozen S&P 500 horizon and `10`-session tail for owner sign-off; otherwise, continue outcome-blind S&P 500 observation or propose a **strictly separate** top-`1,000` trailing-`60`-session dollar-volume Nasdaq study governed by [continuous_catalyst_research_plan_20261130.md](research_briefs/continuous_catalyst_research_plan_20261130.md) with separate universe, dates, trial count, and results.
+   - **W4 sample size remains open.** Historical inputs have no usable raw OPRA straddles for estimating the variance of B minus A. After the roster and feed gates pass and 20 outcome-blind XNYS sessions are captured, review breadth and feasibility before proposing a frozen S&P 500 horizon and ten-session tail. Continue observing the same universe if the evidence is insufficient.

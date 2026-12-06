@@ -15,6 +15,8 @@ additional editable project checkouts. Do not delete or modify their pinned byte
 
 ## 1. Mission And Boundary
 
+For new stock-selection work, use point-in-time S&P 500 membership as the universe, with no additional market-cap minimum. Apply the same membership dates and published eligibility rules to data collection, feature engineering, training, backtests and production candidate selection. Derive research event cohorts from that universe and report missing inputs against all eligible names. Obtain the owner's decision before narrowing research to selected stocks. Retain the original universe and dates when reporting older results.
+
 `market-predictor` produces evidence-backed prediction intelligence for long-only
 swing and a separate investment cohort. Dedicated day-trading workflows are being
 retired; retain minute/hourly evidence needed for swing entry and protection.

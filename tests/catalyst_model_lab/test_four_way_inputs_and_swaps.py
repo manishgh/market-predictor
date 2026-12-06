@@ -9,7 +9,7 @@ import pytest
 
 from market_predictor.catalyst_model_lab.calendar_clock import resolve_overnight_window
 from market_predictor.catalyst_model_lab.fixtures import build_codex_acceptance_cases
-from market_predictor.catalyst_model_lab.four_way_inputs import INPUT_SCHEMA, load_inputs
+from market_predictor.catalyst_model_lab.four_way_inputs import INPUT_SCHEMA, load_inputs, load_universe_inputs
 from market_predictor.catalyst_model_lab.four_way_swaps import build_swap_report
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import HISTORICAL_DEV_SCHEMA_VERSION
@@ -117,6 +117,8 @@ def test_historical_native_warmup_and_daily_bar_outcome(tmp_path: Path) -> None:
     assert panel["log_trailing_dollar_volume_20d"].isna().all()
     assert panel["training_target"].tolist() == [0.03]
     assert panel["net_return"].isna().all() and panel["options_covered"].tolist() == [False]
+    with pytest.raises(ValueError, match="frozen study episode digest"):
+        load_universe_inputs(manifest_path, None)
 
 
 def test_cash_swap_unknown_fill_and_complete_basket_denominators() -> None:

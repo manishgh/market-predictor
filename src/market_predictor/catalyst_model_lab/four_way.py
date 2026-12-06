@@ -25,6 +25,7 @@ from market_predictor.catalyst_model_lab.historical_comparison import (
     build_date_grouped_walk_forward_folds,
     historical_learner_parameters,
 )
+from market_predictor.catalyst_model_lab.universe_coverage import universe_coverage
 from market_predictor.swing.training.return_estimators import fit_return_regressor, predict_return
 from market_predictor.swing.training.return_validation import date_balanced_weights
 
@@ -108,6 +109,7 @@ def _cohort_walk_forward(
     n_splits: int,
     min_train_sessions: int,
     slot_capital: float,
+    complete_sessions: set[str],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     arms, pairs = COHORTS[cohort]
     summary: dict[str, Any] = {
@@ -152,8 +154,9 @@ def _cohort_walk_forward(
         if audit["training_sessions_with_labels"] < 2 or train[TARGET].nunique() < 2:
             audit["status"] = "INSUFFICIENT_MATURED_TRAINING_LABELS"
             continue
-        scored_sessions.extend((fold.fold, session) for session in fold.test_sessions)
-        audit["status"] = "SCORED" if not score.empty else "NO_COVERED_CANDIDATES_CASH"
+        scored_sessions.extend((fold.fold, session) for session in fold.test_sessions if session in complete_sessions)
+        audit["incomplete_feature_sessions"] = sum(session not in complete_sessions for session in fold.test_sessions)
+        audit["status"] = "SCORED" if not score.empty else "NO_RANKED_CANDIDATES"
         if score.empty:
             continue
         for family in LEARNER_FAMILIES:
@@ -181,6 +184,20 @@ def _cohort_walk_forward(
     }
     for row in ranked:
         row.update(outcomes[row["episode_id"]])
+    # TARGET on a filled archive row is the after-cost security return minus matched-interval SPY.
+    # Historical daily-bar labels have unknown fill state and cannot enter this statistic.
+    for family in LEARNER_FAMILIES:
+        selected_by_arm = {}
+        for arm in arms:
+            picks = [r for r in ranked if r["learner_family"] == family and r["arm"] == arm and r["selected"]]
+            matched = [r[TARGET] for r in picks if r["fill_state"] == "filled" and r[TARGET] is not None]
+            selected_by_arm[arm] = {
+                "selected_pick_count": len(picks),
+                "matched_filled_pick_count": len(matched),
+                "picks_beating_spy": sum(value > 0 for value in matched),
+                "mean_after_cost_security_return_minus_spy": sum(matched) / len(matched) if matched else None,
+            }
+        summary.setdefault("selected_pick_outcomes", {})[family] = selected_by_arm
     from market_predictor.catalyst_model_lab.four_way_swaps import build_swap_report
 
     for family in LEARNER_FAMILIES:
@@ -208,6 +225,7 @@ def run_four_way_comparison(
     *,
     metadata: dict[str, Any],
     output_dir: Path,
+    universe: pd.DataFrame | None = None,
     n_splits: int = DEFAULT_N_SPLITS,
     min_train_sessions: int = DEFAULT_MIN_TRAIN_SESSIONS,
 ) -> dict[str, Any]:
@@ -218,14 +236,15 @@ def run_four_way_comparison(
         raise ValueError("Four-way comparison requires a new output directory")
     assert_unexposed_sessions([day.isoformat() for day in sessions])
     panel = panel.sort_values(["entry_session_date", "issuer_id", "ticker", "episode_id"]).reset_index(drop=True)
-    masks = {
-        "options_covered": panel["options_covered"],
-        "vix_covered": panel["vix_covered"],
-        "common_intersection": panel["options_covered"] & panel["vix_covered"],
-    }
+    if metadata.get("mode") == "archived_replay" and universe is None:
+        raise ValueError("Archived options testing requires an independent eligible universe")
+    census, complete, coverage = universe_coverage(panel if universe is None else universe, panel, sessions)
+    census_bytes = b"".join(canonical_json_bytes(row) + b"\n" for row in census.to_dict("records"))
     report: dict[str, Any] = {
         "schema_version": "catalyst_model_lab.offline_four_way.v1",
         "input": metadata,
+        "universe_coverage": coverage,
+        "universe_candidates_jsonl_sha256": bytes_sha256(census_bytes),
         "baseline": "frozen seven-feature historical development baseline",
         "arm_features": {arm: list(columns) for arm, columns in FEATURES.items()},
         "learner_parameters": {family: historical_learner_parameters(family) for family in LEARNER_FAMILIES},
@@ -243,19 +262,20 @@ def run_four_way_comparison(
             "calendar_sessions": len(sessions),
             "first_session": sessions[0].isoformat(),
             "last_session": sessions[-1].isoformat(),
-            "eligible_candidate_rows": len(panel),
+            "eligible_candidate_rows": coverage["eligible_episodes"],
         },
         "cohorts": {},
     }
     ranked = []
-    for cohort, mask in masks.items():
+    for cohort, complete_sessions in complete.items():
         summary, rows = _cohort_walk_forward(
             cohort,
-            panel.loc[mask],
+            panel.loc[panel["entry_session_date"].isin(complete_sessions)],
             list(sessions),
             n_splits=n_splits,
             min_train_sessions=min_train_sessions,
             slot_capital=report["slot_capital"],
+            complete_sessions=complete_sessions,
         )
         report["cohorts"][cohort] = summary
         ranked.extend(rows)
@@ -286,6 +306,7 @@ def run_four_way_comparison(
     with TemporaryDirectory(prefix=".four-way-", dir=output_dir.parent) as temp:
         staged = Path(temp) / "comparison"
         staged.mkdir()
+        (staged / "universe_candidates.jsonl").write_bytes(census_bytes)
         (staged / "four_way_oof_rankings.jsonl").write_bytes(oof)
         (staged / "four_way_membership_swaps.jsonl").write_bytes(swaps)
         (staged / "four_way_report.json").write_text(

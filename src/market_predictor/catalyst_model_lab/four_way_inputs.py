@@ -449,3 +449,30 @@ def load_inputs(manifest_path: Path) -> tuple[pd.DataFrame, tuple[date, ...], di
     for col in ("decision_at", "label_available_at", "entry_at", "exit_at"):
         panel[col] = pd.to_datetime(panel[col], utc=True)
     return panel, grid, metadata
+
+
+def load_universe_inputs(
+    input_path: Path, universe_path: Path | None,
+) -> tuple[pd.DataFrame, tuple[date, ...], dict[str, Any], pd.DataFrame]:
+    """Keep the historical candidate denominator independent from the archive being tested."""
+    panel, grid, metadata = load_inputs(input_path)
+    if metadata["mode"] == "archived_replay":
+        if universe_path is None:
+            raise ValueError("Archived replay requires --universe pointing to the reconciled historical manifest")
+        universe, session_grid, reference = load_inputs(universe_path)
+        if reference["mode"] != "reconciled_historical" or not set(grid).issubset(session_grid):
+            raise ValueError("Archive must fall within the independently reconciled historical universe")
+    else:
+        if universe_path is not None:
+            raise ValueError("--universe is only used with archived replay")
+        universe, session_grid, reference = panel, grid, metadata
+    # This digest identifies the frozen study input in the tracked historical reconciliation report.
+    # A rehashed one-ticker extract may be internally consistent but cannot replace that denominator.
+    if reference["mode"] == "reconciled_historical" and reference["data_sha256"] != (
+        "f1a7756338f564456484d0252e4a84d3e906edc46512bc691a3d506ef1d09479"
+    ):
+        raise ValueError("Historical universe does not match the frozen study episode digest")
+    metadata["universe_manifest_sha256"] = reference["manifest_sha256"]
+    metadata["universe_source_sha256"] = reference["data_sha256"]
+    metadata["universe_calendar_basis"] = "all decision sessions of the reference universe"
+    return panel, session_grid, metadata, universe

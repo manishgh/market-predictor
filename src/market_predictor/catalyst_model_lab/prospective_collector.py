@@ -416,9 +416,12 @@ def _evaluate_d3_probe_legs(
         opra_probe, feed="opra", endpoint=ALPACA_OPRA_PROBE_ENDPOINT,
         symbols=(str(opra_probe.get("occ_symbol") or ""),), max_quote_age_seconds=max_quote_age_seconds,
     )
+    contract = parse_occ_contract_symbol(str(opra_probe.get("occ_symbol") or ""))
+    underlying = contract.underlying_ticker if contract else ""
+    sip_symbols = ("SPY",) if underlying == "SPY" else ("SPY", underlying)
     sip, sip_blockers = _probe_leg(
         sip_probe, feed="sip", endpoint=ALPACA_SIP_PROBE_ENDPOINT,
-        symbols=("SPY", "AAPL"), max_quote_age_seconds=max_quote_age_seconds,
+        symbols=sip_symbols, max_quote_age_seconds=max_quote_age_seconds,
     )
     blockers = [*opra_blockers, *sip_blockers]
     if opra["passed"] and sip["passed"] and opra["request_utc"][:10] != sip["request_utc"][:10]:
