@@ -45,6 +45,13 @@ def _invoke(function: Callable[..., dict[str, Any]], **arguments: Any) -> None:
 
 
 def register_research_lane_commands(app: typer.Typer) -> None:
+    @app.command("compare-spy-direction")
+    def compare_spy_direction(root: Path = typer.Option(...), output_dir: Path = typer.Option(...)) -> None:
+        """Evaluate price, VIX and index-options models on a frozen SPY direction holdout."""
+        from market_predictor.research_lane.spy_direction import run_spy_direction
+
+        _invoke(run_spy_direction, root=root, output_dir=output_dir)
+
     @app.command("collect-research-lane-free-sp500")
     def collect_free_sp500(
         root: Path = typer.Option(...),

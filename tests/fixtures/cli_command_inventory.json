@@ -93,6 +93,7 @@
     "compare-catalyst-lab-four-way",
     "compare-catalyst-lab-historical-vix",
     "compare-saved-swing-returns",
+    "compare-spy-direction",
     "derive-saved-issuer-candidates",
     "diagnose-investment-predictions",
     "dry-run-catalyst-lab-collector",
