@@ -41,3 +41,84 @@ For archived historical replay, pass the independently reconciled manifest as `-
 - `four_way_membership_swaps.jsonl` contains each entered/displaced pair with its session, fold, cohort, learner and contrast. Each stock includes both ranks, fill state, recorded execution clocks and after-cost contribution when observed. A null side represents a cash slot.
 
 Swap contributions use actual earned dollar P&L divided by the capital of five fixed slots. The report separates membership-change contribution from the complete five-slot basket difference. Confirmed no-fills earn zero in their slots. Pending, partial and unknown outcomes remain unresolved. The baskets are independent by decision date, so their returns do not represent compounded NAV. The historical run uses daily-bar research labels and records executable performance as unavailable.
+
+## Check matched stock results
+
+```powershell
+.venv\Scripts\python.exe -B -m market_predictor.catalyst_model_lab.stock_monitor --comparison-dir <result-directory>
+```
+
+The check verifies the report and its three ledgers before reading them. It reports
+options coverage, selected-pick fill states, and after-cost stock returns over each
+pick's matched SPY interval. The paired session measure averages those pick returns
+within each arm on the same decision dates. A pending pick, incomplete fill, or
+missing benchmark interval keeps its date out of that comparison. Confirmed no-fills
+appear in the pick counts and have no matched stock interval. Options additions and
+displacements retain the four-way report's fixed-capital stock-only swap accounting.
+
+Run the check against a new verified comparison when additional archived outcomes
+are available. The comparison ranks at 09:35 New York time using option features
+captured before the release. Its walk-forward fits are development evidence.
+Prospective tracking requires frozen paired models, time-stamped forward selections
+and the subsequent matching stock and SPY outcomes.
+
+Once approved forward evidence is available, add it to the same check.
+
+```powershell
+.venv\Scripts\python.exe -B -m market_predictor.catalyst_model_lab.stock_monitor --comparison-dir <result-directory> --forward-manifest <manifest.json> --forward-manifest-sha256 <approved-digest>
+```
+
+Supply the manifest digest from an independently trusted publisher. The evaluator
+checks the exact bytes, exchange-calendar timing, point-in-time roster and quote
+coverage. The publisher attests that the census includes all decision-eligible
+releases and that the publication timestamps are authentic. Every file reference uses
+`{"path":"file.json","sha256":"<lowercase SHA-256>"}`, relative to the manifest.
+
+- The manifest uses `schema_version` = `catalyst_model_lab.stock_forward.v1`.
+  It supplies `approval`, `observed_until`, `first_session`, `last_session` and
+  an ordered `sessions` list with one `entry_session_date` for every XNYS date
+  in that range. Each row may reference `rankings`, its independent `universe`
+  census and independently updated `outcomes`. A session missing rankings stays visible.
+- The approval contains `frozen_at`, `without_options`, `with_options`,
+  `slot_capital` and `models` with file references by arm. The accepted pairs
+  are A/B and C/D. The freeze must precede the decision.
+- The rankings contain `entry_session_date`, `decision_at`, `published_at`,
+  `approval_sha256`, `universe_sha256`, `native_feature_bundle` and `arms`. Both
+  arms supply every eligible issuer's representative with `episode_id`,
+  `issuer_id`, `ticker` and `score`. Publication must occur during the
+  09:35 New York minute and precede every fill. The universe contains
+  `entry_session_date`, `observed_at`, `coverage` = `complete` and an
+  `eligible_episodes` list with those three identity fields for each episode.
+  It also references `membership`, the native W5a point-in-time roster for that date.
+  The evaluator rebuilds the native feature bundle with the same quote and
+  receipt checks as the archived replay.
+- The outcomes document supplies `rankings_sha256` and an `outcomes` list
+  with `episode_id`, the archived replay stock `outcome` and a separate
+  `spy_outcome` in the same execution format. For a filled SPY leg, include
+  the executable entry ask, exit bid, clocks, quantities, displayed size and
+  both fees. Adjusted shares or holding cash require reconciled corporate-action
+  evidence. Scalar SPY returns leave the benchmark incomplete. A later snapshot
+  can add outcomes while retaining the same ranking bytes. Missing evidence is
+  pending before the scheduled exit and incomplete once due.
+
+The SPY sleeve matches each stock's execution interval and initial deployed cost.
+Empty slots, unspent slot cash and confirmed no-fills earn zero in both sleeves.
+Stock and SPY portfolio values use five fixed slots. The paired mean gives each
+matured decision date equal weight, including dates on which both arms held cash.
+The evaluator reads retained evidence locally.
+
+For derived capture, reference the collector's published `coverage.json`
+as `derived_capture` in the session and bind its digest in the rankings as
+`derived_capture_sha256`. The ranking's native feature bundle then carries
+the 09:35 as-of earnings events, SIP open and prior close, corporate actions when
+applicable, and prior VIX evidence for C/D. Omit closing option quotes and spot
+observations from that bundle. Earnings events require a confirmed SEC Item 2.02
+revision with its prospective receipt clock.
+
+The evaluator checks the closing receipt's integrity, roster binding, per-episode
+coverage and synchronized option and spot clocks. It recomputes the signed open
+gap divided by the recorded implied move. Derived receipts retain the collector's
+qualification and implied move. Raw prices, sizes and contract observations are
+available for independent replay only with the raw evidence path. Both paths
+require an independently pinned publisher and matching stock and SPY outcomes
+for forward economics.

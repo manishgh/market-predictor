@@ -33,6 +33,41 @@ The earlier May 29 equity model and its June–November backtest remain the base
 
 ---
 
+### December 6 study status
+
+Train on older historical earnings events, tune on a later validation period,
+and freeze the full specification before scoring an untouched historical test
+period. Purge overlapping ten-session outcome windows at each boundary.
+Evaluate stock selection against the same baseline and matched SPY after costs.
+Forward testing follows successful historical validation and owner review.
+The new Windows earnings collector is disabled and the forward reporting schedule is paused.
+
+The existing `MarketPredictorCatalystRosterPreClose` task freezes membership.
+The installed `MarketPredictorCatalystEarningsPreCloseCapture` task reads the earnings calendar
+from `V:/trading_flow/data/tradingflow.db` and uses the existing Alpaca subscription.
+The repository copy of that database stopped at November 16.
+
+The collector requests contract definitions and pre-close OPRA and SIP quotes for
+the scheduled earnings candidates across the dated S&P 500 membership.
+It records missing inputs for each candidate and checks whether both option legs
+and the underlying meet the frozen timing, identity, and price rules. The
+decision still requires a subsequently confirmed earnings release. The scheduled
+mode uses OPRA and SIP responses in memory and saves the implied move, observation
+times, counts and coverage status. It works with the existing API credentials.
+Find the derived features and scheduler receipts under
+`data/runtime/catalyst_lab_collector/derived_preclose_capture`.
+On interrupted runs Windows releases the collector lock.
+
+For December 7 entry the December 4 window was missed. The December 6 check found AES and TECH in the
+independent list where the official changes put SN and RKT. A future acquisition
+must establish the roster before its own cutoff. The optional `raw_w6` mode
+reads the D3 record from `data/runtime/catalyst_lab_collector/d3_signoff.json`.
+The December 3 access check verified the live feeds. The raw archive remains on hold.
+
+W6 measures coverage for 20 sessions with outcomes hidden. A forward economic
+comparison requires frozen models, complete date-matched rankings and mature
+stock and SPY executions. [Comparison inputs and run instructions](catalyst_model_lab/offline_four_way.md)
+
 ## 2. Architecture & Reuse Map Inside Market Predictor
 
 | Capability | Destination Module | Reused Market Predictor Primitives | Material Differences Requiring Dedicated Lab Logic |

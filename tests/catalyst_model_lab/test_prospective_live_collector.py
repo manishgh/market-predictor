@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+import subprocess
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -118,6 +120,21 @@ def test_closing_schedule_early_close_budget_and_lease_isolation_from_scheduled_
             with pytest.raises(CollectorLeaseBusyError):
                 with catalyst_lab_collector_lease(collector_lock):
                     pass
+
+
+def test_collector_restarts_after_writer_exits_abruptly(tmp_path: Path) -> None:
+    lease = tmp_path / "collector.lease.lock"
+    script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from market_predictor.catalyst_model_lab.prospective_live_collector import catalyst_lab_collector_lease\n"
+        "with catalyst_lab_collector_lease(Path(sys.argv[1])):\n"
+        "    os._exit(17)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script, str(lease)], timeout=30, check=False)
+    assert result.returncode == 17
+    with catalyst_lab_collector_lease(lease) as owner:
+        assert owner["lease_path"] == str(lease.resolve())
 
 
 def test_collector_dry_run_reconnects_duplicates_partial_pages_clock_skew_and_readonly_relay(tmp_path: Path) -> None:

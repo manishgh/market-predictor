@@ -91,6 +91,7 @@ $($triggers -join [Environment]::NewLine)
     <StartWhenAvailable>true</StartWhenAvailable>
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
+    <WakeToRun>true</WakeToRun>
     <ExecutionTimeLimit>PT25M</ExecutionTimeLimit>
   </Settings>
   <Actions Context="RosterUser">

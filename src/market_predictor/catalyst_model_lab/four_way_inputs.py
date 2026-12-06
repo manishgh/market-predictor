@@ -190,11 +190,12 @@ def _checked_fill(row: dict[str, Any], decision: datetime, exit_close: datetime,
         raise ValueError("Filled position exceeds fixed slot capital")
     pnl = bid * adjusted_shares + holding_cash - exit_fee - entry_cost
     net = _number(pnl / entry_cost)
-    out.update(net_return=net, slot_return=_number(pnl / slot), label_available_at=available)
+    out.update(net_return=net, slot_return=_number(pnl / slot), label_available_at=available, entry_cost=entry_cost)
     if "spy_return" in outcome:
         if _timestamp(outcome["spy_entry_at"]) != entry or _timestamp(outcome["spy_exit_at"]) != exit_at:
             raise ValueError("SPY return must use the same executable holding interval")
-        out[TARGET] = _number(net - _number(outcome["spy_return"]))
+        spy_return = _number(outcome["spy_return"])
+        out[TARGET] = _number(net - spy_return)
     return out
 
 

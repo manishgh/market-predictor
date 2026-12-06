@@ -298,14 +298,16 @@ def _evaluate_underlying_gap(
     return "valid", prior_close_raw, prior_close_reconciled, entry_open, reconciliation_note, signed_gap
 
 
-def _evaluate_straddle_proxy(
-    event: EarningsEvent,
+def evaluate_straddle_quotes(
     window: OvernightEventWindow,
-    first_release_utc: datetime,
+    quote_cutoff_utc: datetime,
     option_quotes: Sequence[OptionQuoteSnapshot],
     spot_observations: Sequence[UnderlyingSpotObservation],
     config: FeatureConfig,
     *,
+    ticker: str,
+    issuer_id: str,
+    observation_anchor_utc: datetime | None = None,
     no_quotes_reason: str = "no_option_quotes",
 ) -> tuple[str, dict[str, Any]]:
     """Select the predeclared pre-release straddle-implied move proxy against the predetermined close anchor."""
@@ -333,17 +335,17 @@ def _evaluate_straddle_proxy(
     # Authoritative predetermined closing observation anchor derived strictly from XNYS calendar + frozen config.
     # A per-event observation_anchor_utc may only confirm agreement; any mismatch fails closed.
     anchor_utc = window.predetermined_close_anchor_utc
-    if event.observation_anchor_utc is not None and event.observation_anchor_utc != anchor_utc:
+    if observation_anchor_utc is not None and observation_anchor_utc != anchor_utc:
         return "mismatched_observation_anchor", empty_fields
     if anchor_utc < window.option_window_start_utc or anchor_utc > window.option_window_end_utc:
         return "invalid_observation_anchor", empty_fields
 
-    ticker_up = event.ticker.upper()
+    ticker_up = ticker.upper()
     ticker_quotes = [
         q
         for q in option_quotes
         if q.contract.underlying_ticker.upper() == ticker_up
-        and (q.contract.underlying_issuer_id is None or q.contract.underlying_issuer_id == event.issuer_id)
+        and (q.contract.underlying_issuer_id is None or q.contract.underlying_issuer_id == issuer_id)
     ]
     if not ticker_quotes:
         return no_quotes_reason, empty_fields
@@ -413,7 +415,7 @@ def _evaluate_straddle_proxy(
     # Stage 3: Expiry window strictly after entry_session_date and within 14 calendar days
     expiry_valid: list[OptionQuoteSnapshot] = []
     for q in contract_valid:
-        dte = (q.contract.expiration_date - event.entry_session_date).days
+        dte = (q.contract.expiration_date - window.entry_session_date).days
         if config.min_dte_calendar_days <= dte <= config.max_dte_calendar_days:
             expiry_valid.append(q)
     if not expiry_valid:
@@ -424,10 +426,10 @@ def _evaluate_straddle_proxy(
     time_valid: list[OptionQuoteSnapshot] = []
     for q in expiry_valid:
         qts = q.quote_timestamp_utc
-        if qts == first_release_utc:
+        if qts == quote_cutoff_utc:
             stage_reasons.append("quote_timestamp_equals_release")
             continue
-        if qts > first_release_utc:
+        if qts > quote_cutoff_utc:
             stage_reasons.append("post_release_quote")
             continue
         if qts < window.option_window_start_utc or qts > window.option_window_end_utc:
@@ -539,7 +541,7 @@ def _evaluate_straddle_proxy(
 
     # Stage 6: Filter synchronized underlying spot observations against predetermined anchor & prospective receipts
     ticker_spots = [
-        s for s in spot_observations if s.ticker.upper() == ticker_up and (s.issuer_id is None or s.issuer_id == event.issuer_id)
+        s for s in spot_observations if s.ticker.upper() == ticker_up and (s.issuer_id is None or s.issuer_id == issuer_id)
     ]
     if not ticker_spots:
         return "missing_underlying_spot", empty_fields
@@ -571,10 +573,10 @@ def _evaluate_straddle_proxy(
             spot_reasons.append("non_positive_spot")
             continue
         sts = s.spot_timestamp_utc
-        if sts == first_release_utc:
+        if sts == quote_cutoff_utc:
             spot_reasons.append("spot_timestamp_equals_release")
             continue
-        if sts > first_release_utc:
+        if sts > quote_cutoff_utc:
             spot_reasons.append("post_release_spot")
             continue
         if sts < window.option_window_start_utc or sts > window.option_window_end_utc:
@@ -832,7 +834,7 @@ def _evaluate_straddle_proxy(
                 return "zero_implied_move_proxy", empty_fields
             return "valid", {
                 "selected_expiry_date": expiry.isoformat(),
-                "selected_dte_calendar_days": (expiry - event.entry_session_date).days,
+                "selected_dte_calendar_days": (expiry - window.entry_session_date).days,
                 "selected_strike": float(strike),
                 "call_contract_symbol": c_q.contract.contract_symbol,
                 "put_contract_symbol": p_q.contract.contract_symbol,
@@ -1036,13 +1038,15 @@ def build_event_feature_row(
         signed_gap,
     ) = _evaluate_underlying_gap(event, window, prior_bar, entry_bar, corporate_actions, cfg)
 
-    options_status, opt = _evaluate_straddle_proxy(
-        event,
+    options_status, opt = evaluate_straddle_quotes(
         window,
         first_release_utc,
         option_quotes,
         spot_observations,
         cfg,
+        ticker=event.ticker,
+        issuer_id=event.issuer_id,
+        observation_anchor_utc=event.observation_anchor_utc,
         no_quotes_reason=no_quotes_reason,
     )
 

@@ -664,6 +664,20 @@ def parse_alpaca_opra_snapshot_payload(
             malformed_contracts += 1
             rejection_reasons["invalid_occ_symbol"] += 1
             continue
+        ext_spec = verified_contracts_by_symbol.get(base_spec.contract_symbol) if verified_contracts_by_symbol is not None else None
+        if (
+            base_spec.underlying_ticker != exp_u
+            and "." in exp_u
+            and base_spec.underlying_ticker == exp_u.replace(".", "")
+            and ext_spec is not None
+            and ext_spec.underlying_ticker == exp_u
+            and ext_spec.contract_symbol == base_spec.contract_symbol
+            and underlying_issuer_id is not None
+            and ext_spec.underlying_issuer_id == underlying_issuer_id
+        ):
+            # OCC omits the share-class separator. Only the exact contract
+            # reference can bind this root to the share line and its issuer.
+            base_spec = replace(base_spec, underlying_ticker=exp_u)
         if base_spec.underlying_ticker != exp_u:
             wrong_underlying += 1
             rejection_reasons["wrong_underlying_ticker"] += 1
@@ -726,9 +740,9 @@ def parse_alpaca_opra_snapshot_payload(
                 rejection_reasons["invalid_contract_metadata_type"] += 1
                 continue
 
-        ext_spec = verified_contracts_by_symbol.get(base_spec.contract_symbol) if verified_contracts_by_symbol is not None else None
         if ext_spec is not None and (
-            ext_spec.underlying_ticker.strip().upper() != base_spec.underlying_ticker
+            ext_spec.contract_symbol != base_spec.contract_symbol
+            or ext_spec.underlying_ticker.strip().upper() != base_spec.underlying_ticker
             or ext_spec.expiration_date != base_spec.expiration_date
             or ext_spec.option_type != base_spec.option_type
             or not math.isclose(ext_spec.strike, base_spec.strike, abs_tol=1e-6)

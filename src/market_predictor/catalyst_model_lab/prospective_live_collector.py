@@ -26,7 +26,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -207,30 +207,21 @@ def catalyst_lab_collector_lease(
         "broker_enabled": BROKER_ENABLED,
         "lease_path": str(resolved),
     }
-    encoded = json.dumps(metadata, sort_keys=True).encode("utf-8")
-    try:
-        fd = os.open(str(resolved), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError as exc:
-        holder_info = ""
+    # Keep the OS lock on a stable sidecar. A crash can strand the owner's
+    # diagnostic JSON, but Windows releases the lock when its process exits.
+    sidecar = resolved.with_name(f"{resolved.name}.lock")
+    if _collector_path(sidecar) != sidecar:
+        raise ValueError(f"Collector lock sidecar must resolve beside its owner file: {sidecar}")
+    with ExitStack() as stack:
         try:
-            holder_info = resolved.read_text(encoding="utf-8").strip()
-        except OSError:
-            holder_info = "unreadable_holder"
-        raise CollectorLeaseBusyError(
-            f"Catalyst collector single-writer lease already held at {resolved}: {holder_info}"
-        ) from exc
-
-    try:
-        with os.fdopen(fd, "wb") as lease_file:
-            lease_file.write(encoded)
-            lease_file.flush()
-            os.fsync(lease_file.fileno())
-        yield metadata
-    finally:
+            stack.enter_context(file_lock(resolved, timeout=0))
+        except LockTimeout as exc:
+            raise CollectorLeaseBusyError(f"Catalyst collector single-writer lease already held at {resolved}") from exc
+        resolved.write_text(json.dumps(metadata, sort_keys=True), encoding="utf-8")
         try:
+            yield metadata
+        finally:
             resolved.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def validate_d3_1_live_probe_responses(
