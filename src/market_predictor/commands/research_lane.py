@@ -15,6 +15,7 @@ from market_predictor.research_lane.beta_neutral import collect_wider_sec_cataly
 from market_predictor.research_lane.forward_evaluate import evaluate_forward_scores
 from market_predictor.research_lane.forward_record import FORWARD_RECORD_DIRECTORY, record_forward_scores
 from market_predictor.research_lane.free_backfill import BACKFILL_DIRECTORY, collect_free_sp500_backfill
+from market_predictor.research_lane.live_cohort import refresh_live_mid_small_authorities
 from market_predictor.research_lane.panel import DEFAULT_DEVELOPMENT_END, PANEL_DIRECTORY
 from market_predictor.research_lane.prospective_contracts import RecordMode
 from market_predictor.research_lane.run import score_wider_beta_neutral_models
@@ -139,7 +140,7 @@ def register_research_lane_commands(app: typer.Typer) -> None:
         root: Path = typer.Option(...),
         as_of_date: str = typer.Option(
             "latest",
-            help="Completed session YYYY-MM-DD through which forward outcomes are evaluated, or 'latest'.",
+            help="Market date YYYY-MM-DD through which to evaluate, capped at the current time. 'latest' uses the current time.",
         ),
         data_root: Path | None = typer.Option(None, help="Directory containing the relocated data namespaces."),
         forward_dir: Path = typer.Option(FORWARD_RECORD_DIRECTORY),
@@ -167,6 +168,39 @@ def register_research_lane_commands(app: typer.Typer) -> None:
             output=output,
             allow_retrospective_replay=allow_retrospective_replay,
             unseal_final_test_period=unseal_final_test_period,
+        )
+
+    @app.command("refresh-live-research-authorities")
+    def refresh_live_authorities(
+        root: Path = typer.Option(...),
+        as_of_date: str = typer.Option(
+            "latest",
+            help="Decision date YYYY-MM-DD through which live S&P 500 & SEC roster authorities must reach, or 'latest'.",
+        ),
+        data_root: Path | None = typer.Option(None, help="Directory containing the relocated data namespaces."),
+        refresh_facts_max_age_days: int = typer.Option(
+            14, help="Refresh active non-S&P 500 company_facts.json files older than this many days."
+        ),
+        maximum_spglobal_pages: int = typer.Option(
+            10, help="Maximum S&P Global press release archive pages fetched during observed membership refresh."
+        ),
+    ) -> None:
+        """Refresh observed S&P 500 membership, live SEC roster_spans, and stale company_facts through as_of_date."""
+        raw_day = as_of_date.strip()
+        if raw_day.lower() == "latest":
+            parsed_day: date | None = None
+        else:
+            try:
+                parsed_day = date.fromisoformat(raw_day)
+            except ValueError as err:
+                raise typer.BadParameter(f"expected YYYY-MM-DD or 'latest', got {as_of_date!r}") from err
+        _invoke(
+            refresh_live_mid_small_authorities,
+            root=root,
+            as_of_date=parsed_day,
+            data_root=data_root,
+            refresh_facts_max_age_days=refresh_facts_max_age_days,
+            maximum_spglobal_pages=maximum_spglobal_pages,
         )
 
     @app.command("collect-research-lane-wider-universe")

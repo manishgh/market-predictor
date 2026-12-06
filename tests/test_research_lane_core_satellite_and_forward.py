@@ -83,7 +83,8 @@ def test_settings_finviz_alias_choices_and_redaction(monkeypatch: pytest.MonkeyP
     assert "auth=<REDACTED>" in scrubbed
 
 
-def test_finviz_csv_parser_and_live_catalyst_classification_blocks_sealed_and_future_clocks() -> None:
+@pytest.mark.parametrize("truncated", [False, True])
+def test_finviz_csv_parser_and_live_catalyst_classification_blocks_sealed_and_future_clocks(truncated: bool) -> None:
     # Sealed window overlap (`<= 2026-07-08`) must raise SealedPeriodError immediately.
     with pytest.raises(SealedPeriodError):
         forward_record.parse_finviz_elite_news_csv(
@@ -163,12 +164,12 @@ def test_finviz_csv_parser_and_live_catalyst_classification_blocks_sealed_and_fu
             "market_predictor.research_lane.forward_record.AlpacaSource.fetch_news_page",
             return_value=AlpacaNewsPage(
                 request_page_token=None,
-                next_page_token=None,
+                next_page_token="more" if truncated else None,
                 news=(alpaca_item,),
                 response_headers={},
                 raw_payload={},
             ),
-        ),
+        ) as news_fetch,
         patch("market_predictor.research_lane.forward_record.guard"),
     ):
         enriched, cat_df, summary = forward_record.collect_live_prospective_catalysts(
@@ -184,6 +185,8 @@ def test_finviz_csv_parser_and_live_catalyst_classification_blocks_sealed_and_fu
     assert "earnings" in all_fams
     assert "guidance" in all_fams
     assert summary["by_source_family"] == {"alpaca": 1, "finviz": 1, "sec": 2}
+    assert summary["source_errors"]["alpaca"] == int(truncated)
+    assert news_fetch.call_count == (5 if truncated else 1)
 
     crox_row = enriched.loc[enriched["security_id"] == "ticker:CROX"].iloc[0]
     assert int(crox_row["finviz_news_21d"]) == 1

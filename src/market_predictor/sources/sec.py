@@ -435,6 +435,14 @@ def _rows(
         "form",
         "primaryDocument",
     }
+    columns = validated_submission_columns(section, required, expected_count=expected_count, source_name=source_name)
+    return cast(list[dict[str, object]], pd.DataFrame(columns).to_dict(orient="records"))
+
+
+def validated_submission_columns(
+    section: Mapping[str, object], required: set[str], *, expected_count: int | None, source_name: str,
+) -> dict[str, list[Any]]:
+    """Validate parallel EDGAR arrays and any filing count declared for the file."""
     missing = sorted(required.difference(section))
     if missing:
         raise RuntimeError(f"SEC submission arrays missing required columns in {source_name}: {missing}")
@@ -447,7 +455,7 @@ def _rows(
     observed_count = next(iter(lengths), 0)
     if expected_count is not None and observed_count != expected_count:
         raise RuntimeError(f"SEC historical filingCount mismatch in {source_name}: expected={expected_count} observed={observed_count}")
-    return cast(list[dict[str, object]], pd.DataFrame(columns).to_dict(orient="records"))
+    return columns
 
 
 def _filing_record(

@@ -12,8 +12,11 @@ from urllib.parse import urlencode
 import pandas as pd
 import pytest
 
+from market_predictor.canonical.store import file_sha256
+from market_predictor.catalyst_model_lab.d2_observed_evidence import load_observed_evidence
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.locking import file_lock
+from market_predictor.research_lane import live_cohort
 from market_predictor.sources.spglobal import observed_membership_collection as source
 from market_predictor.sources.spglobal.archive import SEARCH_PAGE_SIZE, SpGlobalAnnouncement
 from market_predictor.universe.sp500 import observed_membership_authority as observed
@@ -819,6 +822,70 @@ def _quiet_official_search_page() -> bytes:
     return f"<html><body>{links}</body></html>".encode()
 
 
+@pytest.mark.parametrize("anchor_disagrees", [False, True])
+def test_retained_research_lane_producer_publishes_only_replayable_d2_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor_disagrees: bool,
+) -> None:
+    base, anchor_body, sec_body = _large_observed_membership_fixture()
+    if anchor_disagrees:
+        anchor_body = anchor_body.replace(b"0000100000", b"0000200000", 1)
+    base_root, event_root, output = tmp_path / "rétained-base", tmp_path / "events", tmp_path / "observed"
+    base_root.mkdir()
+    event_root.mkdir()
+    base_path, events_path = base_root / "memberships.parquet", event_root / "events.json"
+    base.to_parquet(base_path, index=False)
+    events_path.write_text("[]", encoding="utf-8")
+    base_sha, events_sha = file_sha256(base_path), file_sha256(events_path)
+    observed._atomic_json(base_root / "_manifest.json", {
+        "status": "complete", "cutoff_date": "2026-08-15", "membership_artifact": {"sha256": base_sha},
+    })
+    observed._atomic_json(event_root / "_manifest.json", {
+        "status": "complete", "artifacts": {"events": {"sha256": events_sha}},
+    })
+    client = _ObservedMembershipHttpClient(
+        {
+            source.SP_GLOBAL_ARCHIVE_URL: _quiet_official_search_page(),
+            source.ANCHOR_URL: anchor_body,
+            source.SEC_IDENTITY_URL: sec_body,
+        },
+        datetime(2026, 8, 17, 15, tzinfo=UTC),
+    )
+    monkeypatch.setattr(live_cohort, "HttpClient", lambda **_: client)
+    collect = {
+        "base_membership_directory": base_root,
+        "closed_event_directory": event_root,
+        "output_directory": output,
+        "config": observed.ObservedMembershipConfig(maximum_pages=1),
+    }
+    manifest = live_cohort._collect_research_lane_observed_sp500_membership(**collect)
+    parents = {"base_membership_sha256": base_sha, "closed_events_sha256": events_sha}
+    evidence = load_observed_evidence(output, **parents)
+    assert evidence["artifacts_bound"] is not anchor_disagrees
+    authority_path = output / "_authority.json"
+    assert authority_path.is_file() is not anchor_disagrees
+    assert len(evidence["memberships_df"]) == 500
+
+    before = (output / "_manifest.json").read_bytes()
+    with pytest.raises(DataReadinessError, match="output already exists"):
+        live_cohort._collect_research_lane_observed_sp500_membership(**collect)
+    assert (output / "_manifest.json").read_bytes() == before
+
+    if not anchor_disagrees:
+        for key in ("membership_artifact", "anchor_artifact", "event_artifact", "outcome_artifact", "pending_artifact"):
+            artifact = output / manifest[key]["path"]
+            original = artifact.read_bytes()
+            artifact.write_bytes(original + b"\n")
+            with pytest.raises(ValueError, match="SHA-256 differs from the snapshot manifest"):
+                load_observed_evidence(output, **parents)
+            artifact.write_bytes(original)
+        # Replace the manifest digest, which is covered even if all child files still match.
+        authority = json.loads(authority_path.read_bytes())
+        authority["artifact_sha256"] = "0" * 64
+        authority_path.write_text(json.dumps(authority), encoding="utf-8")
+        with pytest.raises(ValueError, match="authority does not bind its manifest and request"):
+            load_observed_evidence(output, **parents)
+
+
 def test_public_collect_load_round_trip_and_inventory_poison(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1499,3 +1566,100 @@ def test_public_collection_rejects_change_on_second_confirmation_page(
 
     assert client.archive_calls == {0: 2, 1: 2}
     assert not (output_root / "_authority.json").exists()
+
+@pytest.mark.parametrize(
+    ("title", "body"),
+    [
+        (
+            "Housing benchmark reports annual gain",
+            "<p>Quantities changed, with additional changes in eight cities.</p>"
+            "<p>Our indicators include the S&amp;P 500 and the Dow Jones Industrial Average.</p>",
+        ),
+        (
+            "New index-linked derivatives",
+            "<p>Market makers may add new derivatives.</p>"
+            "<p>The S&amp;P 500 is a product of the index provider.</p>",
+        ),
+        (
+            "New Company Set to Join S&P MidCap 400",
+            "<p>New Co. (NYSE: NEW) will replace Old Co. (NYSE: OLD) in the S&amp;P MidCap 400. "
+            "S&amp;P 500 constituent Large Co. (NYSE: BIG) acquired Old Co.</p>"
+            "<p>Following is a summary of the changes:</p>"
+            "<table><tr><th>Index</th><th>Action</th></tr>"
+            "<tr><td>S&amp;P MidCap 400</td><td>Addition</td></tr></table>",
+        ),
+        (
+            "New Company Set to Join S&P SmallCap 600",
+            "<p>S&amp;P 500 constituent Large Co. acquired Old Co., which will be "
+            "removed from the S&amp;P SmallCap 600.</p>",
+        ),
+        (
+            "Index bulletin",
+            "<h2>S&amp;P 500</h2><p>No announcements.</p>"
+            "<h2>S&amp;P SmallCap 600</h2><p>Old Company will be deleted.</p>",
+        ),
+    ],
+)
+def test_observed_non_sp500_action_has_empty_outcome(title: str, body: str) -> None:
+    assert parse_sp500_changes(
+        f'<div class="wd_news_body">{body}</div>',
+        source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+        published_date=date(2026, 8, 17),
+        allow_verified_no_membership_event=True,
+        source_title=title,
+    ) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<p>Another Company will be removed</p><p>from the S&amp;P 500.</p>",
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<p>In the S&amp;P 500:</p><ul><li>An existing company will be dropped.</li></ul>",
+        "<p>New Company will join the S&amp;P SmallCap 600; Other Company will exit the S&amp;P 500.</p>",
+        "<p>New Company will join the S&amp;P SmallCap 600.</p>"
+        "<table><tr><th>Index Name</th><th>Action</th><th>Ticker</th></tr>"
+        "<tr><td>S&amp;P 500</td><td>Suspension</td><td>OLD</td></tr></table>",
+        "<p>S&amp;P 500 constituent Large Co. will move from the S&amp;P 500 to the S&amp;P MidCap 400.</p>",
+        "<p>S&amp;P 500 constituent Large Co. will move to the S&amp;P MidCap 400.</p>",
+        "<h3>S&amp;P 500</h3><p>Another Company will be removed next week.</p>",
+        "<h3>Additions and deletions</h3><p>S&amp;P 500</p><p>Details are pending.</p>",
+        "<p>Another Company will be removed from the</p><p>S&amp;P 500 next week.</p>",
+        "<p>Another Company will replace Old Co. in the index.</p>"
+        "<p>The index in question is the S&amp;P 500.</p>",
+        "<p>S&amp;P 500: constituent update. Another Company will be removed from this index.</p>",
+        "<p>Changes to the index. The index in question is the S&amp;P 500.</p>",
+        "<h2>S&amp;P 500</h2><p>Effective on Monday.</p><ul><li>Old Company will be deleted.</li></ul>",
+        "<h2>S&amp;P 500</h2><p>Effective tomorrow.</p><p>Alpha will move to the S&amp;P MidCap 400.</p>",
+    ],
+)
+def test_observed_sp500_assertion_without_supported_rows_fails_closed(body: str) -> None:
+    with pytest.raises(DataReadinessError, match="no structured S&P 500 change rows"):
+        parse_sp500_changes(
+            f'<div class="wd_news_body">{body}</div>',
+            source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+            published_date=date(2026, 8, 17),
+            allow_verified_no_membership_event=True,
+            source_title="New Company Set to Join S&P SmallCap 600",
+        )
+
+
+def test_observed_unsupported_sp500_row_cannot_hide_behind_parsed_row() -> None:
+    html = """
+    <div class="wd_news_body"><table>
+      <tr><th>Effective Date</th><th>Index Name</th><th>Action</th>
+          <th>Company Name</th><th>Ticker</th><th>GICS Sector</th></tr>
+      <tr><td>August 18, 2026</td><td>S&amp;P 500</td><td>Addition</td>
+          <td>New Co</td><td>NEW</td><td>Utilities</td></tr>
+      <tr><td></td><td>S&amp;P 500</td><td>Suspension</td>
+          <td>Old Co</td><td>OLD</td><td>Utilities</td></tr>
+    </table></div>
+    """
+    with pytest.raises(DataReadinessError, match="Unsupported S&P 500 structured action"):
+        parse_sp500_changes(
+            html,
+            source_url="https://press.spglobal.com/2026-08-17-index-announcement",
+            published_date=date(2026, 8, 17),
+            allow_verified_no_membership_event=True,
+        )

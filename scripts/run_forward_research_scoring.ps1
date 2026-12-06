@@ -3,6 +3,7 @@ param(
     [string]$ProjectDir = (Split-Path -Parent $PSScriptRoot),
     [string]$DataRoot,
     [string]$AsOfDate = "latest",
+    [string]$ForwardDir = "data\research\research_lane\forward_records_prospective",
     [ValidateRange(1, 1000)][int]$CatalystTopK = 100
 )
 
@@ -35,33 +36,86 @@ try {
     # Windows PowerShell 5.1 treats native stderr as ErrorRecord objects; preserve $LASTEXITCODE.
     $ErrorActionPreference = "Continue"
 
+    function Invoke-WithMemoryGuardRetry {
+        param([string[]]$Arguments)
+        $childExitCode = 1
+        $memoryAttempt = 1
+        $busyAttempt = 1
+        while ($true) {
+            $outLines = & $python @Arguments 2>&1
+            $childExitCode = $LASTEXITCODE
+            $outLines | Tee-Object -FilePath $log -Append | Write-Host
+            if ($childExitCode -eq 0) { break }
+            $joined = ($outLines | Out-String)
+            if ($childExitCode -eq 75 -and $busyAttempt -lt 30 -and $joined -match "owns the workspace lease") {
+                $busyAttempt++
+                Start-Sleep -Seconds 60
+                continue
+            }
+            if ($memoryAttempt -lt 4 -and $joined -match "memory guard stopped") {
+                $memoryAttempt++
+                Start-Sleep -Seconds 20
+                continue
+            }
+            break
+        }
+        return [int]$childExitCode
+    }
+
+    $refreshArgs = @(
+        "-B", "-m", "market_predictor.research_cli",
+        "refresh-live-research-authorities",
+        "--root", $root,
+        "--as-of-date", $AsOfDate
+    )
+    if ($DataRoot) { $refreshArgs += @("--data-root", $DataRoot) }
+
+    $refreshExitCode = Invoke-WithMemoryGuardRetry -Arguments $refreshArgs
+    if ($refreshExitCode -ne 0) { $exitCode = $refreshExitCode }
+
     $recordArgs = @(
         "-B", "-m", "market_predictor.research_cli",
         "record-forward-research-scores",
         "--root", $root,
         "--as-of-date", $AsOfDate,
+        "--output-dir", $ForwardDir,
         "--live-prospective",
         "--catalyst-top-k", "$CatalystTopK",
         "--skip-existing"
     )
     if ($DataRoot) { $recordArgs += @("--data-root", $DataRoot) }
 
-    & $python @recordArgs 2>&1 | Tee-Object -FilePath $log -Append
-    $childExitCode = $LASTEXITCODE
-    if ($childExitCode -ne 0) { $exitCode = $childExitCode }
+    if ($refreshExitCode -eq 0) {
+        $childExitCode = Invoke-WithMemoryGuardRetry -Arguments $recordArgs
+        if ($childExitCode -ne 0) { $exitCode = $childExitCode }
 
-    if ($childExitCode -eq 0) {
-        $evalArgs = @(
-            "-B", "-m", "market_predictor.research_cli",
-            "evaluate-forward-research-scores",
-            "--root", $root,
-            "--as-of-date", $AsOfDate
-        )
-        if ($DataRoot) { $evalArgs += @("--data-root", $DataRoot) }
+        if ($childExitCode -eq 0) {
+            $evalArgs = @(
+                "-B", "-m", "market_predictor.research_cli",
+                "evaluate-forward-research-scores",
+                "--root", $root,
+                "--as-of-date", $AsOfDate,
+                "--forward-dir", $ForwardDir
+            )
+            if ($DataRoot) { $evalArgs += @("--data-root", $DataRoot) }
 
-        & $python @evalArgs 2>&1 | Tee-Object -FilePath $log -Append
-        $evalExitCode = $LASTEXITCODE
-        if ($evalExitCode -ne 0) { $exitCode = $evalExitCode }
+            $evalExitCode = Invoke-WithMemoryGuardRetry -Arguments $evalArgs
+            if ($evalExitCode -ne 0) { $exitCode = $evalExitCode }
+        }
+    }
+    # Grade published shortlists even if today's broad recorder failed. A new list
+    # requires an independently verified same-session publication before its entry.
+    if ($AsOfDate -eq "latest" -and $ForwardDir -eq "data\research\research_lane\forward_records_prospective") {
+        $shortlistArgs = @("-B", "-m", "market_predictor.research_lane.shortlist_forward", "--root", $root)
+        if ($DataRoot) { $shortlistArgs += @("--data-root", $DataRoot) }
+        $shortlistCode = Invoke-WithMemoryGuardRetry -Arguments $shortlistArgs
+        if ($shortlistCode -ne 0) { $exitCode = $shortlistCode }
+        $paperRun = Join-Path (Split-Path -Parent $root) "trading_flow\data\paper-experiment\sector-five-20261127\run.json"
+        if (-not $DataRoot -and (Test-Path -LiteralPath $paperRun -PathType Leaf)) {
+            $auditArgs = @("-B", "-m", "market_predictor.research_lane.paper_entry_audit", "--run-file", $paperRun)
+            $auditCode = Invoke-WithMemoryGuardRetry -Arguments $auditArgs
+            if ($auditCode -ne 0) { $exitCode = $auditCode }
+        }
     }
 } finally {
     $ErrorActionPreference = "Stop"

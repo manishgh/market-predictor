@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
+from market_predictor.catalyst_model_lab.archive_audit import resolve_default_mp_root, resolve_default_tf_root
 from market_predictor.catalyst_model_lab.fixtures import build_codex_acceptance_cases
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.schemas import (
@@ -263,6 +263,8 @@ def _cmd_replay_prospective(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_mp = resolve_default_mp_root()
+    default_tf = resolve_default_tf_root(default_mp)
     parser = argparse.ArgumentParser(
         prog="catalyst-lab",
         description="Deterministic offline Milestone 1 coverage audit and as-of feature builder.",
@@ -272,12 +274,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit", help="Run strictly read-only offline local archive coverage audit.")
     p_audit.add_argument(
         "--market-predictor-root",
-        default=str(DEFAULT_MP_ROOT),
+        default=str(default_mp),
         help="Read-only path to Market Predictor repository.",
     )
     p_audit.add_argument(
         "--trading-flow-root",
-        default=str(DEFAULT_TF_ROOT),
+        default=str(default_tf),
         help="Read-only path to TradingFlow repository.",
     )
     p_audit.add_argument(
@@ -306,8 +308,8 @@ def build_parser() -> argparse.ArgumentParser:
         "reconcile-historical",
         help="Reproduce the 3,545 / 696-session historical 8-K Item 2.02 cohort and reconciled exclusion table (W2-W3).",
     )
-    p_rh.add_argument("--market-predictor-root", default=str(DEFAULT_MP_ROOT))
-    p_rh.add_argument("--trading-flow-root", default=str(DEFAULT_TF_ROOT))
+    p_rh.add_argument("--market-predictor-root", default=str(default_mp))
+    p_rh.add_argument("--trading-flow-root", default=str(default_tf))
     p_rh.add_argument("--output-dir", default=str(Path("outputs") / "historical_dev"))
     p_rh.set_defaults(func=_cmd_reconcile_historical)
 
@@ -315,8 +317,8 @@ def build_parser() -> argparse.ArgumentParser:
         "compare-historical-vix",
         help="Run development-only Arm A vs Arm C walk-forward comparison, block bootstrap, and sample-size plan (W2-W4).",
     )
-    p_ch.add_argument("--market-predictor-root", default=str(DEFAULT_MP_ROOT))
-    p_ch.add_argument("--trading-flow-root", default=str(DEFAULT_TF_ROOT))
+    p_ch.add_argument("--market-predictor-root", default=str(default_mp))
+    p_ch.add_argument("--trading-flow-root", default=str(default_tf))
     p_ch.add_argument("--output-dir", default=str(Path("outputs") / "historical_dev"))
     p_ch.set_defaults(func=_cmd_compare_historical_vix)
 
@@ -325,8 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build dated point-in-time S&P 500 + permanent SEC CIK manifest frozen before closing window (W5a / D2).",
     )
     p_mf.add_argument("--entry-session-date", required=True, help="Target XNYS entry session date (YYYY-MM-DD).")
-    p_mf.add_argument("--market-predictor-root", default=str(DEFAULT_MP_ROOT))
-    p_mf.add_argument("--trading-flow-root", default=str(DEFAULT_TF_ROOT))
+    p_mf.add_argument("--market-predictor-root", default=str(default_mp))
+    p_mf.add_argument("--trading-flow-root", default=str(default_tf))
     p_mf.add_argument("--constituent-changes", default=None, help="Dated constituent delta JSON for dates > 2026-07-08.")
     p_mf.add_argument("--output", default=None, help="Optional JSON output path.")
     p_mf.set_defaults(func=_cmd_build_sp500_manifest)
@@ -347,8 +349,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="Required contiguous XNYS decision session count (defaults to 20 for D2 check; pass 1 for N=1 check).",
     )
-    p_rp.add_argument("--market-predictor-root", default=str(DEFAULT_MP_ROOT))
-    p_rp.add_argument("--trading-flow-root", default=str(DEFAULT_TF_ROOT))
+    p_rp.add_argument("--market-predictor-root", default=str(default_mp))
+    p_rp.add_argument("--trading-flow-root", default=str(default_tf))
     p_rp.add_argument("--constituent-changes", default=None, help="Optional dated constituent delta JSON.")
     p_rp.add_argument("--output-dir", default=None, help="Optional directory to write prospective coverage report.")
     p_rp.set_defaults(func=_cmd_replay_prospective)

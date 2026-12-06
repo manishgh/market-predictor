@@ -47,8 +47,26 @@ from market_predictor.catalyst_model_lab.schemas import (
 )
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
 
-DEFAULT_MP_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_TF_ROOT = Path(os.environ.get("TRADING_FLOW_ROOT", str(DEFAULT_MP_ROOT.parent / "trading_flow"))).resolve()
+
+def resolve_default_mp_root() -> Path:
+    """Resolve Market Predictor root dynamically from MARKET_PREDICTOR_ROOT or package location."""
+    env_mp = os.environ.get("MARKET_PREDICTOR_ROOT")
+    if env_mp:
+        return Path(env_mp).resolve()
+    return Path(__file__).resolve().parents[3]
+
+
+def resolve_default_tf_root(mp_root: Path | None = None) -> Path:
+    """Resolve TradingFlow root dynamically from TRADING_FLOW_ROOT or sibling of mp_root."""
+    env_tf = os.environ.get("TRADING_FLOW_ROOT")
+    if env_tf:
+        return Path(env_tf).resolve()
+    base = mp_root.resolve() if mp_root is not None else resolve_default_mp_root()
+    return (base.parent / "trading_flow").resolve()
+
+
+DEFAULT_MP_ROOT = resolve_default_mp_root()
+DEFAULT_TF_ROOT = resolve_default_tf_root(DEFAULT_MP_ROOT)
 
 # Latest snapshot cutoff of Market Predictor's verified S&P 500 membership and SEC identity spans
 SP500_SNAPSHOT_COVERAGE_END_UTC = datetime(2026, 7, 8, 23, 59, 59, tzinfo=UTC)
@@ -2541,16 +2559,18 @@ def render_coverage_markdown(report: dict[str, Any]) -> str:
 
 def run_offline_archive_audit(
     *,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     option_quote_roots: Sequence[Path] | None = None,
     output_dir: Path | None = None,
     config: FeatureConfig | None = None,
 ) -> dict[str, Any]:
     """Execute the full strictly read-only Milestone 1 coverage audit and optionally persist artifacts."""
     cfg = config or FeatureConfig()
-    mp_data = mp_root / "data"
-    tf_data = tf_root / "data"
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
+    mp_data = resolved_mp / "data"
+    tf_data = resolved_tf / "data"
 
     uninspected_boundaries: list[Path] = []
     if option_quote_roots is not None:
@@ -2632,8 +2652,8 @@ def run_offline_archive_audit(
         "config": cfg.to_dict(),
         "config_sha256": json_sha256(cfg.to_dict()),
         "read_only_reference_roots": {
-            "market_predictor": str(mp_root),
-            "trading_flow": str(tf_root),
+            "market_predictor": str(resolved_mp),
+            "trading_flow": str(resolved_tf),
         },
         "archive_inventory": inventory,
         "quote_cohort_assessment": quote_assessment,

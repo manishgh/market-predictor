@@ -539,6 +539,10 @@ def audit_snapshot_admission(
         else ""
     )
     sec_model_scored = bool(isinstance(sec_model_meta, Mapping) and sec_model_meta.get("model_scored") is True)
+    verified_sec_rows = (
+        int(scores_df["sec_submissions_sha256"].astype("string").str.fullmatch("[0-9a-f]{64}", na=False).sum())
+        if "sec_submissions_sha256" in scores_df else 0
+    )
 
     # Parse persisted candidate definitions inside the snapshot manifest
     snap_specs_by_id: dict[str, ProspectiveCandidateSpec] = {}
@@ -548,6 +552,9 @@ def audit_snapshot_admission(
         for item in raw_cands:
             if isinstance(item, Mapping) and "candidate_id" in item:
                 cid = str(item["candidate_id"])
+                if cid in snap_specs_by_id or cid in incomplete_spec_reasons:
+                    incomplete_spec_reasons[cid] = "duplicate_candidate_id"
+                    continue
                 try:
                     snap_specs_by_id[cid] = ProspectiveCandidateSpec.from_mapping(item)
                 except ValueError as exc:
@@ -598,6 +605,8 @@ def audit_snapshot_admission(
             )
             reasons.append(f"missing_sec_model:{abstain_detail}")
         else:
+            if record_mode == "prospective" and verified_sec_rows != len(scores_df):
+                reasons.append(f"unverified_sec_submissions_coverage:{verified_sec_rows}/{len(scores_df)}")
             if actual_model_sha != expected.expected_model_manifest_sha256:
                 reasons.append(
                     f"model_manifest_sha256_mismatch:{actual_model_sha}!={expected.expected_model_manifest_sha256}"

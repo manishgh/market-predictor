@@ -22,12 +22,20 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 import exchange_calendars as xcals
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
-from market_predictor.catalyst_model_lab.calendar_clock import ensure_utc, parse_utc_timestamp, resolve_overnight_window
+from market_predictor.catalyst_model_lab.archive_audit import (
+    resolve_default_mp_root,
+    resolve_default_tf_root,
+)
+from market_predictor.catalyst_model_lab.calendar_clock import (
+    ensure_utc,
+    is_xnys_session,
+    parse_utc_timestamp,
+    resolve_overnight_window,
+)
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import (
     _PREVIEW_OR_COMMENTARY_HEADLINE_RE,
@@ -54,6 +62,10 @@ from market_predictor.catalyst_model_lab.straddle_features import build_feature_
 
 PROSPECTIVE_COVERAGE_SCHEMA_VERSION: Final = "catalyst_model_lab.prospective_coverage_check.v1"
 BROKER_ENABLED: Final[bool] = False
+ALPACA_OPRA_PROBE_ENDPOINT: Final = "https://data.alpaca.markets/v1beta1/options/quotes/latest"
+ALPACA_SIP_PROBE_ENDPOINT: Final = "https://data.alpaca.markets/v2/stocks/quotes/latest"
+MAX_PROBE_QUOTE_AGE_SECONDS: Final = 300.0
+_SENSITIVE_QUERY_KEY_RE: Final = re.compile(r"(key|secret|token|pass|auth|sig)", re.IGNORECASE)
 
 _FORBIDDEN_BROKER_HOSTS: Final = frozenset(
     {
@@ -247,9 +259,207 @@ def assert_broker_disabled_endpoint(url: str) -> None:
         raise BrokerDisabledError(f"Unsupported endpoint scheme {parsed.scheme!r}")
 
 
-def evaluate_d3_signoff(raw: dict[str, Any] | None) -> D3GateEvaluation:
+def redact_data_url(raw_url: str) -> str:
+    """Keep data-request provenance while stripping credentials."""
+    try:
+        parts = urlsplit(raw_url.strip())
+        host = parts.hostname or ""
+        if parts.port is not None:
+            host = f"{host}:{parts.port}"
+    except ValueError:
+        return ""
+    query = urlencode(
+        [(key, "REDACTED" if _SENSITIVE_QUERY_KEY_RE.search(key) else value)
+         for key, value in parse_qsl(parts.query, keep_blank_values=True)],
+        safe=",",
+    )
+    return urlunsplit((parts.scheme, host, parts.path, query, ""))
+
+
+def _evidence_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, (str, datetime)):
+        return None
+    try:
+        return parse_utc_timestamp(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _probe_leg(
+    leg: Mapping[str, Any],
+    *,
+    feed: str,
+    endpoint: str,
+    symbols: tuple[str, ...],
+    max_quote_age_seconds: float,
+) -> tuple[dict[str, Any], list[str]]:
+    raw_url = str(leg.get("request_url") or "")
+    summary: dict[str, Any] = {
+        "request_url": redact_data_url(raw_url),
+        "http_status": leg.get("http_status"),
+        "passed": False,
+    }
+
+    def reject(reason: str) -> tuple[dict[str, Any], list[str]]:
+        return summary, [f"{feed}_{reason}"]
+
+    try:
+        request = urlsplit(raw_url)
+        expected = urlsplit(endpoint)
+        endpoint_ok = (
+            request.scheme == expected.scheme
+            and request.hostname == expected.hostname
+            and request.port in (None, 443)
+            and request.path == expected.path
+            and request.username is None
+            and request.password is None
+            and not request.fragment
+        )
+    except ValueError:
+        endpoint_ok = False
+    if not endpoint_ok:
+        return reject("invalid_probe_endpoint")
+    assert_broker_disabled_endpoint(raw_url)
+
+    query = parse_qs(request.query, keep_blank_values=True)
+    if query.get("feed") != [feed] or "page_token" in query:
+        return reject("invalid_requested_feed_or_page")
+    requested_symbols = query.get("symbols", [])
+    if len(requested_symbols) != 1 or sorted(requested_symbols[0].split(",")) != sorted(symbols):
+        return reject("invalid_requested_symbols")
+    summary["requested_feed"] = feed
+    if _strict_int(leg.get("http_status")) != 200:
+        return reject("http_status_not_successful")
+
+    req = _evidence_utc(leg.get("request_utc"))
+    rec = _evidence_utc(leg.get("receipt_utc"))
+    if req is None or rec is None or rec < req:
+        return reject("invalid_request_or_receipt_utc")
+    if not is_xnys_session(req.date()):
+        return reject("outside_xnys_session")
+    win = resolve_overnight_window(req.date())
+    if not win.entry_session_open_utc <= req <= rec < win.entry_session_close_utc:
+        return reject("outside_xnys_session")
+    summary.update(request_utc=req.isoformat(), receipt_utc=rec.isoformat())
+
+    if feed == "opra":
+        contract = parse_occ_contract_symbol(symbols[0])
+        if (
+            contract is None
+            or contract.contract_symbol != symbols[0]
+            or not contract.is_standard
+            or contract.expiration_date < req.date()
+        ):
+            return reject("invalid_or_expired_occ_symbol")
+        listing = leg.get("contract_listing")
+        if not isinstance(listing, Mapping):
+            return reject("missing_contract_listing")
+        listed_at = _evidence_utc(listing.get("observed_at_utc"))
+        if (
+            listing.get("symbol") != contract.contract_symbol
+            or listing.get("expiration_date") != contract.expiration_date.isoformat()
+            or listing.get("status") != "active"
+            or listed_at is None
+            or listed_at > req
+        ):
+            return reject("unverified_contract_listing")
+
+    body = leg.get("payload")
+    if not isinstance(body, Mapping):
+        return reject("empty_or_non_object_payload")
+    for metadata in (body.get("feed"), leg.get("feed_returned")):
+        if metadata is not None and str(metadata).strip().lower() != feed:
+            return reject(f"disqualified_feed_{str(metadata).strip().lower() or 'empty'}")
+    if body.get("feed") is not None or leg.get("feed_returned") is not None:
+        summary["feed_returned"] = feed
+    if body.get("delayed") or "delayed" in str(body.get("status") or "").lower():
+        return reject("delayed_feed_response")
+    quotes = body.get("quotes")
+    if not isinstance(quotes, Mapping):
+        return reject("empty_quotes_map")
+    if set(quotes) != set(symbols):
+        return reject("response_symbols_do_not_match_request")
+
+    verified: dict[str, Any] = {}
+    for sym in symbols:
+        quote = quotes[sym]
+        if not isinstance(quote, Mapping):
+            return reject(f"malformed_quote_fields_{sym}")
+        bid, ask = (_strict_number(quote.get(key)) for key in ("bp", "ap"))
+        bid_size, ask_size = (_strict_number(quote.get(key)) for key in ("bs", "as"))
+        stamp = _evidence_utc(quote.get("t"))
+        if stamp is None or not win.entry_session_open_utc <= stamp <= rec:
+            return reject(f"invalid_quote_clock_{sym}")
+        age = (rec - stamp).total_seconds()
+        if age > max_quote_age_seconds:
+            return reject(f"stale_quote_{sym}")
+        if bid is None or ask is None or bid_size is None or ask_size is None or not (
+            0 < bid < ask and bid_size > 0 and ask_size > 0
+        ):
+            return reject(f"non_positive_or_crossed_quote_{sym}")
+        verified[sym] = {
+            "bid": bid, "ask": ask, "bid_size": bid_size, "ask_size": ask_size,
+            "quote_utc": stamp.isoformat(), "quote_age_seconds": round(age, 3),
+        }
+    summary.update(passed=True, verified_symbols=verified)
+    return summary, []
+
+
+def _evaluate_d3_probe_legs(
+    opra_probe: Mapping[str, Any],
+    sip_probe: Mapping[str, Any],
+    max_quote_age_seconds: float = MAX_PROBE_QUOTE_AGE_SECONDS,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[str, ...]]:
+    if not 0 < max_quote_age_seconds <= MAX_PROBE_QUOTE_AGE_SECONDS:
+        raise ValueError(f"max_quote_age_seconds must be in (0, {MAX_PROBE_QUOTE_AGE_SECONDS:g}]")
+    opra, opra_blockers = _probe_leg(
+        opra_probe, feed="opra", endpoint=ALPACA_OPRA_PROBE_ENDPOINT,
+        symbols=(str(opra_probe.get("occ_symbol") or ""),), max_quote_age_seconds=max_quote_age_seconds,
+    )
+    sip, sip_blockers = _probe_leg(
+        sip_probe, feed="sip", endpoint=ALPACA_SIP_PROBE_ENDPOINT,
+        symbols=("SPY", "AAPL"), max_quote_age_seconds=max_quote_age_seconds,
+    )
+    blockers = [*opra_blockers, *sip_blockers]
+    if opra["passed"] and sip["passed"] and opra["request_utc"][:10] != sip["request_utc"][:10]:
+        blockers.append("opra_sip_probe_session_mismatch")
+    return opra, sip, tuple(blockers)
+
+
+def _evaluate_retention_terms(terms: Mapping[str, Any]) -> tuple[bool, int | str | None]:
+    days = terms.get("retention_limit_days")
+    valid_days: int | str | None
+    if days == "unlimited_local":
+        valid_days = "unlimited_local"
+    else:
+        parsed_days = _strict_int(days)
+        valid_days = parsed_days if parsed_days is not None and parsed_days > 0 else None
+    feeds = terms.get("feeds")
+    users = terms.get("permitted_users")
+    approved = (
+        terms.get("owner_approved") is True
+        and isinstance(feeds, list)
+        and len(feeds) == 2
+        and "opra" in feeds
+        and "sip" in feeds
+        and isinstance(users, list)
+        and bool(users)
+        and all(isinstance(user, str) and user.strip() for user in users)
+        and terms.get("automated_local_retention_permitted") is True
+        and terms.get("research_replay_permitted") is True
+        and terms.get("storage_boundary") == "local_workstation_only"
+        and valid_days is not None
+        and all(
+            isinstance(terms.get(field), str) and str(terms[field]).strip()
+            for field in ("agreement_version", "subscriber_class", "deletion_obligations")
+        )
+    )
+    return approved, valid_days
+
+
+def evaluate_d3_signoff(raw: Mapping[str, Any] | None) -> D3GateEvaluation:
     """Independently evaluate Gate D3-1 (`opra` + `sip`) and Gate D3-2 (local retention & replay rights)."""
-    if not raw or not isinstance(raw, dict):
+    if not raw or not isinstance(raw, Mapping):
         return D3GateEvaluation(
             gate_d3_1_technical_entitlement_passed=False,
             gate_d3_2_retention_terms_passed=False,
@@ -261,35 +471,22 @@ def evaluate_d3_signoff(raw: dict[str, Any] | None) -> D3GateEvaluation:
     blockers: list[str] = []
     raw_g1 = raw.get("gate_d3_1")
     raw_g2 = raw.get("gate_d3_2")
-    g1: dict[str, Any] = raw_g1 if isinstance(raw_g1, dict) else {}
-    g2: dict[str, Any] = raw_g2 if isinstance(raw_g2, dict) else {}
-
-    opra_ok = (
-        g1.get("opra_http_status") == 200
-        and str(g1.get("opra_feed_returned") or "").lower() == "opra"
-        and g1.get("opra_two_sided_quote_verified") is True
-        and bool(str(g1.get("verified_at_utc") or "").strip())
+    g1 = raw_g1 if isinstance(raw_g1, Mapping) else {}
+    g2 = raw_g2 if isinstance(raw_g2, Mapping) else {}
+    opra, sip = g1.get("opra_probe"), g1.get("sip_probe")
+    opra_result, sip_result, probe_blockers = _evaluate_d3_probe_legs(
+        opra if isinstance(opra, Mapping) else {},
+        sip if isinstance(sip, Mapping) else {},
     )
-    if not opra_ok:
+    if not opra_result["passed"]:
         blockers.append("gate_d3_1_opra_live_quote_unconfirmed")
-
-    sip_ok = (
-        g1.get("sip_http_status") == 200 and str(g1.get("sip_feed_returned") or "").lower() == "sip" and g1.get("sip_nbbo_verified") is True
-    )
-    if not sip_ok:
+    if not sip_result["passed"]:
         blockers.append("gate_d3_1_sip_live_nbbo_unconfirmed")
+    d3_1_passed = not probe_blockers
+    if opra is not None or sip is not None:
+        blockers.extend(probe_blockers)
 
-    d3_1_passed = bool(opra_ok and sip_ok)
-
-    ret_days = g2.get("retention_limit_days")
-    valid_ret_limit = ret_days == "unlimited_local" or (isinstance(ret_days, int) and not isinstance(ret_days, bool) and ret_days >= 1)
-    d3_2_passed = (
-        g2.get("automated_local_retention_permitted") is True
-        and g2.get("research_replay_permitted") is True
-        and str(g2.get("storage_boundary") or "") == "local_workstation_only"
-        and valid_ret_limit
-        and bool(str(g2.get("agreement_version") or "").strip())
-    )
+    d3_2_passed, ret_days = _evaluate_retention_terms(g2)
     if not d3_2_passed:
         blockers.append("gate_d3_2_retention_and_replay_terms_unconfirmed")
 
@@ -297,18 +494,30 @@ def evaluate_d3_signoff(raw: dict[str, Any] | None) -> D3GateEvaluation:
         gate_d3_1_technical_entitlement_passed=d3_1_passed,
         gate_d3_2_retention_terms_passed=d3_2_passed,
         live_capture_authorized=bool(d3_1_passed and d3_2_passed),
-        retention_limit_days=ret_days if valid_ret_limit else None,
+        retention_limit_days=ret_days,
         blockers=tuple(blockers),
     )
 
 
-def assert_live_capture_authorized(d3_doc: dict[str, Any] | None, *, target_url: str) -> D3GateEvaluation:
+def assert_live_capture_authorized(d3_doc: Mapping[str, Any] | None, *, target_url: str) -> D3GateEvaluation:
     """Enforce both broker-disabled and D3 sign-off checks before any live network polling."""
     assert_broker_disabled_endpoint(target_url)
     status = evaluate_d3_signoff(d3_doc)
     if not status.live_capture_authorized:
         raise LiveCaptureBlockedError(f"Live capture is blocked under Owner Decision D3 ({', '.join(status.blockers)})")
     return status
+
+
+def _is_raw_capture_request(request_uri: str, *, category: str) -> bool:
+    request = urlsplit(request_uri)
+    if request.scheme != "https" or request.hostname != "data.alpaca.markets" or request.port not in (None, 443):
+        return False
+    requested_feed = parse_qs(request.query, keep_blank_values=True).get("feed")
+    if category == "opra_snapshots":
+        return requested_feed == ["opra"] and bool(re.fullmatch(r"/v1beta1/options/snapshots(?:/[A-Z0-9.]+)?", request.path))
+    if category == "sip_quotes":
+        return requested_feed == ["sip"] and request.path in ("/v2/stocks/quotes", "/v2/stocks/quotes/latest")
+    return False
 
 
 def archive_raw_capture_payload(
@@ -319,9 +528,13 @@ def archive_raw_capture_payload(
     raw_bytes: bytes,
     local_receipt_utc: datetime,
     request_uri: str,
+    d3_signoff: Mapping[str, Any] | None = None,
+    request_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Persist raw response bytes + credential-free SHA-256 receipt sidecar prior to parsing."""
-    assert_broker_disabled_endpoint(request_uri)
+    assert_live_capture_authorized(d3_signoff, target_url=request_uri)
+    if not _is_raw_capture_request(request_uri, category=category):
+        raise ValueError(f"Raw capture request does not match an authorized market-data feed for {category!r}")
     safe_cat = re.sub(r"[^a-zA-Z0-9_\-]", "_", category)
     safe_id = re.sub(r"[^a-zA-Z0-9_.\-]", "_", record_id)
     cat_dir = archive_dir / safe_cat
@@ -331,31 +544,20 @@ def archive_raw_capture_payload(
     payload_file = cat_dir / f"{safe_id}.json"
     receipt_file = cat_dir / f"{safe_id}.receipt.json"
 
-    # Strip any accidental userinfo or query-string credentials while preserving safe query parameters like feed=opra
-    parsed = urlparse(request_uri)
-    host_part = parsed.hostname or ""
-    if parsed.port is not None:
-        host_part = f"{host_part}:{parsed.port}"
-    safe_pairs: list[tuple[str, str]] = []
-    for qk, qv in parse_qsl(parsed.query, keep_blank_values=True):
-        if re.search(r"(key|token|secret|password|auth)", qk, re.IGNORECASE):
-            safe_pairs.append((qk, "REDACTED"))
-        else:
-            safe_pairs.append((qk, qv))
-    safe_query = urlencode(safe_pairs)
-    redacted_uri = (f"{parsed.scheme}://{host_part}{parsed.path}" if parsed.scheme else parsed.path) + (
-        f"?{safe_query}" if safe_query else ""
-    )
-
     receipt = {
         "category": safe_cat,
         "record_id": record_id,
-        "request_uri": redacted_uri,
+        "request_uri": redact_data_url(request_uri),
         "local_receipt_utc": ensure_utc(local_receipt_utc).isoformat(),
         "payload_filename": payload_file.name,
         "payload_bytes": len(raw_bytes),
         "payload_sha256": payload_sha,
     }
+    if request_utc is not None:
+        request_utc = ensure_utc(request_utc)
+        if request_utc > ensure_utc(local_receipt_utc):
+            raise ValueError("Raw capture request timestamp is after the local receipt")
+        receipt["request_utc"] = request_utc.isoformat()
     payload_file.write_bytes(raw_bytes)
     receipt_file.write_bytes(json.dumps(receipt, indent=2, sort_keys=True).encode("utf-8") + b"\n")
     return receipt
@@ -756,8 +958,8 @@ def _resolve_session_manifests(
         | None
     ) = None,
     manifest: ProspectiveSp500Manifest | None = None,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
 ) -> dict[date, ProspectiveSp500Manifest]:
     """Bind every XNYS session in `decision_dates` to its own verified, date-matched frozen manifest."""
@@ -806,6 +1008,17 @@ def _resolve_session_manifests(
             raise ValueError(f"Session {d.isoformat()} manifest is blocked ({m.manifest_status}: {m.status_reason})")
         resolved[d] = m
     return resolved
+
+
+def _relay_availability(row: Mapping[str, Any], receipt_field: str) -> datetime | None:
+    receipt = parse_utc_timestamp(row.get(receipt_field))
+    observation = parse_utc_timestamp(row.get("collector_observed_at_utc"))
+    if observation is None:
+        return receipt
+    upstream = parse_utc_timestamp(
+        row.get("relay_ingested_at_utc") if receipt_field == "local_receipt_utc" else row.get("relay_first_seen_at_utc")
+    )
+    return max(observation, receipt or observation, upstream or observation)
 
 
 def reconcile_prospective_events_from_relay(
@@ -892,7 +1105,7 @@ def reconcile_prospective_events_from_relay(
         sched_candidates_by_key[(c_match.issuer_id, e_date)].append(srow)
 
     def _sched_sort_key(sr: dict[str, Any]) -> tuple[bool, datetime, str, bytes]:
-        seen = parse_utc_timestamp(sr.get("calendar_first_seen_utc"))
+        seen = _relay_availability(sr, "calendar_first_seen_utc")
         ev_id_s = str(sr.get("event_id") or "")
         return (seen is None, seen if seen is not None else utc_max, ev_id_s, canonical_json_bytes(sr))
 
@@ -922,7 +1135,7 @@ def reconcile_prospective_events_from_relay(
 
         for nr in n_list:
             pub = parse_utc_timestamp(nr.get("published_at_utc"))
-            rec = parse_utc_timestamp(nr.get("local_receipt_utc"))
+            rec = _relay_availability(nr, "local_receipt_utc")
             upd = parse_utc_timestamp(nr.get("updated_at_utc"))
             ttl = str(nr.get("headline") or nr.get("title") or "")
             if pub is None:
@@ -939,6 +1152,9 @@ def reconcile_prospective_events_from_relay(
                 continue
 
             qualifying_earnings_wires += 1
+            if rec is None or not max(pub, upd or pub) <= rec <= win.decision_cutoff_utc:
+                # The input remains in n_list and the event's provenance hash for audit.
+                continue
             rev_id_raw = str(nr.get("event_id") or "")
             if not rev_id_raw:
                 rev_id_raw = f"relay:{bytes_sha256(canonical_json_bytes(nr))[:16]}"
@@ -1016,7 +1232,7 @@ def reconcile_prospective_events_from_relay(
             )
         )
 
-        cal_seen_utc = parse_utc_timestamp(sched_row.get("calendar_first_seen_utc")) if sched_row else None
+        cal_seen_utc = _relay_availability(sched_row, "calendar_first_seen_utc") if sched_row else None
         late_calendar_backfill = sched_row is not None and (cal_seen_utc is None or cal_seen_utc > win.prior_session_close_utc)
 
         if sec_acc_times:
@@ -1083,8 +1299,8 @@ def evaluate_prospective_capture_check(
         | None
     ) = None,
     manifest: ProspectiveSp500Manifest | None = None,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     constituent_changes_path: Path | None = None,
     expected_session_count: int | None = None,
     output_dir: Path | None = None,
@@ -1109,12 +1325,14 @@ def evaluate_prospective_capture_check(
         expected_session_count=expected_session_count,
     )
     decision_sessions = [d.isoformat() for d in decision_dates]
+    resolved_mp = mp_root if mp_root is not None else resolve_default_mp_root()
+    resolved_tf = tf_root if tf_root is not None else resolve_default_tf_root(resolved_mp)
     sess_manifests = _resolve_session_manifests(
         decision_dates,
         manifests_by_session=manifests_by_session,
         manifest=manifest,
-        mp_root=mp_root,
-        tf_root=tf_root,
+        mp_root=resolved_mp,
+        tf_root=resolved_tf,
         constituent_changes_path=constituent_changes_path,
     )
 

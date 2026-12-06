@@ -291,20 +291,20 @@ def _replay(
     if not _matches_saved_contract(saved_request, expected, LEGACY_SEC_COLLECTION_SCHEMA):
         raise DataReadinessError("SEC completed request differs from current pinned request")
     receipts = list(attempt.glob("result.*.json"))
+    if not receipts:
+        raise DataReadinessError(f"SEC attempt missing result receipt: {attempt}")
     if len(receipts) > 1:
         raise DataReadinessError("SEC attempt has conflicting results")
-    receipt = _read_pinned(receipts[0]) if receipts else None
-    if receipt is not None:
-        if receipt.get("request_sha256") != file_sha256(attempt / "request.json"):
-            raise DataReadinessError("SEC attempt request pin mismatch")
-        manifest_pin = receipt.get("collection_manifest_sha256")
-        if manifest_pin is None:
-            if receipt.get("status") != "failed":
-                raise DataReadinessError("SEC uncollected attempt claims success")
-            return False
-        _pin(attempt / "collection" / "_manifest.json", manifest_pin)
-    elif not (attempt / "collection").exists():
+    receipt = _read_pinned(receipts[0])
+    if receipt.get("request_sha256") != file_sha256(attempt / "request.json"):
+        raise DataReadinessError("SEC attempt request pin mismatch")
+    manifest_path = attempt / "collection" / "_manifest.json"
+    manifest_pin = receipt.get("collection_manifest_sha256")
+    if manifest_pin is None:
+        if receipt.get("status") != "failed" or manifest_path.exists():
+            raise DataReadinessError("SEC attempt receipt does not pin the collection result")
         return False
+    _pin(manifest_path, manifest_pin)
     collection_path = verify_tree_containment(attempt / "collection", label="SEC attempt collection")
     collection = load_sec_filing_collection(collection_path)
     if collection.manifest.get("request") != saved_request:
@@ -315,13 +315,7 @@ def _replay(
         and len(collection.source_collections) == 1
         and bool(collection.source_collections["error_type"].isna().all())
     )
-    if receipt is None:
-        _write_pinned(attempt, "result", {
-            "request_sha256": file_sha256(attempt / "request.json"),
-            "collection_manifest_sha256": file_sha256(attempt / "collection" / "_manifest.json"),
-            "status": "complete" if success else "failed", "recovered_by_offline_replay": True,
-        })
-    elif receipt.get("status") != ("complete" if success else "failed"):
+    if receipt.get("status") != ("complete" if success else "failed"):
         raise DataReadinessError("SEC replay success accounting mismatch")
     return success
 
@@ -444,6 +438,8 @@ def _snapshot_replay(directory: Path, expected: Mapping[str, object]) -> bool:
             raise DataReadinessError("SEC snapshot attempt inventory invalid")
         manifests = list(attempt.glob("manifest.*.json"))
         if not manifests:
+            if (attempt / "raw_responses.zip").exists():
+                raise DataReadinessError(f"SEC snapshot attempt missing manifest: {attempt}")
             continue
         if len(manifests) != 1:
             raise DataReadinessError("SEC snapshot has conflicting manifests")
@@ -632,6 +628,8 @@ def run(
             "source_content": "SEC submissions filing metadata; not filing document or exhibit text",
             "issuer_count": len(ciks), "attempted_issuers": attempted, "issuers": results,
         }
+        if offline:
+            return report
         runs = config.output_root / "_runs"
         runs.mkdir(parents=True, exist_ok=True)
         report_path = runs / f"{uuid4().hex}.json"
@@ -650,7 +648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-root", type=Path, help="Root holding the selected data namespaces.")
     parser.add_argument("--through", type=date.fromisoformat, help="Inclusive UTC date; default yesterday UTC")
     parser.add_argument("--max-issuers", type=int, help="Maximum new issuer attempts, excluding verified skips")
-    parser.add_argument("--offline", action="store_true", help="Verify archive pins and replay attempts without HTTP")
+    parser.add_argument("--offline", action="store_true", help="Verify saved evidence without HTTP or publishing files")
     args = parser.parse_args(argv)
     try:
         result = run(args.config, root=args.root, through=args.through, max_issuers=args.max_issuers,

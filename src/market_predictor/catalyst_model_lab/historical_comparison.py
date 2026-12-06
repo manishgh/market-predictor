@@ -28,7 +28,6 @@ from typing import Any, Final
 import numpy as np
 import pandas as pd
 
-from market_predictor.catalyst_model_lab.archive_audit import DEFAULT_MP_ROOT, DEFAULT_TF_ROOT
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.historical_cohort import (
     HistoricalEpisodeRow,
@@ -186,16 +185,22 @@ def _fit_and_predict_fold(
     x_train_df = _rows_to_feature_frame(train_rows, feature_names)
     x_test_df = _rows_to_feature_frame(test_rows, feature_names)
 
+    fitted = fit_return_regressor(family, x_train_df, y_train, w_train, historical_learner_parameters(family))
+    return predict_return(fitted, x_test_df)
+
+
+def historical_learner_parameters(family: str) -> dict[str, Any]:
+    """Return a fresh copy of the frozen historical development learner settings."""
     if family == "regularized_linear_return":
-        params: dict[str, Any] = {
+        return {
             "alpha": 1.0,
             "fit_intercept": True,
             "solver": "lsqr",
             "tol": 1e-6,
             "max_iter": 10000,
         }
-    elif family == "shallow_boosted_return":
-        params = {
+    if family == "shallow_boosted_return":
+        return {
             "objective": "reg:squarederror",
             "tree_method": "hist",
             "max_depth": 3,
@@ -209,11 +214,7 @@ def _fit_and_predict_fold(
             "n_jobs": 1,
             "random_state": 42,
         }
-    else:
-        raise ValueError(f"Unsupported learner family: {family}")
-
-    fitted = fit_return_regressor(family, x_train_df, y_train, w_train, params)
-    return predict_return(fitted, x_test_df)
+    raise ValueError(f"Unsupported learner family: {family}")
 
 
 def moving_block_bootstrap(
@@ -799,8 +800,8 @@ def _episode_prediction_metrics(
 
 def run_historical_vix_comparison(
     *,
-    mp_root: Path = DEFAULT_MP_ROOT,
-    tf_root: Path = DEFAULT_TF_ROOT,
+    mp_root: Path | None = None,
+    tf_root: Path | None = None,
     output_dir: Path | None = None,
     cohort_bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:

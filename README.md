@@ -916,3 +916,33 @@ git status --short --branch
 
 This repository is prediction research tooling, not investment advice or an automated
 trading system.
+
+### Windows Catalyst Lab pre-close roster check
+
+Use an isolated, pinned source checkout, a populated Python environment, the
+Market Predictor and TradingFlow evidence roots, and a dedicated output directory.
+From the pinned checkout, register the current user's limited Windows task.
+
+```powershell
+.\scripts\install_preclose_roster_task.ps1 -ProjectDir $pinnedCheckout `
+    -PythonExe $pythonExe -DataRoot $marketPredictorRoot `
+    -TradingFlowRoot $tradingFlowRoot -OutputDir $rosterRuntimeRoot
+```
+
+The installer creates `\MarketPredictorCatalystRosterPreClose` and refuses to
+replace an existing task. The Windows user must be signed in. Eight weekday UTC
+slots cover the usual regular and early XNYS closes in both New York offsets.
+The active pulses occur 60 and 30 minutes before the exchange close. The task
+uses the actual clock and the XNYS calendar to resolve the next entry session and
+skip holidays and inactive times. Task Scheduler **Run** can start the same
+action between 75 and 45 minutes before close or between 30 and 20 minutes
+before close. The close-minus-20-minute D2 freeze stops new attempts.
+
+`scheduler/sessions/YYYY-MM-DD.json` contains the current invocation for that
+entry session. `scheduler/latest.json` points to the most recently active
+session file. An active start records `RUNNING` with eligibility set to false
+before it calls the existing roster checker. Only that invocation's result can
+report eligibility. The checker stores its isolated evidence under `attempts/`.
+Off-window ticks preserve the session file. Windows Task Scheduler reports exit
+code 0 for eligible results and routine off-window ticks, 2 for a blocked
+invocation, and 3 for a runner error. Use the session file to confirm eligibility.

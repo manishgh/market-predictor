@@ -1,5 +1,13 @@
 # Active Edge Rebuild Plan
 
+## Research objective for the swing shortlist
+
+Identify the kind of long-only swing stock the team can follow repeatedly. Use the broad universe for ranking and comparison, then produce a small watchlist with a reason for each name at the decision close. Start with a research cap of five names per 10-session decision. Record the model rank, sector strength against SPY, dated issuer news and SEC filings, and any specific exposure to a world event. Allow an empty list when a rule has no qualifying stocks.
+
+The first candidate is the five highest model scores within the top decile whose sector ETF beat SPY over the preceding 20 trading sessions. Compare it prospectively with the model's unfiltered top five and with same-date sector peers. Record the intended entries before the next open, turnover, costs, drawdown, concentration and sensitivity to the largest winner. Test earnings and regulatory event exposure separately. June–November 2026 is the discovery sample. The standing Step 8 portfolio continues to provide the broad benchmark. [Discovery results](reviews/active_edge_rebuild_handoff.md#stock-niche-discovery)
+
+The paired forward test started with the November 27 close. The May 29 model and both selection rules are frozen. Rank the full recorded cohort and publish both shortlists before entry every ten XNYS sessions. Count a stock as a winner when its return exceeds SPY over the same opens. Report each flag's denominator, wins and mean excess across distinct issuer-decisions, alongside the paired after-cost portfolio results. [Frozen rule](../src/market_predictor/research_lane/shortlist_rule.json) · [Forward handoff](reviews/active_edge_rebuild_handoff.md#five-stock-forward-test)
+
 ## 1. Current Active Checkpoint
 
 Current checkpoint: **Step 8 — Standing Daily Prospective `mid_small_beta_neutral_sec_xgb` + `OPRA` Straddle/Skew Accumulation & Maturation Evaluation (`> 2026-11-20`)** (`in progress`).
@@ -13,15 +21,30 @@ contains SEC-XGBoost scores, and all five have `Unknown` sectors for every score
 stock. Resolve these findings before interpreting forward results as evidence for
 the persisted candidate. Preserve original snapshots and historical scoreboards.
 
-### Gemini implementation order for Step 8
+### Gemini follow-up for the five open findings
 
-Work in the canonical checkout on `main`. Read `AGENTS.md`, the current handoff
-and the November 22 feature audit first. At review time HEAD was `cb01c63` and six
-local documentation edits were pending. Check current Git state and preserve any
-intervening work. The target is a reproducible forward test of the saved SEC model.
-Use the existing 10- and 21-session fits. The OPRA candidate has a 10-session
-policy horizon. Record a distinct research proposal if a fix requires a different
-target, universe, model, or trading rule.
+Work on `main` in the canonical checkout. Start with the current working tree, including the uncommitted recorder, evaluator and authority-refresh edits. Keep the saved model, horizons and policy fixed. The implementation at `716f332` and its April replay are the starting evidence. Do the following in order, adding each regression to the existing test module before its fix and recording its failing and passing results.
+
+1. **Enforce admission for each candidate before grading.** In `forward_evaluate.py`, use the audit's `candidate_admissions[candidate_id]` before adding a persisted specification to the rebalance or holdings chain. Missing or rejected admissions must retain their reason and contribute zero holdings, returns, aggregate periods or promotion evidence. Keep explicitly requested retrospective diagnostics in their own pool.
+   **Regression** (`tests/test_research_lane_forward_evaluate.py`). Run the evaluator on a timely snapshot with valid holdings and mature prices. Change the model hash and assert the audit reason survives into the report with no portfolio result. On a second run, invalidate only the OPRA candidate specification and assert that its admitted 10-session sibling still earns the expected return.
+
+2. **Count an SEC issuer only after the required submissions parses succeed.** In `forward_record.py`, stage the issuer's rows until both the live-event and batch-feature extractors validate the response. Cache a verified success for the decision cutoff only after both finish. A structurally valid zero-filing response counts. A 404, malformed body, parse failure or old cache entry without proof of success leaves the issuer uncovered. Withhold SEC scores when any required peer is uncovered.
+   **Regression** (`tests/test_research_lane_sec_catalyst_model.py` or the recorder tests). Exercise a verified empty issuer beside a peer with a 404, malformed submissions or an exception in the second extractor. Retry at the same cutoff with the cache, including a legacy empty entry. Assert the exact covered and missing IDs, no partial rows or peer ranks, and successful scoring only after the missing peer returns a valid response.
+
+3. **Publish a roster only after every corporate-action page validates.** In `live_cohort.py`, propagate failed or malformed pages and detect incomplete pagination. Require dated identity evidence for the proposed span extensions. Stage the roster and manifest together and expose the completed generation only after validation. A failed refresh must leave the previous verified roster readable.
+   **Regression** (`tests/test_research_lane_wider_universe.py`). Start with a verified generation. Return a valid first page with a continuation token, then fail page two. Assert the old manifest, roster hash and coverage date still resolve and the target date is unavailable. Retry with a valid final page containing a rename. Assert the target date is published and both symbol spans meet at the correct effective session. Treat ambiguous identities as unresolved.
+
+4. **Price each holding under its symbol on the actual entry and exit dates.** In `forward_evaluate.py`, keep holdings keyed by stable security ID and use dated identity spans to resolve each price leg before requesting or joining ticker-indexed bars. A later snapshot must never change an earlier price lookup. Report an unresolved leg when the dated mapping is missing or ambiguous.
+   **Regression** (`tests/test_research_lane_forward_evaluate.py`). Use provider-shaped bars indexed by ticker, with distinct prices for the old symbol, new symbol and a later issuer reusing the old symbol. Grade an early rebalance alone and again after appending a later one. Assert identical earlier holdings, weights and return. Include a holding that crosses the rename and assert its exact old-symbol entry, new-symbol exit and return. Remove a required span and assert the portfolio is incomplete.
+
+5. **Determine maturity from the XNYS calendar.** In `forward_evaluate.py`, reuse the exchange calendar to assign the decision, entry at `open[t+1]` and exit at `open[t+h+1]`. Align SPY and security prices to those sessions. Compare the expected open with the evaluation cutoff to distinguish a future open (pending) from a past required open with a missing bar (incomplete).
+   **Regression** (`tests/test_research_lane_forward_evaluate.py`). Fix the evaluation clock and use a window crossing a weekend and exchange holiday. Assert exact entry and exit dates and returns with complete bars. Drop an intervening SPY session and assert both dates stay fixed. Drop the entry or exit SPY bar while keeping later bars and assert the benchmark comparison is incomplete with the missing date identified. Evaluate before the required open and assert pending.
+
+**Evidence for closing the software milestone.** For each item, add the fix commit, named test, command/result and real-data evidence or remaining limitation to the existing feature audit. Run affected pytest modules, Ruff, strict mypy and `git diff --check`. Exercise the normal record and evaluate commands on retained inputs into a fresh retrospective output. Compare decisions, holdings, session dates, returns and abstentions for the affected candidates. Recheck the five original November snapshots and preserve their bytes. Correct the handoff with the exact artifact paths, candidate IDs, dates and remaining blockers before changing milestone status.
+
+### Original implementation order for R1-R10 (historical)
+
+The following eight items describe the original implementation pass. Use the five follow-up items above for current work.
 
 1. **Audit the starting evidence and enforce the prediction clock (R1).**
    Read the retained manifests, score schemas and exchange calendar. In
@@ -110,16 +133,13 @@ limitation for each finding. Keep the handoff to the next unfinished action.
 Report software verification, first qualifying prediction and first matured
 portfolio result as separate milestones.
 
-### Step 8 Milestone Status (November 22)
+### Step 8 Milestone Status (November 27)
 
-1. **Milestone 1 — Software & Retrospective-Replay Verification of `R1–R10` (`complete`, commits `71a79d7..716f332`):**
-   - Implemented all eight Step 8 items (`prospective_contracts.py`, `live_cohort.py`, `sec_catalyst_model.py`, `opra_options.py`, `benchmark_tilt.py`, `forward_record.py`, `forward_evaluate.py`, `commands/research_lane.py`); `135/135` research-lane, continuity, and governance tests pass, Ruff passes, and `mypy --strict` passes across all `30` research-lane source files.
-   - Real-data retrospective CLI replay (`data/research/research_lane/forward_records_retrospective_replay_step8/{2024-04-16,2024-04-30}` -> `data/research/research_lane/forward_evaluations/retrospective_replay_step8`) matched batch `sec_catalyst_model` + `benchmark_tilt` across all `741` eligible `cik:` stocks with `0.0` max absolute difference on Stage-1 baseline, all `12` Stage-2 SEC features, `10d/21d` scores, and `10d` compounded net returns (`+9.78%` vs `+3.91%` `SPY`, `6.94e-18` turnover precision), while `21d` (`2024-04-16`) flagged `matured_incomplete_exit` (`portfolio_complete = false`) on an unresolved exit.
-   - Real-data prospective audit (`data/research/research_lane/forward_evaluations/prospective_audit_step8`) preserved all `5` original `2026-11-16..2026-11-20` snapshots byte-for-byte, rejected `2026-11-16..2026-11-18` (`recorded_after_entry`), flagged `2026-11-19..2026-11-20` candidate declarations as absent/incomplete, and confirmed `0/5` qualify for `mid_small_beta_neutral_sec_xgb`. Full per-finding evidence and `R8` historical holding counts are recorded in [feature_engineering_audit_20260801.md](reviews/feature_engineering_audit_20260801.md#step-8-resolution-ledger-for-r1r10-november-22-implementation-head-716f332).
-2. **Milestone 2 — First Qualifying Prospective Prediction (`pending`):**
-   - `0` qualifying prospective snapshots exist yet. Invoking `record-forward-research-scores --live-prospective` for dates `> 2026-08-21` currently fails closed (`exit code 2`) because point-in-time S&P 500 membership (`data/raw/index_membership/sp500_observed_20260821T071500Z_v7`) ends at `2026-08-21` and SEC `extended_roster_spans.parquet` ends at `2026-07-08`. Refreshing both causal authorities through the live decision date and completing full-cohort SEC submissions collection before the next `XNYS` open (`09:30 ET`) unlocks Milestone 2.
-3. **Milestone 3 — First Matured Prospective Portfolio Result (`pending`):**
-   - Requires `open[t+11]` (`10` holding sessions after entry) for `mid_small_bn_sec_xgb_10d` and `mid_small_bn_sec_xgb_opra_10d`, and `open[t+22]` (`21` holding sessions after entry) for `mid_small_bn_sec_xgb_21d`, following Milestone 2.
+1. **Software and retrospective replay verified in the working tree.** Items 1-5 are implemented and tested in the working tree. The roster regression verifies that a failed second page or interrupted final publication preserves the previous generation, and that a complete retry applies the rename on its effective date. The November 27 review resolved all 91 disputed spans and the normal refresh rebuilt the November 25 roster. Both SEC parsers verified all 762 peers in the corrected November 25 cohort and all 2,253 selected CIKs at preflight. The November 27 publication subsequently passed its close-time SEC check. Item 4 now resolves both price legs against dated ownership. The November MERC/MERCQ diagnostic ended with a missing SIP exit open. Item 5 anchors both legs to the XNYS calendar and records missing due SPY prices by leg and session. The combined April recorder/evaluator replay reproduced both baseline score and holdings tables, execution dates and returns. The five November manifest hashes and all 15 admission decisions were rechecked. The handoff links the verification report and records the remaining prospective gates.
+2. **First qualifying prospective prediction verified November 27.** The recorder published at 18:29:13 UTC with verified close-time SEC submissions for all 762 scored peers. All three candidates passed admission before the November 30 entry. The November 23–25 publications remain excluded. The handoff links the snapshot, per-peer replay and evaluator.
+3. **First matured prospective portfolio pending.** The three November 27 candidate portfolios enter at the November 30 XNYS open. Both 10-session portfolios exit December 14 and the 21-session portfolio exits December 30. Record complete holdings, costs and matched SPY returns at the scheduled opens. Missing due prices leave the affected comparison incomplete.
+
+Keep Step 8 in progress until the handoff links passing evidence for all five fixes, the first qualifying prospective prediction and its matured portfolio outcome. April retrospective outputs, legacy November records and a refresh manifest alone cannot satisfy the prospective milestones.
 
 - **Current operational state (November 22):**
   1. The **`mid_small_beta_neutral_sec` Stage-2 `XGBoost` research bundle** (`2019-07-09..2026-07-08`) remains persisted and SHA-256 verified at `data/research/research_lane/models/mid_small_beta_neutral_sec_xgb` (`_manifest.json` SHA-256 `cd18356701f35b44c884d9f587a8e14ed7473878f12f75e2ec27548b4d8ebf04`, `research_only = true`, `actionable = false`).
