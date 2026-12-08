@@ -52,6 +52,7 @@ from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
 from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.research_lane import (
     benchmark_tilt,
+    beta_neutral,
     indicators,
     predictors,
     wider_universe,
@@ -152,6 +153,7 @@ NOVEMBER_EXTENSION_EARNINGS_PATH: Final[Path] = Path(
     "data/reports/earnings_2022_and_refit_20261207/november_extension.parquet"
 )
 TRIAL_LOG_REL_PATH: Final[Path] = Path("data/research/research_lane") / TRIAL_LOG_NAME
+CBOE_VOL_INDICES_PATH: Final[Path] = Path("data/research/research_lane/cboe_vol_indices/cboe_daily.parquet")
 
 PRIMARY_DECISION_START: Final[date] = date(2019, 7, 9)
 PRIMARY_HORIZON_SESSIONS: Final[int] = 21
@@ -159,9 +161,19 @@ SECONDARY_HORIZON_SESSIONS: Final[int] = 10
 EARNINGS_HORIZON_SESSIONS: Final[int] = 10
 MODEL_RANDOM_STATE: Final[int] = 42
 RIDGE_ALPHA: Final[float] = 100.0
+STAGE2_RIDGE_ALPHA: Final[float] = 200.0
 DEFAULT_HGBR_MIN_SAMPLES_LEAF: Final[int] = 80
+DEFAULT_MIN_REALIZED_VOL_20D: Final[float] = 0.006
 DEFAULT_MIN_RANK_LIFT_NW_T: Final[float] = 2.0
 DEFAULT_MIN_POSITIVE_YEAR_SHARE: Final[float] = 0.65
+
+EARNINGS_DAY1_SUE_COMPOSITE_FEATURES: Final[tuple[str, ...]] = (
+    "gap_held_flag",
+    "intraday_follow_through",
+    "close_location_in_range",
+    "signed_gap",
+    "sue_eps_surprise",
+)
 
 SELECTED_TECHNICAL_INDICATORS: Final[tuple[str, ...]] = (
     "rsi_14",
@@ -352,6 +364,9 @@ class CrossSectionalDataset:
     base_feature_names: tuple[str, ...]
     sec_feature_names: tuple[str, ...]
     sessions_calendar: tuple[str, ...]
+    stage1_beta_neutral: FloatArray | None = None
+    beta_252d: FloatArray | None = None
+    idio_vol_60d: FloatArray | None = None
 
     @property
     def n_rows(self) -> int:
@@ -522,9 +537,85 @@ class NanSafeHistGradientBoostingRegressor:
         return np.asarray(self.estimator_.predict(x_arr[:, self.active_cols_]), dtype=np.float64)
 
 
+class Stage2ResidualEstimator:
+    """Picklable Two-Stage residual estimator: ``X[:, stage1_col] + residual_estimator.predict(X[:, residual_cols])``.
+
+    Fits ``residual_estimator`` strictly on ``y - X[:, stage1_col]`` using only the causal residual
+    feature columns (e.g. ``SEC_CROSS_SECTIONAL_FEATURE_NAMES``), preserving Stage-1 factor neutrality
+    while learning idiosyncratic catalyst adjustments.
+    """
+
+    def __init__(
+        self,
+        *,
+        residual_estimator: Any,
+        stage1_feature_index: int = 0,
+        residual_feature_indices: tuple[int, ...] | None = None,
+        feature_names: tuple[str, ...] = (),
+    ) -> None:
+        self.residual_estimator = residual_estimator
+        self.stage1_feature_index = int(stage1_feature_index)
+        self.residual_feature_indices = residual_feature_indices
+        self.feature_names = tuple(feature_names)
+        self.is_fitted_: bool = False
+
+    def _residual_slice(self, x_arr: FloatArray) -> FloatArray:
+        if self.residual_feature_indices is not None:
+            return x_arr[:, list(self.residual_feature_indices)]
+        cols = [i for i in range(x_arr.shape[1]) if i != self.stage1_feature_index]
+        return x_arr[:, cols]
+
+    def fit(self, x: npt.ArrayLike, y: npt.ArrayLike) -> Stage2ResidualEstimator:
+        x_arr = np.asarray(x, dtype=np.float64)
+        y_arr = np.asarray(y, dtype=np.float64)
+        if x_arr.ndim != 2:
+            raise ValueError(f"expected 2D array, got shape {x_arr.shape}")
+        base = x_arr[:, self.stage1_feature_index]
+        valid = np.isfinite(base) & np.isfinite(y_arr)
+        if int(valid.sum()) >= 2:
+            resid_y = y_arr[valid] - base[valid]
+            self.residual_estimator.fit(self._residual_slice(x_arr[valid]), resid_y)
+            self.is_fitted_ = True
+        else:
+            self.is_fitted_ = False
+        return self
+
+    def predict(self, x: npt.ArrayLike) -> FloatArray:
+        x_arr = np.asarray(x, dtype=np.float64)
+        if x_arr.ndim != 2:
+            raise ValueError(f"expected 2D array, got shape {x_arr.shape}")
+        base = x_arr[:, self.stage1_feature_index].astype(np.float64)
+        if not self.is_fitted_:
+            return base.copy()
+        resid_pred = np.asarray(
+            self.residual_estimator.predict(self._residual_slice(x_arr)),
+            dtype=np.float64,
+        )
+        return np.where(np.isfinite(base), base + resid_pred, np.nan).astype(np.float64)
+
+
 # ---------------------------------------------------------------------------
 # Cross-sectional rank target & causal helper calculations
 # ---------------------------------------------------------------------------
+
+
+def _centered_rank_1d_finite(vals: FloatArray) -> FloatArray:
+    """Tie-averaged centered percentile rank in ``[-0.5, +0.5]`` for a 1D finite array."""
+    k = vals.size
+    if k < 2:
+        return np.zeros(k, dtype=np.float64)
+    order = np.argsort(vals, kind="mergesort")
+    sorted_vals = vals[order]
+    ranks = np.empty(k, dtype=np.float64)
+    i = 0
+    while i < k:
+        j = i + 1
+        while j < k and sorted_vals[j] == sorted_vals[i]:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return (ranks - 1.0) / float(k - 1) - 0.5
 
 
 def compute_cross_sectional_rank_target(
@@ -552,20 +643,115 @@ def compute_cross_sectional_rank_target(
         if k < 2:
             continue
         idx_arr = np.asarray(indices, dtype=np.int64)
-        vals = fwd[idx_arr]
-        order = np.argsort(vals, kind="mergesort")
-        sorted_vals = vals[order]
-        ranks = np.empty(k, dtype=np.float64)
-        i = 0
-        while i < k:
-            j = i + 1
-            while j < k and sorted_vals[j] == sorted_vals[i]:
-                j += 1
-            avg_rank = 0.5 * (i + 1 + j)
-            ranks[order[i:j]] = avg_rank
-            i = j
-        target[idx_arr] = (ranks - 1.0) / float(k - 1) - 0.5
+        target[idx_arr] = _centered_rank_1d_finite(fwd[idx_arr])
     return target
+
+
+def compute_factor_neutral_rank_target(
+    forward_returns: FloatArray,
+    decision_dates: Sequence[str],
+    cohort_ids: Sequence[str],
+    sectors: Sequence[str],
+    beta_252d: FloatArray,
+    idio_vol_60d: FloatArray,
+) -> FloatArray:
+    """Orthogonalize cross-sectional rank targets within each ``(decision_date, cohort)`` against ``[sector, beta_252d, idio_vol_60d]``.
+
+    Uses strictly within-``(decision_date, cohort)`` OLS projection (zero cross-date leakage) so
+    Stage-2 learners fit pure idiosyncratic stock selection rather than macro beta/sector timing.
+    """
+    n_rows = len(decision_dates)
+    raw_rank = compute_cross_sectional_rank_target(forward_returns, decision_dates, cohort_ids)
+    beta_arr = np.asarray(beta_252d, dtype=np.float64)
+    ivol_arr = np.asarray(idio_vol_60d, dtype=np.float64)
+    if len(sectors) != n_rows or beta_arr.shape != (n_rows,) or ivol_arr.shape != (n_rows,):
+        raise ValueError("sectors, beta_252d, and idio_vol_60d must share length with decision_dates")
+
+    out = np.full(n_rows, np.nan, dtype=np.float64)
+    groups: dict[tuple[str, str], list[int]] = {}
+    for idx in range(n_rows):
+        if np.isfinite(raw_rank[idx]):
+            groups.setdefault((decision_dates[idx], cohort_ids[idx]), []).append(idx)
+
+    for indices in groups.values():
+        k = len(indices)
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        y = raw_rank[idx_arr]
+        if k < 4:
+            out[idx_arr] = y
+            continue
+
+        cols: list[FloatArray] = [np.ones(k, dtype=np.float64)]
+        sec_vals = [sectors[int(i)] for i in idx_arr]
+        uniq_sec = sorted({s for s in sec_vals if s and s != UNKNOWN_SECTOR})
+        for sec_name in uniq_sec:
+            cols.append(np.asarray([1.0 if s == sec_name else 0.0 for s in sec_vals], dtype=np.float64))
+
+        b_sub = beta_arr[idx_arr]
+        b_fin = np.isfinite(b_sub)
+        b_rk = np.zeros(k, dtype=np.float64)
+        if int(b_fin.sum()) >= 2:
+            b_rk[b_fin] = _centered_rank_1d_finite(b_sub[b_fin])
+        cols.append(b_rk)
+
+        v_sub = ivol_arr[idx_arr]
+        v_fin = np.isfinite(v_sub)
+        v_rk = np.zeros(k, dtype=np.float64)
+        if int(v_fin.sum()) >= 2:
+            v_rk[v_fin] = _centered_rank_1d_finite(v_sub[v_fin])
+        cols.append(v_rk)
+
+        x_mat = np.column_stack(cols)
+        xtx = x_mat.T @ x_mat
+        xtx.flat[:: xtx.shape[0] + 1] += 1e-9
+        coef = np.linalg.solve(xtx, x_mat.T @ y)
+        resid = y - x_mat @ coef
+        out[idx_arr] = _centered_rank_1d_finite(resid)
+
+    return out
+
+
+def _compute_trailing_realized_vol_20d_matrix(
+    close: FloatArray,
+    *,
+    window: int = 20,
+) -> FloatArray:
+    """Strictly causal trailing ``window``-session daily return std on ``close[r-window..r]``."""
+    n_sess, n_sec = close.shape
+    if n_sess == 0 or n_sec == 0:
+        return np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+    rets = predictors.daily_returns(close)
+    out: FloatArray = pd.DataFrame(rets).rolling(window, min_periods=window).std(ddof=1).to_numpy(dtype=np.float64)
+    return out
+
+
+def _compute_causal_beta_and_idio_vol(
+    close: FloatArray,
+    spy_close: FloatArray,
+    raw_beta_252d: FloatArray,
+    raw_idio_vol_60d: FloatArray,
+) -> tuple[FloatArray, FloatArray]:
+    """Return strictly causal ``(beta_252d, idio_vol_60d)`` with graceful 60d beta fallback when `< 252` warm-up rows exist."""
+    beta_mat = np.asarray(raw_beta_252d, dtype=np.float64).copy()
+    ivol_mat = np.asarray(raw_idio_vol_60d, dtype=np.float64).copy()
+
+    if not np.all(np.isfinite(beta_mat)):
+        # Compute strictly causal trailing 60-session OLS beta vs SPY for early warm-up rows (< 252 sessions).
+        stock_ret = predictors.daily_returns(close)
+        mkt_ret = predictors.daily_returns(spy_close)
+        mkt_mat = np.broadcast_to(mkt_ret.reshape(-1, 1), stock_ret.shape)
+        valid = np.isfinite(stock_ret) & np.isfinite(mkt_mat)
+        r_clean = np.where(valid, stock_ret, np.nan)
+        m_clean = np.where(valid, mkt_mat, np.nan)
+        mean_r = pd.DataFrame(r_clean).rolling(60, min_periods=60).mean().to_numpy(dtype=np.float64)
+        mean_m = pd.DataFrame(m_clean).rolling(60, min_periods=60).mean().to_numpy(dtype=np.float64)
+        cov = pd.DataFrame(r_clean * m_clean).rolling(60, min_periods=60).mean().to_numpy(dtype=np.float64) - mean_r * mean_m
+        var_m = pd.DataFrame(m_clean * m_clean).rolling(60, min_periods=60).mean().to_numpy(dtype=np.float64) - mean_m * mean_m
+        with np.errstate(invalid="ignore", divide="ignore"):
+            beta_60 = np.where(var_m > 0.0, cov / var_m, np.nan)
+        beta_mat = np.where(np.isfinite(beta_mat), beta_mat, beta_60)
+
+    return beta_mat, ivol_mat
 
 
 def _compute_trailing_median_dv_20d_matrix(
@@ -775,8 +961,10 @@ def build_cross_sectional_dataset_from_panel(
     min_adv_usd: float = DEFAULT_MIN_ADV_USD,
     min_market_cap_2b_usd: float = DEFAULT_MIN_MARKET_CAP_USD,
     min_market_cap_5b_usd: float = SENSITIVITY_MIN_MARKET_CAP_USD,
+    min_realized_vol_20d: float = DEFAULT_MIN_REALIZED_VOL_20D,
     sec_queried_sids: frozenset[str] | None = None,
     unadjusted_volume: FloatArray | None = None,
+    precomputed_panel_cache: dict[str, Any] | None = None,
 ) -> tuple[CrossSectionalDataset, dict[str, Any]]:
     """Build strictly causal ``sp500`` and ``midcap_liquid`` rows, masks, and audit counts.
 
@@ -802,74 +990,97 @@ def build_cross_sectional_dataset_from_panel(
         )
 
     sample_cutoffs = [_decision_cutoff_for_session(session_dates[int(r)]) for r in sample_rows]
-    # Recompute exact point-in-time sector matrix via sector_classification (never default to Industrials).
-    cik_per_col = [normalize_cik(sid) for sid in panel.security_ids]
-    sic_per_col: list[str | int | None] = []
-    name_per_col: list[str | None] = []
-    for col_i, cik in enumerate(cik_per_col):
-        meta = submissions_meta.get(cik, {}) if cik is not None else submissions_meta.get(panel.security_ids[col_i], {})
-        sic_per_col.append(meta.get("sic"))
-        raw_name = meta.get("name")
-        name_per_col.append(str(raw_name) if isinstance(raw_name, str) and raw_name.strip() else None)
+    cache_hit = precomputed_panel_cache is not None and "verified_panel" in precomputed_panel_cache
 
-    all_sectors_seen: set[str] = set()
-    # Evaluate sectors per (session, col) cleanly so dated overrides (e.g., CXW 2021-01-01) stay exact.
-    sector_mat_names: list[list[str]] = [[UNKNOWN_SECTOR] * n_sec for _ in range(n_sess)]
-    for col_i in range(n_sec):
-        cik = cik_per_col[col_i]
-        sic = sic_per_col[col_i]
-        first_s = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[0])
-        last_s = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[-1])
-        if first_s == last_s:
-            all_sectors_seen.add(first_s)
-            for r in range(n_sess):
-                sector_mat_names[r][col_i] = first_s
-        else:
-            for r in range(n_sess):
-                sec_name = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[r])
-                sector_mat_names[r][col_i] = sec_name
-                all_sectors_seen.add(sec_name)
+    if cache_hit and precomputed_panel_cache is not None:
+        cik_per_col: list[str | None] = precomputed_panel_cache["cik_per_col"]
+        sic_per_col: list[str | int | None] = precomputed_panel_cache["sic_per_col"]
+        name_per_col: list[str | None] = precomputed_panel_cache["name_per_col"]
+        sector_mat_names: list[list[str]] = precomputed_panel_cache["sector_mat_names"]
+        verified_panel: ResearchPanel = precomputed_panel_cache["verified_panel"]
+        median_dv_20d: FloatArray = precomputed_panel_cache["median_dv_20d"]
+        adv_basis: str = precomputed_panel_cache["adv_basis"]
+        realized_vol_20d_mat: FloatArray = precomputed_panel_cache["realized_vol_20d_mat"]
+    else:
+        # Recompute exact point-in-time sector matrix via sector_classification (never default to Industrials).
+        cik_per_col = [normalize_cik(sid) for sid in panel.security_ids]
+        sic_per_col = []
+        name_per_col = []
+        for col_i, cik in enumerate(cik_per_col):
+            meta = submissions_meta.get(cik, {}) if cik is not None else submissions_meta.get(panel.security_ids[col_i], {})
+            sic_per_col.append(meta.get("sic"))
+            raw_name = meta.get("name")
+            name_per_col.append(str(raw_name) if isinstance(raw_name, str) and raw_name.strip() else None)
 
-    sorted_sector_names = tuple(sorted(all_sectors_seen))
-    sector_to_code = {s: idx for idx, s in enumerate(sorted_sector_names)}
-    unknown_code = sector_to_code.get(UNKNOWN_SECTOR, -1)
-    sector_code_mat = np.full((n_sess, n_sec), -1, dtype=np.int16)
-    for r in range(n_sess):
+        all_sectors_seen: set[str] = set()
+        # Evaluate sectors per (session, col) cleanly so dated overrides (e.g., CXW 2021-01-01) stay exact.
+        sector_mat_names = [[UNKNOWN_SECTOR] * n_sec for _ in range(n_sess)]
         for col_i in range(n_sec):
-            code = sector_to_code[sector_mat_names[r][col_i]]
-            sector_code_mat[r, col_i] = -1 if code == unknown_code else code
+            cik = cik_per_col[col_i]
+            sic = sic_per_col[col_i]
+            first_s = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[0])
+            last_s = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[-1])
+            if first_s == last_s:
+                all_sectors_seen.add(first_s)
+                for r in range(n_sess):
+                    sector_mat_names[r][col_i] = first_s
+            else:
+                for r in range(n_sess):
+                    sec_name = classify_issuer_sector(sic, cik=cik, as_of_date=session_dates[r])
+                    sector_mat_names[r][col_i] = sec_name
+                    all_sectors_seen.add(sec_name)
 
-    # Build a clean panel copy with verified WP-A2 sectors for sector-relative indicators.
-    verified_panel = ResearchPanel(
-        sessions=panel.sessions,
-        security_ids=panel.security_ids,
-        open=panel.open,
-        high=panel.high,
-        low=panel.low,
-        close=panel.close,
-        volume=panel.volume,
-        eligible=panel.eligible,
-        sector=sector_code_mat,
-        sector_names=sorted_sector_names,
-        spy_open=panel.spy_open,
-        spy_close=panel.spy_close,
-        qqq_open=panel.qqq_open,
-        qqq_close=panel.qqq_close,
-        development_end=panel.development_end,
-        load_report=panel.load_report,
-        input_sha256=panel.input_sha256,
-    )
+        sorted_sector_names = tuple(sorted(all_sectors_seen))
+        sector_to_code = {s: idx for idx, s in enumerate(sorted_sector_names)}
+        unknown_code = sector_to_code.get(UNKNOWN_SECTOR, -1)
+        sector_code_mat = np.full((n_sess, n_sec), -1, dtype=np.int16)
+        for r in range(n_sess):
+            for col_i in range(n_sec):
+                code = sector_to_code[sector_mat_names[r][col_i]]
+                sector_code_mat[r, col_i] = -1 if code == unknown_code else code
 
-    # Compute causal trailing 20-session median dollar volume.
-    # Split-invariant close * volume when raw unadjusted volume is not stored separately.
-    adv_close = unadjusted_close.astype(np.float64) if unadjusted_volume is not None else panel.close.astype(np.float64)
-    adv_vol = unadjusted_volume.astype(np.float64) if unadjusted_volume is not None else panel.volume.astype(np.float64)
-    adv_basis = (
-        "unadjusted_close_times_unadjusted_volume"
-        if unadjusted_volume is not None
-        else "adjusted_close_times_adjusted_volume_split_invariant"
-    )
-    median_dv_20d = _compute_trailing_median_dv_20d_matrix(adv_close, adv_vol, window=ADV_WINDOW_SESSIONS)
+        # Build a clean panel copy with verified WP-A2 sectors for sector-relative indicators.
+        verified_panel = ResearchPanel(
+            sessions=panel.sessions,
+            security_ids=panel.security_ids,
+            open=panel.open,
+            high=panel.high,
+            low=panel.low,
+            close=panel.close,
+            volume=panel.volume,
+            eligible=panel.eligible,
+            sector=sector_code_mat,
+            sector_names=sorted_sector_names,
+            spy_open=panel.spy_open,
+            spy_close=panel.spy_close,
+            qqq_open=panel.qqq_open,
+            qqq_close=panel.qqq_close,
+            development_end=panel.development_end,
+            load_report=panel.load_report,
+            input_sha256=panel.input_sha256,
+        )
+
+        # Compute causal trailing 20-session median dollar volume.
+        # Split-invariant close * volume when raw unadjusted volume is not stored separately.
+        adv_close = unadjusted_close.astype(np.float64) if unadjusted_volume is not None else panel.close.astype(np.float64)
+        adv_vol = unadjusted_volume.astype(np.float64) if unadjusted_volume is not None else panel.volume.astype(np.float64)
+        adv_basis = (
+            "unadjusted_close_times_unadjusted_volume"
+            if unadjusted_volume is not None
+            else "adjusted_close_times_adjusted_volume_split_invariant"
+        )
+        median_dv_20d = _compute_trailing_median_dv_20d_matrix(adv_close, adv_vol, window=ADV_WINDOW_SESSIONS)
+        realized_vol_20d_mat = _compute_trailing_realized_vol_20d_matrix(panel.close.astype(np.float64), window=20)
+
+        if precomputed_panel_cache is not None:
+            precomputed_panel_cache["cik_per_col"] = cik_per_col
+            precomputed_panel_cache["sic_per_col"] = sic_per_col
+            precomputed_panel_cache["name_per_col"] = name_per_col
+            precomputed_panel_cache["sector_mat_names"] = sector_mat_names
+            precomputed_panel_cache["verified_panel"] = verified_panel
+            precomputed_panel_cache["median_dv_20d"] = median_dv_20d
+            precomputed_panel_cache["adv_basis"] = adv_basis
+            precomputed_panel_cache["realized_vol_20d_mat"] = realized_vol_20d_mat
 
     # Single memory-safe per-CIK pass over company_facts for:
     #  (a) causal common shares on sampled decision dates,
@@ -885,11 +1096,13 @@ def build_cross_sectional_dataset_from_panel(
     class_reason_samp: list[list[str | None]] = [[None] * n_sec for _ in range(n_samp)]
 
     last_filed_iso = panel.development_end.isoformat()
+    slim_facts_by_cik: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = (
+        precomputed_panel_cache.setdefault("slim_facts_by_cik", {})
+        if precomputed_panel_cache is not None
+        else {}
+    )
+    need_quality_slow = precomputed_panel_cache is None or "quality_slow_mat" not in precomputed_panel_cache
     issuer_facts_cache: dict[str, IssuerFacts | None] = {}
-    cik_to_cols: dict[str, list[int]] = {}
-    for col_i, cik in enumerate(cik_per_col):
-        if cik is not None:
-            cik_to_cols.setdefault(cik, []).append(col_i)
 
     def _load_issuer_facts_for_quality(cik_key: str) -> IssuerFacts | None:
         return issuer_facts_cache.get(cik_key)
@@ -901,20 +1114,27 @@ def build_cross_sectional_dataset_from_panel(
         active_samp_indices = [
             s_i for s_i, r_idx in enumerate(sample_rows) if bool(panel.eligible[int(r_idx), col_i])
         ]
-        payload = company_facts_loader(cik) if (cik is not None and active_samp_indices) else None
-        if cik is not None and payload is not None:
-            sec_issuer_map[sid] = cik
-            kept_facts, _ = keep_filed_by(payload, last_filed_iso)
-            issuer_facts_cache[cik] = kept_facts
+        slim_classify: dict[str, Any] | None = None
+        slim_numeric: dict[str, Any] | None = None
+        if cik is not None and active_samp_indices:
+            if not need_quality_slow and cik in slim_facts_by_cik:
+                slim_classify, slim_numeric = slim_facts_by_cik[cik]
+            else:
+                payload = company_facts_loader(cik)
+                if need_quality_slow and payload is not None:
+                    sec_issuer_map[sid] = cik
+                    kept_facts, _ = keep_filed_by(payload, last_filed_iso)
+                    issuer_facts_cache[cik] = kept_facts
+                slim_classify, slim_numeric = _slim_company_facts_for_date_queries(payload)
+                del payload
+                if precomputed_panel_cache is not None:
+                    slim_facts_by_cik[cik] = (slim_classify, slim_numeric)
 
         # Build causal dated SEC forms from retained filings for US common-stock classification.
         filings_list = sec_filings_by_sid.get(sid, ())
         dated_forms_for_sid: list[tuple[str, date]] = [
             (rec.sec_form, rec.available_at_utc.date()) for rec in filings_list
         ]
-
-        slim_classify, slim_numeric = _slim_company_facts_for_date_queries(payload)
-        del payload
 
         for s_i in active_samp_indices:
             as_of = session_dates[int(sample_rows[s_i])]
@@ -940,32 +1160,37 @@ def build_cross_sectional_dataset_from_panel(
                 if fund_s["gross_margin_delta_yoy"] is not None:
                     gm_delta_samp[s_i, col_i] = float(fund_s["gross_margin_delta_yoy"])
 
-        del slim_classify, slim_numeric
         processed_ciks += 1
         if processed_ciks % 200 == 0:
             gc.collect()
 
     # Compute causal quality_slow composite using the retained causal IssuerFacts.
-    if sec_issuer_map:
-        q_res = benchmark_tilt.build_quality_and_market_cap(
-            verified_panel,
-            unadjusted_close.astype(np.float64),
-            sec_issuer_map,
-            _load_issuer_facts_for_quality,
-        )
-        quality_slow_mat = q_res.quality_slow.astype(np.float64)
-        del q_res
+    if not need_quality_slow and precomputed_panel_cache is not None:
+        quality_slow_mat: FloatArray = precomputed_panel_cache["quality_slow_mat"]
     else:
-        quality_slow_mat = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+        if sec_issuer_map:
+            q_res = benchmark_tilt.build_quality_and_market_cap(
+                verified_panel,
+                unadjusted_close.astype(np.float64),
+                sec_issuer_map,
+                _load_issuer_facts_for_quality,
+            )
+            quality_slow_mat = q_res.quality_slow.astype(np.float64)
+            del q_res
+        else:
+            quality_slow_mat = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+        if precomputed_panel_cache is not None:
+            precomputed_panel_cache["quality_slow_mat"] = quality_slow_mat
     issuer_facts_cache.clear()
     gc.collect()
 
-    # Evaluate WP-A1 eligibility masks ($2B primary + $5B sensitivity) on non-S&P-500 active cells.
+    # Evaluate WP-A1 eligibility masks ($2B primary + $5B sensitivity) + causal pinned-buyout vol filter.
     midcap_2b_samp = np.zeros((n_samp, n_sec), dtype=bool)
     midcap_5b_samp = np.zeros((n_samp, n_sec), dtype=bool)
     market_cap_samp = np.full((n_samp, n_sec), np.nan, dtype=np.float64)
     decisions_2b_audit: list[tuple[bool, str | None]] = []
     decisions_5b_audit: list[tuple[bool, str | None]] = []
+    excluded_pinned_low_vol = 0
 
     for s_i, r_raw in enumerate(sample_rows):
         r = int(r_raw)
@@ -993,6 +1218,13 @@ def build_cross_sectional_dataset_from_panel(
                 decisions_5b_audit.append((False, reason))
                 continue
 
+            rvol_20 = float(realized_vol_20d_mat[r, col_i])
+            is_pinned_low_vol = (
+                min_realized_vol_20d > 0.0
+                and math.isfinite(rvol_20)
+                and rvol_20 < min_realized_vol_20d
+            )
+
             dec_2b = evaluate_midcap_liquid_eligibility(
                 unadjusted_close=px_opt,
                 median_dollar_volume_20d=adv_opt,
@@ -1001,8 +1233,13 @@ def build_cross_sectional_dataset_from_panel(
                 min_adv_usd=min_adv_usd,
                 min_market_cap_usd=min_market_cap_2b_usd,
             )
-            decisions_2b_audit.append((dec_2b.is_eligible, dec_2b.exclusion_reason))
-            midcap_2b_samp[s_i, col_i] = dec_2b.is_eligible
+            if dec_2b.is_eligible and is_pinned_low_vol:
+                excluded_pinned_low_vol += 1
+                decisions_2b_audit.append((False, "excluded_pinned_low_vol"))
+                midcap_2b_samp[s_i, col_i] = False
+            else:
+                decisions_2b_audit.append((dec_2b.is_eligible, dec_2b.exclusion_reason))
+                midcap_2b_samp[s_i, col_i] = dec_2b.is_eligible
 
             dec_5b = evaluate_midcap_liquid_eligibility(
                 unadjusted_close=px_opt,
@@ -1012,51 +1249,89 @@ def build_cross_sectional_dataset_from_panel(
                 min_adv_usd=min_adv_usd,
                 min_market_cap_usd=min_market_cap_5b_usd,
             )
-            decisions_5b_audit.append((dec_5b.is_eligible, dec_5b.exclusion_reason))
-            midcap_5b_samp[s_i, col_i] = dec_5b.is_eligible
+            if dec_5b.is_eligible and is_pinned_low_vol:
+                decisions_5b_audit.append((False, "excluded_pinned_low_vol"))
+                midcap_5b_samp[s_i, col_i] = False
+            else:
+                decisions_5b_audit.append((dec_5b.is_eligible, dec_5b.exclusion_reason))
+                midcap_5b_samp[s_i, col_i] = dec_5b.is_eligible
 
-    # Build causal technical + quality matrices, centered-ranked among active universe on each session.
-    active_union_mask = panel.eligible.copy()
-    raw_px_preds = predictors.compute_predictors(verified_panel)
-    ranked_base: dict[str, FloatArray] = {}
-    eq_sum = np.zeros((n_sess, n_sec), dtype=np.float64)
-    eq_cnt = np.zeros((n_sess, n_sec), dtype=np.int32)
-
-    for pname in predictors.PREDICTOR_NAMES:
-        signed_arr = predictors.EXPECTED_SIGNS[pname] * raw_px_preds.pop(pname)
-        rk = predictors.centered_rank(signed_arr, active_union_mask)
-        ranked_base[f"px_{pname}"] = rk
-        fin = np.isfinite(rk)
-        eq_sum += np.where(fin, rk, 0.0)
-        eq_cnt += fin.astype(np.int32)
-    del raw_px_preds
-
-    raw_inds = indicators.compute_indicators(verified_panel)
-    for iname in SELECTED_TECHNICAL_INDICATORS:
-        rk_i = predictors.centered_rank(raw_inds[iname], active_union_mask)
-        ranked_base[f"ind_{iname}"] = rk_i
-    del raw_inds
-
-    ranked_quality = predictors.centered_rank(quality_slow_mat, active_union_mask)
-    ranked_base["quality_slow"] = ranked_quality
-    fin_q = np.isfinite(ranked_quality)
-    eq_sum += np.where(fin_q, ranked_quality, 0.0)
-    eq_cnt += fin_q.astype(np.int32)
-
-    min_eq_present = max(1, min(8, len(predictors.PREDICTOR_NAMES)))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        equal_rank_24_mat = np.where(
-            active_union_mask & (eq_cnt >= min_eq_present),
-            eq_sum / np.maximum(eq_cnt, 1),
-            np.nan,
-        )
-    del eq_sum, eq_cnt
-
-    # Pre-index 8-K events per column onto strictly causal session indices (event session = first session
-    # whose close >= available_at_utc).
-    session_close_utcs = [_decision_cutoff_for_session(d) for d in session_dates]
+    # Build causal technical + quality + beta-neutral matrices, reusing panel cache when available.
     close_f64 = panel.close.astype(np.float64)
     spy_f64 = panel.spy_close.astype(np.float64)
+    if precomputed_panel_cache is not None and "ranked_base" in precomputed_panel_cache:
+        ranked_base: dict[str, FloatArray] = precomputed_panel_cache["ranked_base"]
+        equal_rank_24_mat: FloatArray = precomputed_panel_cache["equal_rank_24_mat"]
+        beta_252d_mat: FloatArray = precomputed_panel_cache["beta_252d_mat"]
+        idio_vol_60d_mat: FloatArray = precomputed_panel_cache["idio_vol_60d_mat"]
+        stage1_beta_neutral_mat: FloatArray = precomputed_panel_cache["stage1_beta_neutral_mat"]
+        session_close_utcs: list[datetime] = precomputed_panel_cache["session_close_utcs"]
+    else:
+        active_union_mask = panel.eligible.copy()
+        raw_px_preds = predictors.compute_predictors(verified_panel)
+        beta_252d_mat, idio_vol_60d_mat = _compute_causal_beta_and_idio_vol(
+            close_f64,
+            spy_f64,
+            raw_px_preds["beta_252d"],
+            raw_px_preds["idio_vol_60d"],
+        )
+
+        ranked_base = {}
+        eq_sum = np.zeros((n_sess, n_sec), dtype=np.float64)
+        eq_cnt = np.zeros((n_sess, n_sec), dtype=np.int32)
+
+        for pname in predictors.PREDICTOR_NAMES:
+            signed_arr = predictors.EXPECTED_SIGNS[pname] * raw_px_preds.pop(pname)
+            rk = predictors.centered_rank(signed_arr, active_union_mask)
+            ranked_base[f"px_{pname}"] = rk
+            fin = np.isfinite(rk)
+            eq_sum += np.where(fin, rk, 0.0)
+            eq_cnt += fin.astype(np.int32)
+        del raw_px_preds
+
+        raw_inds = indicators.compute_indicators(verified_panel)
+        for iname in SELECTED_TECHNICAL_INDICATORS:
+            rk_i = predictors.centered_rank(raw_inds[iname], active_union_mask)
+            ranked_base[f"ind_{iname}"] = rk_i
+        del raw_inds
+
+        ranked_quality = predictors.centered_rank(quality_slow_mat, active_union_mask)
+        ranked_base["quality_slow"] = ranked_quality
+        fin_q = np.isfinite(ranked_quality)
+        eq_sum += np.where(fin_q, ranked_quality, 0.0)
+        eq_cnt += fin_q.astype(np.int32)
+
+        min_eq_present = max(1, min(8, len(predictors.PREDICTOR_NAMES)))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            equal_rank_24_mat = np.where(
+                active_union_mask & (eq_cnt >= min_eq_present),
+                eq_sum / np.maximum(eq_cnt, 1),
+                np.nan,
+            )
+        del eq_sum, eq_cnt
+
+        beta_rk = predictors.centered_rank(beta_252d_mat, active_union_mask)
+        ivol_rk = predictors.centered_rank(idio_vol_60d_mat, active_union_mask)
+        min_stocks_neutral = 20 if n_sec >= 20 else min(4, n_sec)
+        stage1_beta_neutral_mat = beta_neutral.cross_sectional_neutralize(
+            equal_rank_24_mat,
+            active_union_mask,
+            verified_panel.sector,
+            beta_rk,
+            ivol_rk,
+            rerank=True,
+            min_stocks=min_stocks_neutral,
+        )
+        del beta_rk, ivol_rk
+
+        session_close_utcs = [_decision_cutoff_for_session(d) for d in session_dates]
+        if precomputed_panel_cache is not None:
+            precomputed_panel_cache["ranked_base"] = ranked_base
+            precomputed_panel_cache["equal_rank_24_mat"] = equal_rank_24_mat
+            precomputed_panel_cache["beta_252d_mat"] = beta_252d_mat
+            precomputed_panel_cache["idio_vol_60d_mat"] = idio_vol_60d_mat
+            precomputed_panel_cache["stage1_beta_neutral_mat"] = stage1_beta_neutral_mat
+            precomputed_panel_cache["session_close_utcs"] = session_close_utcs
 
     sec_8k_count_samp = np.full((n_samp, n_sec), np.nan, dtype=np.float64)
     sec_8k_recency_samp = np.full((n_samp, n_sec), np.nan, dtype=np.float64)
@@ -1132,6 +1407,9 @@ def build_cross_sectional_dataset_from_panel(
     sec_rows_out: list[list[float]] = []
     lmc_out: list[float] = []
     eq24_out: list[float] = []
+    stage1_bn_out: list[float] = []
+    beta252_out: list[float] = []
+    ivol60_out: list[float] = []
     fwd_out: list[float] = []
     spy_out: list[float] = []
     unadj_out: list[float] = []
@@ -1222,6 +1500,9 @@ def build_cross_sectional_dataset_from_panel(
             )
             lmc_out.append(lmc_val)
             eq24_out.append(float(equal_rank_24_mat[r, col_i]))
+            stage1_bn_out.append(float(stage1_beta_neutral_mat[r, col_i]))
+            beta252_out.append(float(beta_252d_mat[r, col_i]))
+            ivol60_out.append(float(idio_vol_60d_mat[r, col_i]))
             fwd_out.append(fwd_ret)
             spy_out.append(spy_ret)
             unadj_out.append(float(unadjusted_close[r, col_i]))
@@ -1247,6 +1528,9 @@ def build_cross_sectional_dataset_from_panel(
         base_feature_names=BASE_CROSS_SECTIONAL_FEATURE_NAMES,
         sec_feature_names=SEC_CROSS_SECTIONAL_FEATURE_NAMES,
         sessions_calendar=session_isos,
+        stage1_beta_neutral=np.asarray(stage1_bn_out, dtype=np.float64),
+        beta_252d=np.asarray(beta252_out, dtype=np.float64),
+        idio_vol_60d=np.asarray(ivol60_out, dtype=np.float64),
     )
 
     audit = {
@@ -1257,6 +1541,8 @@ def build_cross_sectional_dataset_from_panel(
         "first_sampled_decision_date": session_isos[int(sample_rows[0])],
         "last_sampled_decision_date": session_isos[int(sample_rows[-1])],
         "adv_basis": adv_basis,
+        "min_realized_vol_20d": min_realized_vol_20d,
+        "excluded_pinned_low_vol": excluded_pinned_low_vol,
         "sp500_eligible_issuer_sessions": sp500_row_count,
         "midcap_liquid_2b_eligible_issuer_sessions": midcap_2b_row_count,
         "midcap_liquid_5b_eligible_issuer_sessions": midcap_5b_row_count,
@@ -1547,6 +1833,114 @@ def run_cross_sectional_ablation(
         iss_hb_lbl,
         hb_est,
         x_full_pooled,
+    )
+
+    # 5-7. Factor-neutral Two-Stage Residual Architecture ([sector, beta_252d, idio_vol_60d]-neutralized).
+    beta_vec = (
+        dataset.beta_252d
+        if dataset.beta_252d is not None
+        else np.full(dataset.n_rows, np.nan, dtype=np.float64)
+    )
+    ivol_vec = (
+        dataset.idio_vol_60d
+        if dataset.idio_vol_60d is not None
+        else np.full(dataset.n_rows, np.nan, dtype=np.float64)
+    )
+    if dataset.stage1_beta_neutral is not None:
+        stage1_bn = dataset.stage1_beta_neutral.astype(np.float64)
+    else:
+        stage1_bn = compute_factor_neutral_rank_target(
+            dataset.equal_rank_24,
+            dataset.decision_dates,
+            dataset.cohorts,
+            dataset.sectors,
+            beta_vec,
+            ivol_vec,
+        )
+
+    y_bn_rank = compute_factor_neutral_rank_target(
+        dataset.forward_returns,
+        dataset.decision_dates,
+        dataset.cohorts,
+        dataset.sectors,
+        beta_vec,
+        ivol_vec,
+    )
+
+    # 5. stage1_beta_neutral (zero-fit [sector, beta_252d, idio_vol_60d]-neutralized equal_rank_24)
+    s1_names: tuple[str, ...] = ("stage1_beta_neutral",)
+    s1_mat = stage1_bn.reshape(-1, 1)
+    s1_sha = compute_feature_contract_sha256(s1_names, cohort_vocabulary=None)
+    outcomes["stage1_beta_neutral"] = _package(
+        "stage1_beta_neutral",
+        s1_names,
+        None,
+        s1_sha,
+        stage1_bn.copy(),
+        stage1_bn.copy(),
+        tb_fold_labels.copy(),
+        iss_fold_labels.copy(),
+        ZeroFitBaselineEstimator(feature_names=s1_names, random_state=random_state),
+        s1_mat,
+    )
+
+    # 6. stage2_bn_sec_ridge (stage1_beta_neutral + Ridge(alpha=200.0) on causal SEC columns only)
+    s2_names = ("stage1_beta_neutral", *dataset.sec_feature_names)
+    x_s2 = np.column_stack([stage1_bn, dataset.sec_features])
+    s2_sha = compute_feature_contract_sha256(s2_names, cohort_vocabulary=None)
+
+    def _s2_ridge_factory() -> _FitPredictEstimator:
+        return Stage2ResidualEstimator(
+            residual_estimator=_make_ridge_pipeline(alpha=STAGE2_RIDGE_ALPHA),
+            stage1_feature_index=0,
+            feature_names=s2_names,
+        )
+
+    tb_s2r, tb_s2r_lbl, s2r_est = _fit_predict_folds(x_s2, y_bn_rank, tb_folds, _s2_ridge_factory)
+    iss_s2r, iss_s2r_lbl, _ = _fit_predict_folds(x_s2, y_bn_rank, issuer_folds, _s2_ridge_factory)
+    outcomes["stage2_bn_sec_ridge"] = _package(
+        "stage2_bn_sec_ridge",
+        s2_names,
+        None,
+        s2_sha,
+        tb_s2r,
+        iss_s2r,
+        tb_s2r_lbl,
+        iss_s2r_lbl,
+        s2r_est,
+        x_s2,
+    )
+
+    # 7. stage2_bn_sec_hgbr (stage1_beta_neutral + shallow regularized HGBR on causal SEC columns only)
+    s2_hgbr_min_leaf = min(120, max(5, (hgbr_min_samples_leaf * 3) // 2))
+
+    def _s2_hgbr_factory() -> _FitPredictEstimator:
+        return Stage2ResidualEstimator(
+            residual_estimator=NanSafeHistGradientBoostingRegressor(
+                max_depth=2,
+                learning_rate=0.03,
+                max_iter=80,
+                min_samples_leaf=s2_hgbr_min_leaf,
+                l2_regularization=20.0,
+                random_state=random_state,
+            ),
+            stage1_feature_index=0,
+            feature_names=s2_names,
+        )
+
+    tb_s2h, tb_s2h_lbl, s2h_est = _fit_predict_folds(x_s2, y_bn_rank, tb_folds, _s2_hgbr_factory)
+    iss_s2h, iss_s2h_lbl, _ = _fit_predict_folds(x_s2, y_bn_rank, issuer_folds, _s2_hgbr_factory)
+    outcomes["stage2_bn_sec_hgbr"] = _package(
+        "stage2_bn_sec_hgbr",
+        s2_names,
+        None,
+        s2_sha,
+        tb_s2h,
+        iss_s2h,
+        tb_s2h_lbl,
+        iss_s2h_lbl,
+        s2h_est,
+        x_s2,
     )
 
     return outcomes
@@ -2197,6 +2591,94 @@ def run_earnings_ablation(
         pooled_sha,
     )
 
+    # 4. sp500_day1_sue_quality_gated (causal quality gate + zero-fit equal-rank Day-1/SUE composite)
+    dil_col = sp500_sub.day1_sec_feature_names.index("dilutive_offering_flag_60d")
+    dist_col = sp500_sub.day1_sec_feature_names.index("accounting_distress_flag_60d")
+    quality_ok = (sp500_sub.day1_sec_features[:, dil_col] != 1.0) & (
+        sp500_sub.day1_sec_features[:, dist_col] != 1.0
+    )
+
+    sp500_all_mat = np.concatenate([sp500_sub.gap_features, sp500_sub.day1_sec_features], axis=1)
+    sp500_all_names = (*sp500_sub.gap_feature_names, *sp500_sub.day1_sec_feature_names)
+    comp_col_indices = [sp500_all_names.index(fname) for fname in EARNINGS_DAY1_SUE_COMPOSITE_FEATURES]
+    comp_raw = sp500_all_mat[:, comp_col_indices].astype(np.float64)
+
+    # Strictly per-decision-date centered ranks among quality-gated S&P 500 episodes (zero lookahead).
+    comp_ranked = np.full(comp_raw.shape, np.nan, dtype=np.float64)
+    date_groups: dict[str, list[int]] = {}
+    for row_i, d_iso in enumerate(sp500_sub.decision_dates):
+        if bool(quality_ok[row_i]):
+            date_groups.setdefault(d_iso, []).append(row_i)
+    for row_indices in date_groups.values():
+        idx_arr = np.asarray(row_indices, dtype=np.int64)
+        for col_j in range(comp_raw.shape[1]):
+            col_vals = comp_raw[idx_arr, col_j]
+            fin = np.isfinite(col_vals)
+            if int(fin.sum()) >= 2:
+                comp_ranked[idx_arr[fin], col_j] = _centered_rank_1d_finite(col_vals[fin])
+            elif int(fin.sum()) == 1:
+                comp_ranked[idx_arr[fin], col_j] = 0.0
+
+    q_est = ZeroFitBaselineEstimator(
+        feature_names=EARNINGS_DAY1_SUE_COMPOSITE_FEATURES,
+        random_state=MODEL_RANDOM_STATE,
+    )
+    q_scores = q_est.predict(comp_ranked)
+    q_tb_folds = generate_purged_time_block_splits(
+        sp500_sub.entry_dates,
+        sp500_sub.exit_dates,
+        n_splits=n_splits,
+        embargo_sessions=embargo_sessions,
+        sessions_calendar=sp500_sub.sessions_calendar,
+    )
+    q_iss_folds = generate_issuer_group_splits(sp500_sub.security_ids, n_splits=n_splits)
+    q_tb_lbls = np.full(sp500_sub.n_rows, -1, dtype=np.int64)
+    for q_tb_f in q_tb_folds:
+        q_tb_lbls[q_tb_f.val_indices] = int(q_tb_f.fold_index)
+    q_iss_lbls = np.full(sp500_sub.n_rows, -1, dtype=np.int64)
+    for q_iss_f in q_iss_folds:
+        q_iss_lbls[q_iss_f.val_indices] = int(q_iss_f.fold_index)
+
+    q_tb_rep = evaluate_cv_predictions(
+        decision_dates=sp500_sub.decision_dates,
+        cohort_ids=sp500_sub.cohorts,
+        issuer_ids=sp500_sub.security_ids,
+        predictions=q_scores,
+        forward_returns=sp500_sub.forward_returns,
+        spy_returns=sp500_sub.spy_returns,
+        top_k=top_k,
+        min_stocks_per_date=min_stocks_per_date,
+        newey_west_lag=newey_west_lag,
+        fold_labels=q_tb_lbls.tolist(),
+    )
+    q_iss_rep = evaluate_cv_predictions(
+        decision_dates=sp500_sub.decision_dates,
+        cohort_ids=sp500_sub.cohorts,
+        issuer_ids=sp500_sub.security_ids,
+        predictions=q_scores,
+        forward_returns=sp500_sub.forward_returns,
+        spy_returns=sp500_sub.spy_returns,
+        top_k=top_k,
+        min_stocks_per_date=min_stocks_per_date,
+        newey_west_lag=newey_west_lag,
+        fold_labels=q_iss_lbls.tolist(),
+    )
+    q_sha = compute_feature_contract_sha256(EARNINGS_DAY1_SUE_COMPOSITE_FEATURES, cohort_vocabulary=None)
+    outcomes["sp500_day1_sue_quality_gated"] = ModelCVOutcome(
+        model_name="sp500_day1_sue_quality_gated",
+        feature_names=EARNINGS_DAY1_SUE_COMPOSITE_FEATURES,
+        cohort_vocabulary=None,
+        feature_contract_sha256=q_sha,
+        oos_time_block_scores=q_scores.copy(),
+        oos_unseen_issuer_scores=q_scores.copy(),
+        fold_time_block=q_tb_lbls,
+        fold_unseen_issuer=q_iss_lbls,
+        time_block_report=q_tb_rep,
+        unseen_issuer_report=q_iss_rep,
+        fitted_estimator=q_est,
+        feature_matrix=comp_ranked,
+    )
+
     # Transparent post-May-2024 extension & combined evaluation (clearly separated from development CV).
     extension_summary: dict[str, Any] = {"included": False}
     if extension_dataset is not None and extension_dataset.n_rows >= n_splits:
@@ -2301,6 +2783,7 @@ def run_audited_portfolio_simulation(
     config: SleeveConfig,
     cost_model: CostModel,
     settlements: Sequence[DocumentarySettlement] = (),
+    regime_park_dates: frozenset[str] = frozenset(),
     run_2x_cost_stress: bool = True,
     max_unresolved_audit_iterations: int = 50,
 ) -> PortfolioAuditOutcome:
@@ -2321,6 +2804,7 @@ def run_audited_portfolio_simulation(
             config=config,
             cost_model=cost_model,
             settlements=settlements,
+            regime_park_dates=regime_park_dates,
             run_2x_cost_stress=run_2x_cost_stress,
         )
         return PortfolioAuditOutcome(
@@ -2356,6 +2840,7 @@ def run_audited_portfolio_simulation(
                     cost_model=cost_model,
                     settlements=settlements,
                     excluded_security_ids=frozenset(excluded_unresolved),
+                    regime_park_dates=regime_park_dates,
                     run_2x_cost_stress=run_2x_cost_stress,
                 )
                 break
@@ -2447,6 +2932,7 @@ def portfolio_audit_to_dict(outcome: PortfolioAuditOutcome) -> dict[str, Any]:
             "max_single_name_weight": outcome.config.max_single_name_weight,
             "max_binary_biotech_weight": outcome.config.max_binary_biotech_weight,
             "overlapping_tranches": outcome.config.overlapping_tranches,
+            "hold_rank_buffer": outcome.config.hold_rank_buffer,
         },
         "cost_model": {
             "sp500_cost_bps": outcome.cost_model.sp500_cost_bps,
@@ -3229,6 +3715,54 @@ def _load_documentary_settlements(
     return tuple(deduped.values())
 
 
+def _load_vix_backwardation_dates(
+    path: Path,
+    *,
+    development_end: date,
+) -> tuple[frozenset[str], dict[str, Any]]:
+    """Load strictly causal ``VIX > VIX3M`` backwardation dates (``<= development_end``) from CBOE parquet."""
+    if not path.is_file():
+        return frozenset(), {
+            "available": False,
+            "path": path.as_posix(),
+            "sha256": None,
+            "total_rows_le_development_end": 0,
+            "backwardation_dates_count": 0,
+            "first_date": None,
+            "last_date": None,
+        }
+
+    dev_end_iso = development_end.isoformat()
+    df = cast(Any, pq).read_table(path, use_threads=False).to_pandas()
+    if df.empty or "session_date" not in df.columns or "vix" not in df.columns or "vix3m" not in df.columns:
+        return frozenset(), {
+            "available": False,
+            "path": path.as_posix(),
+            "sha256": file_sha256(path),
+            "total_rows_le_development_end": 0,
+            "backwardation_dates_count": 0,
+            "first_date": None,
+            "last_date": None,
+        }
+
+    df = df.copy()
+    df["session_date"] = df["session_date"].astype(str).str.slice(0, 10)
+    df = df.loc[df["session_date"] <= dev_end_iso]
+    vix = pd.to_numeric(df["vix"], errors="coerce")
+    vix3m = pd.to_numeric(df["vix3m"], errors="coerce")
+    mask = vix.notna() & vix3m.notna() & (vix > vix3m)
+    dates = frozenset(str(d) for d in df.loc[mask, "session_date"].tolist())
+    return dates, {
+        "available": True,
+        "path": path.as_posix(),
+        "sha256": file_sha256(path),
+        "total_rows_le_development_end": int(len(df)),
+        "backwardation_dates_count": len(dates),
+        "first_date": min(dates) if dates else None,
+        "last_date": max(dates) if dates else None,
+    }
+
+
 def _select_best_model_for_cohort(
     outcomes: Mapping[str, ModelCVOutcome],
     cohort_key: str,
@@ -3336,6 +3870,9 @@ def run_three_cohort_training(
         )
 
         # Stage 2: Build primary (21d) and secondary (10d) cross-sectional datasets & ablations.
+        # Share precomputed panel cache across 21d and 10d so company_facts, predictors, indicators,
+        # quality_slow, beta_252d, idio_vol_60d, and stage1_beta_neutral are computed strictly ONCE.
+        panel_cache: dict[str, Any] = {}
         cs_21_dataset, cs_21_audit = build_cross_sectional_dataset_from_panel(
             wider_data.panel,
             unadjusted_close=wider_data.unadjusted_close,
@@ -3347,6 +3884,7 @@ def run_three_cohort_training(
             ticker_lookup=ticker_lookup,
             horizon_sessions=PRIMARY_HORIZON_SESSIONS,
             decision_start=decision_start,
+            precomputed_panel_cache=panel_cache,
         )
         print(
             f"[three_cohort] Stage 2a built 21d dataset: {len(cs_21_dataset.decision_dates)} rows",
@@ -3377,7 +3915,10 @@ def run_three_cohort_training(
             ticker_lookup=ticker_lookup,
             horizon_sessions=SECONDARY_HORIZON_SESSIONS,
             decision_start=decision_start,
+            precomputed_panel_cache=panel_cache,
         )
+        panel_cache.clear()
+        gc.collect()
         print(
             f"[three_cohort] Stage 2b built 10d dataset: {len(cs_10_dataset.decision_dates)} rows",
             flush=True,
@@ -3397,10 +3938,29 @@ def run_three_cohort_training(
         print("[three_cohort] Stage 2b finished 10d CV ablation", flush=True)
 
         # Select primary 21d winner per cohort for funded portfolio evaluation & bundling.
-        model_order = ("hgbr_pooled_sec_content", "ridge_sec_content", "ridge_base", "equal_rank_24")
+        model_order = (
+            "stage2_bn_sec_ridge",
+            "stage2_bn_sec_hgbr",
+            "stage1_beta_neutral",
+            "hgbr_pooled_sec_content",
+            "ridge_sec_content",
+            "ridge_base",
+            "equal_rank_24",
+        )
         best_sp500 = _select_best_model_for_cohort(cs_21_outcomes, "sp500", model_order)
         best_midcap = _select_best_model_for_cohort(cs_21_outcomes, "midcap_liquid", model_order)
         best_pooled = cs_21_outcomes["hgbr_pooled_sec_content"]
+
+        # Load causal CBOE VIX/VIX3M backwardation dates (strictly <= development_end).
+        resolved_cboe_path = (
+            CBOE_VOL_INDICES_PATH if CBOE_VOL_INDICES_PATH.is_absolute() else project_root / CBOE_VOL_INDICES_PATH
+        )
+        vix_backwardation_dates, vix_regime_audit = _load_vix_backwardation_dates(
+            resolved_cboe_path,
+            development_end=development_end,
+        )
+        if vix_regime_audit.get("sha256") is not None:
+            input_hashes["cboe_vol_indices_sha256"] = str(vix_regime_audit["sha256"])
 
         # Slice trading sessions to decision_start..development_end for funded simulation.
         all_sessions = _session_iso_strings(wider_data.panel.sessions)
@@ -3590,6 +4150,137 @@ def run_three_cohort_training(
             run_2x_cost_stress=True,
         )
 
+        mid2b_candidates = _build_scheduled_positions_from_arrays(
+            entry_dates=cs_21_dataset.entry_dates,
+            exit_dates=cs_21_dataset.exit_dates,
+            security_ids=cs_21_dataset.security_ids,
+            tickers=cs_21_dataset.tickers,
+            cohorts=cs_21_dataset.cohorts,
+            scores=best_midcap.oos_time_block_scores,
+            binary_biotech=cs_21_dataset.binary_biotech,
+            entry_unadjusted_prices=cs_21_dataset.entry_unadjusted_prices,
+            row_mask=mid2b_mask,
+        )
+        sp500_candidates = _build_scheduled_positions_from_arrays(
+            entry_dates=cs_21_dataset.entry_dates,
+            exit_dates=cs_21_dataset.exit_dates,
+            security_ids=cs_21_dataset.security_ids,
+            tickers=cs_21_dataset.tickers,
+            cohorts=cs_21_dataset.cohorts,
+            scores=best_sp500.oos_time_block_scores,
+            binary_biotech=cs_21_dataset.binary_biotech,
+            entry_unadjusted_prices=cs_21_dataset.entry_unadjusted_prices,
+            row_mask=sp500_mask,
+        )
+
+        portfolios["buffered_midcap_liquid_2b"] = run_audited_portfolio_simulation(
+            label="buffered_midcap_liquid_2b",
+            description=(
+                f"Standalone mid-cap liquid ($2B floor) 21-session hysteresis-buffered sleeve "
+                f"({best_midcap.model_name}, hold_rank_buffer=50), excluding binary biotech."
+            ),
+            sessions=sim_sessions,
+            spy_close=sim_spy_close,
+            security_ids=wider_data.panel.security_ids,
+            close_prices=sim_close,
+            candidates=mid2b_candidates,
+            config=SleeveConfig(
+                initial_capital_usd=10_000.0,
+                idle_mode="spy",
+                core_spy_weight=0.0,
+                max_names=15,
+                max_single_name_weight=0.08,
+                max_binary_biotech_weight=0.0,
+                overlapping_tranches=1,
+                hold_rank_buffer=50,
+            ),
+            cost_model=cost_cs,
+            settlements=settlements,
+            run_2x_cost_stress=True,
+        )
+
+        portfolios["core_70_spy_30_midcap_buffered"] = run_audited_portfolio_simulation(
+            label="core_70_spy_30_midcap_buffered",
+            description=(
+                f"Core 70% SPY plus 30% mid-cap liquid ($2B) 21-session hysteresis-buffered sleeve "
+                f"({best_midcap.model_name}, hold_rank_buffer=50), excluding binary biotech."
+            ),
+            sessions=sim_sessions,
+            spy_close=sim_spy_close,
+            security_ids=wider_data.panel.security_ids,
+            close_prices=sim_close,
+            candidates=mid2b_candidates,
+            config=SleeveConfig(
+                initial_capital_usd=10_000.0,
+                idle_mode="spy",
+                core_spy_weight=0.70,
+                max_names=15,
+                max_single_name_weight=0.05,
+                max_binary_biotech_weight=0.0,
+                overlapping_tranches=1,
+                hold_rank_buffer=50,
+            ),
+            cost_model=cost_cs,
+            settlements=settlements,
+            run_2x_cost_stress=True,
+        )
+
+        portfolios["core_70_spy_30_midcap_buffered_vix_shield"] = run_audited_portfolio_simulation(
+            label="core_70_spy_30_midcap_buffered_vix_shield",
+            description=(
+                f"Core 70% SPY plus 30% mid-cap liquid ($2B) 21-session hysteresis-buffered sleeve "
+                f"({best_midcap.model_name}, hold_rank_buffer=50) with VIX > VIX3M regime shield "
+                "parking new sleeve entries in SPY during volatility backwardation."
+            ),
+            sessions=sim_sessions,
+            spy_close=sim_spy_close,
+            security_ids=wider_data.panel.security_ids,
+            close_prices=sim_close,
+            candidates=mid2b_candidates,
+            config=SleeveConfig(
+                initial_capital_usd=10_000.0,
+                idle_mode="spy",
+                core_spy_weight=0.70,
+                max_names=15,
+                max_single_name_weight=0.05,
+                max_binary_biotech_weight=0.0,
+                overlapping_tranches=1,
+                hold_rank_buffer=50,
+            ),
+            cost_model=cost_cs,
+            settlements=settlements,
+            regime_park_dates=vix_backwardation_dates,
+            run_2x_cost_stress=True,
+        )
+
+        portfolios["core_70_spy_30_sp500_buffered_vix_shield"] = run_audited_portfolio_simulation(
+            label="core_70_spy_30_sp500_buffered_vix_shield",
+            description=(
+                f"Core 70% SPY plus 30% S&P 500 21-session hysteresis-buffered sleeve "
+                f"({best_sp500.model_name}, hold_rank_buffer=50) with VIX > VIX3M regime shield "
+                "parking new sleeve entries in SPY during volatility backwardation."
+            ),
+            sessions=sim_sessions,
+            spy_close=sim_spy_close,
+            security_ids=wider_data.panel.security_ids,
+            close_prices=sim_close,
+            candidates=sp500_candidates,
+            config=SleeveConfig(
+                initial_capital_usd=10_000.0,
+                idle_mode="spy",
+                core_spy_weight=0.70,
+                max_names=15,
+                max_single_name_weight=0.05,
+                max_binary_biotech_weight=1.0,
+                overlapping_tranches=1,
+                hold_rank_buffer=50,
+            ),
+            cost_model=cost_cs,
+            settlements=settlements,
+            regime_park_dates=vix_backwardation_dates,
+            run_2x_cost_stress=True,
+        )
+
         guard("after cross-sectional funded portfolios")
         release_unused_process_memory()
 
@@ -3720,13 +4411,13 @@ def run_three_cohort_training(
                 cohort="sp500",
                 time_block_slice=best_sp500.time_block_report.get_slice("sp500"),
                 unseen_issuer_slice=best_sp500.unseen_issuer_report.get_slice("sp500"),
-                portfolio_audit=portfolios["standalone_sp500"],
+                portfolio_audit=portfolios["core_70_spy_30_sp500_buffered_vix_shield"],
             ),
             "midcap_liquid": evaluate_cohort_acceptance_gates(
                 cohort="midcap_liquid",
                 time_block_slice=best_midcap.time_block_report.get_slice("midcap_liquid"),
                 unseen_issuer_slice=best_midcap.unseen_issuer_report.get_slice("midcap_liquid"),
-                portfolio_audit=portfolios["core_70_spy_30_midcap_liquid"],
+                portfolio_audit=portfolios["core_70_spy_30_midcap_buffered_vix_shield"],
             ),
             "catalyst_earnings": evaluate_cohort_acceptance_gates(
                 cohort="catalyst_earnings",
@@ -3790,7 +4481,7 @@ def run_three_cohort_training(
                     "time_block_cv": best_sp500.time_block_report.get_slice("sp500").to_dict(),
                     "unseen_issuer_cv": best_sp500.unseen_issuer_report.get_slice("sp500").to_dict(),
                 },
-                portfolio_summary=portfolio_audit_to_dict(portfolios["standalone_sp500"]),
+                portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_sp500_buffered_vix_shield"]),
             ),
             "midcap_liquid": CohortBundlePayload(
                 cohort="midcap_liquid",
@@ -3829,7 +4520,7 @@ def run_three_cohort_training(
                         None if best_midcap.midcap_5b_time_block_slice is None else best_midcap.midcap_5b_time_block_slice.to_dict()
                     ),
                 },
-                portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_midcap_liquid"]),
+                portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_midcap_buffered_vix_shield"]),
             ),
             "catalyst_earnings": CohortBundlePayload(
                 cohort="catalyst_earnings",
@@ -3896,6 +4587,7 @@ def run_three_cohort_training(
             "cross_sectional_audit": cs_21_audit,
             "cross_sectional_10d_audit": cs_10_audit,
             "earnings_audit": earn_audit,
+            "vix_regime_audit": vix_regime_audit,
             "cross_sectional_ablation_21d": {
                 name: {
                     "feature_contract_sha256": out.feature_contract_sha256,
@@ -4029,12 +4721,14 @@ __all__ = [
     "OOS_PREDICTIONS_REQUIRED_COLUMNS",
     "PortfolioAuditOutcome",
     "SEC_CROSS_SECTIONAL_FEATURE_NAMES",
+    "Stage2ResidualEstimator",
     "THREE_COHORT_BUNDLE_SCHEMA",
     "THREE_COHORT_NAMES",
     "ZeroFitBaselineEstimator",
     "build_cross_sectional_dataset_from_panel",
     "build_earnings_dataset_from_sources",
     "compute_cross_sectional_rank_target",
+    "compute_factor_neutral_rank_target",
     "compute_feature_contract_sha256",
     "evaluate_cohort_acceptance_gates",
     "main",

@@ -964,3 +964,585 @@ def test_core_spy_idle_cash_trims_excess_spy_when_spy_drifts_above_target() -> N
     assert res.total_trades == 2  # initial SPY buy + Day-1 SPY trim
     assert res.daily_cash_weight[1] > 0.29
 
+
+# ---------------------------------------------------------------------------
+# 8. WP-Fix-1: Hysteresis turnover buffering & volatility regime shield
+# ---------------------------------------------------------------------------
+
+
+def test_hysteresis_exact_reconciliation_zero_fee_roll_and_incremental_trim_topup() -> None:
+    """Exact < 1e-12 NAV, fee, turnover, and P&L reconciliation for zero-fee roll, trim, and top-up."""
+    r_sp = 0.001
+    r_spy = 0.0002
+    cost_model = CostModel(sp500_cost_bps=10.0, midcap_cost_bps=25.0, spy_cost_bps=2.0)
+
+    # --- Part A: Unchanged-weight roll pays EXACTLY $0 transaction cost & $0 turnover ---
+    sessions = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    spy_close = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    security_ids = ["SEC_A", "SEC_B", "SEC_C"]
+    # Both A and B rise +20% on Day 1 so equal target == current_val -> $0 rebalance delta!
+    close_prices_a = np.array(
+        [
+            [50.0, 50.0, 50.0],
+            [60.0, 60.0, 50.0],
+            [66.0, 54.0, 50.0],
+        ],
+        dtype=np.float64,
+    )
+    candidates_a = [
+        # Day 0: A (rank 1), B (rank 2), C (rank 3) -> buys A and B
+        ScheduledPosition("2024-01-02", "2024-01-03", "SEC_A", "AAA", "sp500", 3.0),
+        ScheduledPosition("2024-01-02", "2024-01-03", "SEC_B", "BBB", "sp500", 2.0),
+        ScheduledPosition("2024-01-02", "2024-01-03", "SEC_C", "CCC", "sp500", 1.0),
+        # Day 1: C takes rank 1, but A (rank 2) & B (rank 3) are inside hold_rank_buffer=3 -> BOTH kept!
+        ScheduledPosition("2024-01-03", "2024-01-04", "SEC_C", "CCC", "sp500", 3.0),
+        ScheduledPosition("2024-01-03", "2024-01-04", "SEC_A", "AAA", "sp500", 2.0),
+        ScheduledPosition("2024-01-03", "2024-01-04", "SEC_B", "BBB", "sp500", 1.0),
+    ]
+    cfg_a = SleeveConfig(
+        initial_capital_usd=10_000.0,
+        idle_mode="cash",
+        core_spy_weight=0.0,
+        max_names=2,
+        max_single_name_weight=0.50,
+        overlapping_tranches=1,
+        hold_rank_buffer=3,
+    )
+    res_a = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices_a,
+        candidates=candidates_a,
+        config=cfg_a,
+        cost_model=cost_model,
+    )
+
+    # Hand derivation Part A:
+    # Day 0: buy A and B equally, scaled by cash / cash_needed so cash == 0.
+    buy_each_0 = 5_000.0 * (10_000.0 / (5_000.0 * (1.0 + r_sp) * 2.0))
+    sh_a = buy_each_0 / 50.0
+    sh_b = buy_each_0 / 50.0
+    nav_0 = buy_each_0 * 2.0
+    # Day 1: A & B both at $60 -> val_a == val_b == current_nav / 2 -> $0 trade, $0 fee!
+    nav_1 = sh_a * 60.0 + sh_b * 60.0
+    # Day 2: final exit of A @ $66 and B @ $54.
+    sell_a_2 = sh_a * 66.0
+    sell_b_2 = sh_b * 54.0
+    nav_2 = (sell_a_2 + sell_b_2) * (1.0 - r_sp)
+
+    np.testing.assert_allclose(
+        res_a.daily_nav_usd,
+        np.array([nav_0, nav_1, nav_2], dtype=np.float64),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert "SEC_C" not in res_a.issuer_pnl_usd
+    assert res_a.total_trades == 4  # 2 Day-0 buys + 0 Day-1 roll trades + 2 Day-2 exits
+    expected_cost_a = (buy_each_0 * 2.0 + sell_a_2 + sell_b_2) * r_sp
+    assert math.isclose(res_a.total_transaction_costs_usd, expected_cost_a, abs_tol=1e-12)
+    assert math.isclose(
+        res_a.total_turnover_notional_usd,
+        buy_each_0 * 2.0 + sell_a_2 + sell_b_2,
+        abs_tol=1e-12,
+    )
+    assert math.isclose(
+        sum(res_a.issuer_pnl_usd.values()),
+        res_a.daily_nav_usd[-1] - cfg_a.initial_capital_usd,
+        abs_tol=1e-12,
+    )
+
+    # --- Part B: Kept A trims overweight delta & kept B tops up underweight delta (< 1e-12) ---
+    close_prices_b = np.array(
+        [
+            [50.0, 50.0, 50.0],
+            [60.0, 40.0, 50.0],  # A +20% ($3,600), B -20% ($2,400) -> asymmetric rebalance!
+            [65.0, 45.0, 50.0],
+        ],
+        dtype=np.float64,
+    )
+    cfg_b = SleeveConfig(
+        initial_capital_usd=10_000.0,
+        idle_mode="spy",
+        core_spy_weight=0.40,  # 60% sleeve -> 30% each for 2 names
+        max_names=2,
+        max_single_name_weight=0.35,
+        overlapping_tranches=1,
+        hold_rank_buffer=3,
+    )
+    res_b = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices_b,
+        candidates=candidates_a,
+        config=cfg_b,
+        cost_model=cost_model,
+    )
+
+    # Hand derivation Part B:
+    # Day 0: buy $3,000 A (60 sh, fee $3) and $3,000 B (60 sh, fee $3); remaining $3,994 swept to SPY.
+    sh_a0 = 3_000.0 / 50.0
+    sh_b0 = 3_000.0 / 50.0
+    cash_after_0 = 10_000.0 - 6_000.0 * (1.0 + r_sp)  # 3,994.0
+    spy_buy_0 = cash_after_0 / (1.0 + r_spy)
+    spy_sh_0 = spy_buy_0 / 100.0
+    nav_b0 = 6_000.0 + spy_buy_0
+
+    # Day 1: A = 60*60 = 3,600, B = 60*40 = 2,400, SPY = spy_buy_0 -> pre_nav_1 = nav_b0!
+    # target_sleeve = 0.60 * nav_b0 -> target_each = 0.30 * nav_b0.
+    pre_nav_1 = 3_600.0 + 2_400.0 + spy_sh_0 * 100.0
+    target_1 = 0.30 * pre_nav_1  # ~2,997.96 < 3,600 (trim A) and > 2,400 (top-up B)
+    # Trim A first:
+    trim_a_notional = 3_600.0 - target_1
+    trim_a_shares = trim_a_notional / 60.0
+    trim_a_cost = trim_a_notional * r_sp
+    cash_after_trim = trim_a_notional - trim_a_cost
+    # Top-up B:
+    topup_b_notional = target_1 - 2_400.0
+    topup_b_cost = topup_b_notional * r_sp
+    cash_needed_b = topup_b_notional + topup_b_cost
+    # Note: trim_a_notional > topup_b_notional, so check whether SPY sell is needed or surplus sweeps to SPY!
+    if cash_needed_b > cash_after_trim:
+        spy_sell_1 = (cash_needed_b - cash_after_trim) / (1.0 - r_spy)
+        spy_sell_cost_1 = spy_sell_1 * r_spy
+        spy_sh_1 = spy_sh_0 - spy_sell_1 / 100.0
+        cash_end_1 = 0.0
+        spy_buy_1 = 0.0
+        spy_buy_cost_1 = 0.0
+    else:
+        spy_sell_1 = 0.0
+        spy_sell_cost_1 = 0.0
+        leftover_cash_1 = cash_after_trim - cash_needed_b
+        spy_buy_1 = leftover_cash_1 / (1.0 + r_spy)
+        spy_buy_cost_1 = spy_buy_1 * r_spy
+        spy_sh_1 = spy_sh_0 + spy_buy_1 / 100.0
+        cash_end_1 = 0.0
+    sh_a1 = sh_a0 - trim_a_shares
+    sh_b1 = sh_b0 + topup_b_notional / 40.0
+    nav_b1 = cash_end_1 + sh_a1 * 60.0 + sh_b1 * 40.0 + spy_sh_1 * 100.0
+
+    # Day 2: exit A @ $65, B @ $45, sweep net proceeds to SPY @ $100.
+    sell_a_b2 = sh_a1 * 65.0
+    sell_b_b2 = sh_b1 * 45.0
+    net_exits_2 = (sell_a_b2 + sell_b_b2) * (1.0 - r_sp)
+    spy_buy_2 = net_exits_2 / (1.0 + r_spy)
+    spy_sh_2 = spy_sh_1 + spy_buy_2 / 100.0
+    nav_b2 = spy_sh_2 * 100.0
+
+    expected_nav_b = np.array([nav_b0, nav_b1, nav_b2], dtype=np.float64)
+    np.testing.assert_allclose(res_b.daily_nav_usd, expected_nav_b, rtol=1e-12, atol=1e-12)
+
+    expected_costs_b = (
+        6_000.0 * r_sp
+        + spy_buy_0 * r_spy
+        + trim_a_cost
+        + topup_b_cost
+        + spy_sell_cost_1
+        + spy_buy_cost_1
+        + (sell_a_b2 + sell_b_b2) * r_sp
+        + spy_buy_2 * r_spy
+    )
+    assert math.isclose(res_b.total_transaction_costs_usd, expected_costs_b, abs_tol=1e-12)
+    # Exact realized P&L for A (proportional trimmed P&L + remaining lot exit P&L):
+    trim_frac = trim_a_shares / sh_a0
+    expected_pnl_a = (
+        (trim_a_notional - trim_a_cost - 3_000.0 * trim_frac - 3.0 * trim_frac)
+        + (sell_a_b2 * (1.0 - r_sp) - 3_000.0 * (1.0 - trim_frac) - 3.0 * (1.0 - trim_frac))
+    )
+    expected_pnl_b = sell_b_b2 * (1.0 - r_sp) - (3_000.0 + topup_b_notional) - (3.0 + topup_b_cost)
+    assert math.isclose(res_b.issuer_pnl_usd["SEC_A"], expected_pnl_a, abs_tol=1e-12)
+    assert math.isclose(res_b.issuer_pnl_usd["SEC_B"], expected_pnl_b, abs_tol=1e-12)
+
+    # Compare against unbuffered (hold_rank_buffer=None): hysteresis saves massive fees!
+    res_b_unbuf = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices_b,
+        candidates=candidates_a,
+        config=SleeveConfig(
+            initial_capital_usd=10_000.0,
+            idle_mode="spy",
+            core_spy_weight=0.40,
+            max_names=2,
+            max_single_name_weight=0.35,
+            overlapping_tranches=1,
+            hold_rank_buffer=None,
+        ),
+        cost_model=cost_model,
+    )
+    expected_turnover_b = (
+        6_000.0
+        + spy_buy_0
+        + trim_a_notional
+        + topup_b_notional
+        + spy_sell_1
+        + spy_buy_1
+        + sell_a_b2
+        + sell_b_b2
+        + spy_buy_2
+    )
+    assert math.isclose(res_b.total_turnover_notional_usd, expected_turnover_b, abs_tol=1e-12)
+    assert res_b.total_transaction_costs_usd < res_b_unbuf.total_transaction_costs_usd * 0.65
+    assert res_b.total_turnover_notional_usd < res_b_unbuf.total_turnover_notional_usd * 0.75
+
+
+def test_hysteresis_multi_period_turnover_and_cost_reduction() -> None:
+    """Across multiple rebalances with noisy ranks inside the buffer, hold_rank_buffer slashes turnover & fees."""
+    sessions = [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+        "2024-01-08",
+        "2024-01-09",
+        "2024-01-10",
+    ]
+    spy_close = np.full(len(sessions), 100.0, dtype=np.float64)
+    security_ids = ["S1", "S2", "S3", "S4", "S5"]
+    # Flat prices so any return difference comes purely from transaction-cost drag.
+    close_prices = np.full((len(sessions), len(security_ids)), 50.0, dtype=np.float64)
+
+    # Scores per rebalance date:
+    # Day 0: S1(5), S2(4), S3(3), S4(2), S5(1) -> picks S1, S2
+    # Day 1..4: S3/S4 swap top spots, but S1 & S2 stay inside top 4 (ranks 3 & 4) -> kept by buffer=4!
+    # Day 5: S2 drops to rank 5 (> buffer=4) -> liquidated and replaced by rank-1 S5; S1 (rank 3) still kept!
+    score_schedule = [
+        [5.0, 4.0, 3.0, 2.0, 1.0],
+        [2.0, 3.0, 5.0, 4.0, 1.0],
+        [3.0, 2.0, 4.0, 5.0, 1.0],
+        [2.5, 2.0, 5.0, 4.0, 1.0],
+        [2.0, 3.0, 4.0, 5.0, 1.0],
+        [3.0, 1.0, 4.0, 2.0, 5.0],
+    ]
+    candidates: list[ScheduledPosition] = []
+    for idx, scores in enumerate(score_schedule):
+        for sid, score in zip(security_ids, scores, strict=True):
+            candidates.append(
+                ScheduledPosition(
+                    entry_date=sessions[idx],
+                    exit_date=sessions[idx + 1],
+                    security_id=sid,
+                    ticker=sid,
+                    cohort="midcap_liquid",
+                    score=score,
+                )
+            )
+
+    cost_model = CostModel(sp500_cost_bps=10.0, midcap_cost_bps=25.0, spy_cost_bps=2.0)
+    unbuf_cfg = SleeveConfig(
+        initial_capital_usd=10_000.0,
+        idle_mode="cash",
+        core_spy_weight=0.0,
+        max_names=2,
+        max_single_name_weight=0.50,
+        overlapping_tranches=1,
+        hold_rank_buffer=None,
+    )
+    buf_cfg = SleeveConfig(
+        initial_capital_usd=10_000.0,
+        idle_mode="cash",
+        core_spy_weight=0.0,
+        max_names=2,
+        max_single_name_weight=0.50,
+        overlapping_tranches=1,
+        hold_rank_buffer=4,
+    )
+
+    res_unbuf = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices,
+        candidates=candidates,
+        config=unbuf_cfg,
+        cost_model=cost_model,
+    )
+    res_buf = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices,
+        candidates=candidates,
+        config=buf_cfg,
+        cost_model=cost_model,
+    )
+
+    # Buffered only traded S1, S2, and S5 (never churned into S3 or S4!).
+    assert set(res_buf.issuer_pnl_usd.keys()) == {"S1", "S2", "S5"}
+    # Unbuffered churned every single rebalance (~6x the trades and ~4x the turnover/costs).
+    assert res_buf.total_turnover_notional_usd < res_unbuf.total_turnover_notional_usd * 0.30
+    assert res_buf.total_transaction_costs_usd < res_unbuf.total_transaction_costs_usd * 0.30
+    assert res_buf.total_trades < res_unbuf.total_trades * 0.35
+    assert res_buf.daily_nav_usd[-1] > res_unbuf.daily_nav_usd[-1]
+    assert math.isclose(
+        sum(res_buf.issuer_pnl_usd.values()),
+        res_buf.daily_nav_usd[-1] - buf_cfg.initial_capital_usd,
+        abs_tol=1e-12,
+    )
+
+
+def test_regime_park_dates_liquidates_skips_entry_sweeps_spy_and_reenters() -> None:
+    """On regime_park_dates, due lots exit (never rolled), entries are skipped, cash sweeps to SPY, then re-enters."""
+    sessions = [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+        "2024-01-08",
+    ]
+    # SPY rises +5% during the parked backwardation days while stocks crash -30%!
+    spy_close = np.array([100.0, 100.0, 105.0, 105.0, 105.0], dtype=np.float64)
+    security_ids = ["SEC_A", "SEC_B"]
+    close_prices = np.array(
+        [
+            [50.0, 50.0],  # Day 0 (normal): enter A & B
+            [55.0, 55.0],  # Day 1 (PARKED): exit A & B, do NOT roll/re-enter, sweep into SPY
+            [38.5, 38.5],  # Day 2 (PARKED): stocks crash -30%, portfolio safely in 100% SPY (+5%)!
+            [40.0, 40.0],  # Day 3 (normal): sell SPY, re-enter A & B
+            [44.0, 44.0],  # Day 4 (normal): exit A & B (+10%)
+        ],
+        dtype=np.float64,
+    )
+    candidates = [
+        ScheduledPosition("2024-01-02", "2024-01-03", "SEC_A", "AAA", "sp500", 2.0),
+        ScheduledPosition("2024-01-02", "2024-01-03", "SEC_B", "BBB", "sp500", 1.0),
+        # Day 1 parked: even with hold_rank_buffer=2, must NOT roll forward or buy!
+        ScheduledPosition("2024-01-03", "2024-01-04", "SEC_A", "AAA", "sp500", 2.0),
+        ScheduledPosition("2024-01-03", "2024-01-04", "SEC_B", "BBB", "sp500", 1.0),
+        # Day 2 parked: must stay parked in SPY!
+        ScheduledPosition("2024-01-04", "2024-01-05", "SEC_A", "AAA", "sp500", 2.0),
+        ScheduledPosition("2024-01-04", "2024-01-05", "SEC_B", "BBB", "sp500", 1.0),
+        # Day 3 unparked: must re-enter A & B!
+        ScheduledPosition("2024-01-05", "2024-01-08", "SEC_A", "AAA", "sp500", 2.0),
+        ScheduledPosition("2024-01-05", "2024-01-08", "SEC_B", "BBB", "sp500", 1.0),
+    ]
+    park_dates = frozenset({"2024-01-03", "2024-01-04"})
+    cost_model = CostModel(sp500_cost_bps=10.0, spy_cost_bps=2.0)
+    r_sp = 0.001
+    r_spy = 0.0002
+
+    for hold_buf in (None, 2):
+        cfg_spy = SleeveConfig(
+            initial_capital_usd=10_000.0,
+            idle_mode="spy",
+            core_spy_weight=0.0,
+            max_names=2,
+            max_single_name_weight=0.50,
+            overlapping_tranches=1,
+            hold_rank_buffer=hold_buf,
+        )
+        res = simulate_funded_portfolio(
+            sessions=sessions,
+            spy_close=spy_close,
+            security_ids=security_ids,
+            close_prices=close_prices,
+            candidates=candidates,
+            config=cfg_spy,
+            cost_model=cost_model,
+            regime_park_dates=park_dates,
+        )
+
+        # Exact hand derivation:
+        # Day 0: buy A & B equally at $50 (scaled so cash == 0).
+        buy_0_each = 5_000.0 / (1.0 + r_sp)
+        sh_0_each = buy_0_each / 50.0
+        nav_0 = buy_0_each * 2.0
+
+        # Day 1 (PARKED): liquidate A & B at $55, sweep all net proceeds into SPY @ $100.
+        net_exit_1 = (sh_0_each * 55.0 * 2.0) * (1.0 - r_sp)
+        spy_buy_1 = net_exit_1 / (1.0 + r_spy)
+        spy_sh_1 = spy_buy_1 / 100.0
+        nav_1 = spy_sh_1 * 100.0
+
+        # Day 2 (PARKED): 100% SPY @ $105 -> completely insulated from -30% stock crash!
+        nav_2 = spy_sh_1 * 105.0
+
+        # Day 3 (unparked): sell all SPY @ $105, re-enter A & B equally @ $40 (no hidden margin).
+        net_spy_3 = (spy_sh_1 * 105.0) * (1.0 - r_spy)
+        buy_3_each = (net_spy_3 / 2.0) / (1.0 + r_sp)
+        sh_3_each = buy_3_each / 40.0
+        nav_3 = buy_3_each * 2.0
+
+        # Day 4: exit A & B @ $44, sweep into SPY @ $105.
+        net_exit_4 = (sh_3_each * 44.0 * 2.0) * (1.0 - r_sp)
+        nav_4 = net_exit_4 / (1.0 + r_spy)
+
+        np.testing.assert_allclose(
+            res.daily_nav_usd,
+            np.array([nav_0, nav_1, nav_2, nav_3, nav_4], dtype=np.float64),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+        # Parked days are 0% stock, 100% SPY; active days are 100% stock, 0% SPY.
+        assert math.isclose(res.daily_stock_weight[0], 1.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_stock_weight[1], 0.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_spy_weight[1], 1.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_stock_weight[2], 0.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_spy_weight[2], 1.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_stock_weight[3], 1.0, abs_tol=1e-12)
+        assert math.isclose(res.daily_spy_weight[3], 0.0, abs_tol=1e-12)
+
+    # Verify idle_mode="cash" keeps parked proceeds in cash (0% SPY, 0% stock).
+    cfg_cash = SleeveConfig(
+        initial_capital_usd=10_000.0,
+        idle_mode="cash",
+        core_spy_weight=0.0,
+        max_names=2,
+        max_single_name_weight=0.50,
+        overlapping_tranches=1,
+        hold_rank_buffer=2,
+    )
+    res_cash = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices,
+        candidates=candidates,
+        config=cfg_cash,
+        cost_model=cost_model,
+        regime_park_dates=park_dates,
+    )
+    assert math.isclose(res_cash.daily_cash_weight[1], 1.0, abs_tol=1e-12)
+    assert math.isclose(res_cash.daily_cash_weight[2], 1.0, abs_tol=1e-12)
+    assert math.isclose(res_cash.daily_stock_weight[3], 1.0, abs_tol=1e-12)
+
+    # Verify simulate_with_concentration_sensitivity forwards regime_park_dates to all 4 runs.
+    sens = simulate_with_concentration_sensitivity(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=security_ids,
+        close_prices=close_prices,
+        candidates=candidates,
+        config=SleeveConfig(
+            initial_capital_usd=10_000.0,
+            idle_mode="spy",
+            core_spy_weight=0.0,
+            max_names=2,
+            max_single_name_weight=0.50,
+            overlapping_tranches=1,
+            hold_rank_buffer=2,
+        ),
+        cost_model=cost_model,
+        regime_park_dates=park_dates,
+        run_2x_cost_stress=True,
+    )
+    assert sens.cost_stress_2x is not None
+    for sub in (sens.base, sens.ex_top_1, sens.ex_top_3, sens.cost_stress_2x):
+        assert math.isclose(sub.daily_stock_weight[1], 0.0, abs_tol=1e-12)
+        assert math.isclose(sub.daily_spy_weight[1], 1.0, abs_tol=1e-12)
+        assert math.isclose(sub.daily_stock_weight[2], 0.0, abs_tol=1e-12)
+        assert math.isclose(sub.daily_spy_weight[2], 1.0, abs_tol=1e-12)
+
+
+def test_hysteresis_and_regime_park_validation_errors() -> None:
+    """Reject hold_rank_buffer < max_names, bool buffer, overlapping_tranches > 1, and bad regime_park_dates."""
+    with pytest.raises(ValueError, match="hold_rank_buffer"):
+        SleeveConfig(max_names=5, hold_rank_buffer=4)
+    with pytest.raises(ValueError, match="hold_rank_buffer"):
+        SleeveConfig(max_names=1, hold_rank_buffer=True)
+    with pytest.raises(ValueError, match="overlapping_tranches"):
+        SleeveConfig(max_names=5, overlapping_tranches=2, hold_rank_buffer=5)
+
+    cfg = SleeveConfig(max_names=2, hold_rank_buffer=3)
+    for bad_date in ("2024-13-45", "2024/01/02", "bad-date"):
+        with pytest.raises(ValueError, match="regime_park_dates"):
+            simulate_funded_portfolio(
+                sessions=["2024-01-02", "2024-01-03"],
+                spy_close=np.array([100.0, 101.0]),
+                security_ids=["A"],
+                close_prices=np.array([[10.0], [11.0]]),
+                candidates=[],
+                config=cfg,
+                regime_park_dates=frozenset({bad_date}),
+            )
+    with pytest.raises(ValueError, match="regime_park_dates"):
+        simulate_with_concentration_sensitivity(
+            sessions=["2024-01-02", "2024-01-03"],
+            spy_close=np.array([100.0, 101.0]),
+            security_ids=["A"],
+            close_prices=np.array([[10.0], [11.0]]),
+            candidates=[],
+            config=cfg,
+            regime_park_dates=frozenset({"2024-02-30"}),
+        )
+
+
+def test_hysteresis_fail_closed_unresolved_exit_and_biotech_cap() -> None:
+    """Hysteresis still fails closed on missing non-kept exit price and enforces binary_biotech cap on kept lots."""
+    sessions = ["2024-01-02", "2024-01-03", "2024-01-04"]
+    spy_close = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+    security_ids = ["DELIST", "KEEP_OK"]
+    close_prices = np.array(
+        [
+            [50.0, 50.0],
+            [np.nan, 55.0],  # DELIST missing price on rebalance date -> cannot keep or exit!
+            [np.nan, 60.0],
+        ],
+        dtype=np.float64,
+    )
+    candidates = [
+        ScheduledPosition("2024-01-02", "2024-01-03", "DELIST", "DLST", "sp500", 2.0),
+        ScheduledPosition("2024-01-02", "2024-01-03", "KEEP_OK", "KOK", "sp500", 1.0),
+        ScheduledPosition("2024-01-03", "2024-01-04", "DELIST", "DLST", "sp500", 2.0),
+        ScheduledPosition("2024-01-03", "2024-01-04", "KEEP_OK", "KOK", "sp500", 1.0),
+    ]
+    with pytest.raises(UnresolvedExitError) as exc_info:
+        simulate_funded_portfolio(
+            sessions=sessions,
+            spy_close=spy_close,
+            security_ids=security_ids,
+            close_prices=close_prices,
+            candidates=candidates,
+            config=SleeveConfig(
+                initial_capital_usd=10_000.0,
+                idle_mode="cash",
+                max_names=2,
+                max_single_name_weight=0.50,
+                hold_rank_buffer=2,
+            ),
+        )
+    assert exc_info.value.security_id == "DELIST"
+
+    # Biotech cap on kept lot: BIO_1 doubles (+100%) on Day 1 -> trimmed back down to 10% cap!
+    bio_prices = np.array(
+        [
+            [10.0, 50.0],
+            [20.0, 50.0],
+            [20.0, 50.0],
+        ],
+        dtype=np.float64,
+    )
+    bio_cands = [
+        ScheduledPosition("2024-01-02", "2024-01-03", "BIO_1", "BIO", "midcap_liquid", 2.0, binary_biotech=True),
+        ScheduledPosition("2024-01-02", "2024-01-03", "IND_1", "IND", "sp500", 1.0, binary_biotech=False),
+        ScheduledPosition("2024-01-03", "2024-01-04", "BIO_1", "BIO", "midcap_liquid", 2.0, binary_biotech=True),
+        ScheduledPosition("2024-01-03", "2024-01-04", "IND_1", "IND", "sp500", 1.0, binary_biotech=False),
+    ]
+    zero_cost = CostModel(sp500_cost_bps=0.0, midcap_cost_bps=0.0, spy_cost_bps=0.0)
+    bio_res = simulate_funded_portfolio(
+        sessions=sessions,
+        spy_close=spy_close,
+        security_ids=["BIO_1", "IND_1"],
+        close_prices=bio_prices,
+        candidates=bio_cands,
+        config=SleeveConfig(
+            initial_capital_usd=10_000.0,
+            idle_mode="cash",
+            core_spy_weight=0.0,
+            max_names=2,
+            max_single_name_weight=0.40,
+            max_binary_biotech_weight=0.10,
+            hold_rank_buffer=2,
+        ),
+        cost_model=zero_cost,
+    )
+    # Day 0: BIO_1 = $1,000 (10%), IND_1 = $4,000 (40%), cash = $5,000.
+    # Day 1: BIO_1 doubles to $2,000 -> NAV = $11,000 -> BIO_1 cap = 10% of $11,000 = $1,100 (trimmed $900),
+    # IND_1 cap = 40% of $11,000 = $4,400 (topped up $400). Total stock weight = 50%!
+    assert math.isclose(bio_res.daily_nav_usd[1], 11_000.0, abs_tol=1e-12)
+    assert math.isclose(bio_res.daily_stock_weight[1], 0.50, abs_tol=1e-12)
+    assert math.isclose(bio_res.issuer_pnl_usd["BIO_1"], 1_000.0, abs_tol=1e-12)
+    assert math.isclose(bio_res.issuer_pnl_usd["IND_1"], 0.0, abs_tol=1e-12)
+

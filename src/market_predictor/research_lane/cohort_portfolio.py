@@ -142,6 +142,7 @@ class SleeveConfig:
     max_single_name_weight: float = 0.10
     max_binary_biotech_weight: float = 0.0
     overlapping_tranches: int = 1
+    hold_rank_buffer: int | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.initial_capital_usd) or self.initial_capital_usd <= 0.0:
@@ -174,6 +175,21 @@ class SleeveConfig:
             raise ValueError(
                 f"overlapping_tranches must be an integer >= 1, got {self.overlapping_tranches!r}"
             )
+        if self.hold_rank_buffer is not None:
+            if (
+                isinstance(self.hold_rank_buffer, bool)
+                or not isinstance(self.hold_rank_buffer, int)
+                or self.hold_rank_buffer < self.max_names
+            ):
+                raise ValueError(
+                    f"hold_rank_buffer must be an integer >= max_names ({self.max_names}), "
+                    f"got {self.hold_rank_buffer!r}"
+                )
+            if self.overlapping_tranches != 1:
+                raise ValueError(
+                    "hold_rank_buffer requires overlapping_tranches == 1, "
+                    f"got overlapping_tranches={self.overlapping_tranches!r}"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,9 +301,11 @@ class _OpenLot:
     shares: float
     entry_notional_usd: float
     entry_cost_usd: float
+    settlement_basis_notional_usd: float
     entry_unadjusted_price_usd: float | None
     binary_biotech: bool
     last_valid_price: float
+    score: float = 0.0
     mark_is_stale: bool = False
 
 
@@ -461,6 +479,7 @@ def simulate_funded_portfolio(
     cost_model: CostModel = DEFAULT_COST_MODEL,
     settlements: Sequence[DocumentarySettlement] = (),
     excluded_security_ids: frozenset[str] = frozenset(),
+    regime_park_dates: frozenset[str] = frozenset(),
 ) -> PortfolioSimulationResult:
     """Run exact daily-close cash-and-shares simulation for a standalone or Core-SPY sleeve."""
     (
@@ -478,6 +497,8 @@ def simulate_funded_portfolio(
         candidates=candidates,
         settlements=settlements,
     )
+    for park_date in sorted(regime_park_dates):
+        _validate_iso_date(park_date, "regime_park_dates")
 
     n_sessions = len(session_tuple)
     spy_rate = cost_model.one_way_rate("spy")
@@ -500,6 +521,12 @@ def simulate_funded_portfolio(
 
     for t_idx, session in enumerate(session_tuple):
         spy_px = float(spy_arr[t_idx])
+        is_parked = session in regime_park_dates
+        day_candidates = candidates_by_entry.get(session)
+        hold_buffer = config.hold_rank_buffer
+        use_hysteresis_rebalance = (
+            hold_buffer is not None and not is_parked and bool(day_candidates)
+        )
 
         # ------------------------------------------------------------------
         # Step 1: Process exits & verified documentary settlements
@@ -513,6 +540,7 @@ def simulate_funded_portfolio(
         settled_lots = still_settled
 
         remaining_open: list[_OpenLot] = []
+        due_lots: list[_OpenLot] = []
         for lot in open_lots:
             window_settlements = [
                 rec
@@ -558,7 +586,7 @@ def simulate_funded_portfolio(
                             ),
                         )
                     settlement_ratio = rec.cash_per_share_usd / lot.entry_unadjusted_price_usd
-                    proceeds = lot.entry_notional_usd * settlement_ratio
+                    proceeds = lot.settlement_basis_notional_usd * settlement_ratio
 
                 lot_pnl = proceeds - lot.entry_notional_usd - lot.entry_cost_usd
                 realized_pnl_by_sid[lot.security_id] = (
@@ -584,6 +612,9 @@ def simulate_funded_portfolio(
 
             px = float(close_arr[t_idx, lot.col_idx])
             if session >= lot.exit_date:
+                if use_hysteresis_rebalance:
+                    due_lots.append(lot)
+                    continue
                 if not _is_valid_price(px):
                     raise UnresolvedExitError(
                         lot.security_id,
@@ -618,150 +649,333 @@ def simulate_funded_portfolio(
                 lot.mark_is_stale = True
             remaining_open.append(lot)
 
-        open_lots = remaining_open
+        if use_hysteresis_rebalance and hold_buffer is not None and day_candidates is not None:
+            # ------------------------------------------------------------------
+            # Hysteresis Rebalance (overlapping_tranches == 1, hold_rank_buffer):
+            # Keep & roll due lots ranked inside 1..hold_rank_buffer without
+            # selling and rebuying full notional; trade ONLY incremental deltas.
+            # ------------------------------------------------------------------
+            eligible_hyst: list[tuple[ScheduledPosition, int, float]] = []
+            for cand in day_candidates:
+                if cand.security_id in excluded_security_ids:
+                    continue
+                if cand.binary_biotech and config.max_binary_biotech_weight == 0.0:
+                    continue
+                col_idx = sec_to_col[cand.security_id]
+                close_px = float(close_arr[t_idx, col_idx])
+                if not _is_valid_price(close_px):
+                    continue
+                eligible_hyst.append((cand, col_idx, close_px))
 
-        # ------------------------------------------------------------------
-        # Step 2: Mark current portfolio equity (pre-entry)
-        # ------------------------------------------------------------------
-        locked_cash = sum(s_lot.proceeds_usd for s_lot in settled_lots)
-        current_open_stock_value = sum(
-            lot.shares * lot.last_valid_price for lot in open_lots
-        )
-        current_spy_value = spy_shares * spy_px
-        current_nav = cash + locked_cash + current_spy_value + current_open_stock_value
+            eligible_hyst.sort(key=lambda item: (-item[0].score, item[0].security_id))
 
-        # ------------------------------------------------------------------
-        # Step 3: Process new entries scheduled for entry_date == session
-        # ------------------------------------------------------------------
-        day_candidates = candidates_by_entry.get(session)
-        if day_candidates and current_nav > _ZERO_TOL:
-            max_sleeve_dollars = current_nav * (1.0 - config.core_spy_weight)
-            available_sleeve_capacity = max(
-                0.0,
-                max_sleeve_dollars - current_open_stock_value - locked_cash,
-            )
-            tranche_budget = min(
-                max_sleeve_dollars / float(config.overlapping_tranches),
-                available_sleeve_capacity,
-            )
+            due_by_sid: dict[str, list[_OpenLot]] = {}
+            for lot in due_lots:
+                due_by_sid.setdefault(lot.security_id, []).append(lot)
 
-            if tranche_budget > _ZERO_TOL:
-                existing_name_value: dict[str, float] = {}
-                existing_biotech_value = 0.0
-                for lot in open_lots:
-                    lot_val = lot.shares * lot.last_valid_price
-                    existing_name_value[lot.security_id] = (
-                        existing_name_value.get(lot.security_id, 0.0) + lot_val
+            non_due_lots = remaining_open
+            active_sids: set[str] = {lot.security_id for lot in non_due_lots}
+            kept_items: list[tuple[ScheduledPosition, int, float, list[_OpenLot]]] = []
+            kept_sids: set[str] = set()
+            for cand, col_idx, close_px in eligible_hyst[:hold_buffer]:
+                sid = cand.security_id
+                if sid not in due_by_sid:
+                    continue
+                if sid not in active_sids and len(active_sids) >= config.max_names:
+                    continue
+                active_sids.add(sid)
+                kept_sids.add(sid)
+                kept_items.append((cand, col_idx, close_px, due_by_sid[sid]))
+
+            new_items: list[tuple[ScheduledPosition, int, float]] = []
+            for cand, col_idx, close_px in eligible_hyst:
+                if len(kept_items) + len(new_items) >= config.max_names:
+                    break
+                sid = cand.security_id
+                if sid in kept_sids:
+                    continue
+                if sid not in active_sids and len(active_sids) >= config.max_names:
+                    continue
+                active_sids.add(sid)
+                new_items.append((cand, col_idx, close_px))
+
+            # Liquidate all due lots NOT in kept_sids (fail closed on missing exit price).
+            for lot in due_lots:
+                if lot.security_id in kept_sids:
+                    continue
+                px = float(close_arr[t_idx, lot.col_idx])
+                if not _is_valid_price(px):
+                    raise UnresolvedExitError(
+                        lot.security_id,
+                        lot.entry_date,
+                        lot.exit_date,
+                        reason=(
+                            f"missing or non-positive exchange exit close ({px!r}) on {session} "
+                            f"and no unique verified DocumentarySettlement in "
+                            f"({lot.entry_date}, {lot.exit_date}]"
+                        ),
                     )
-                    if lot.binary_biotech:
-                        existing_biotech_value += lot_val
+                sell_notional = lot.shares * px
+                sell_rate = cost_model.one_way_rate(lot.cohort)
+                sell_cost = sell_notional * sell_rate
+                net_proceeds = sell_notional - sell_cost
 
+                cash += net_proceeds
+                total_transaction_costs_usd += sell_cost
+                total_turnover_notional_usd += sell_notional
+                total_trades += 1
+                lot_pnl = net_proceeds - lot.entry_notional_usd - lot.entry_cost_usd
+                realized_pnl_by_sid[lot.security_id] = (
+                    realized_pnl_by_sid.get(lot.security_id, 0.0) + lot_pnl
+                )
+
+            # Compute current NAV after non-kept exits and settlements.
+            locked_cash = sum(s_lot.proceeds_usd for s_lot in settled_lots)
+            non_due_name_value: dict[str, float] = {}
+            non_due_biotech_value = 0.0
+            non_due_stock_value = 0.0
+            for lot in non_due_lots:
+                lot_val = lot.shares * lot.last_valid_price
+                non_due_stock_value += lot_val
+                non_due_name_value[lot.security_id] = (
+                    non_due_name_value.get(lot.security_id, 0.0) + lot_val
+                )
+                if lot.binary_biotech:
+                    non_due_biotech_value += lot_val
+
+            kept_stock_value = sum(
+                lot.shares * close_px
+                for _, _, close_px, lots in kept_items
+                for lot in lots
+            )
+            current_spy_value = spy_shares * spy_px
+            current_nav = (
+                cash + locked_cash + current_spy_value + non_due_stock_value + kept_stock_value
+            )
+
+            open_lots = list(non_due_lots)
+            n_selected = len(kept_items) + len(new_items)
+            if n_selected > 0 and current_nav > _ZERO_TOL:
+                max_sleeve_dollars = current_nav * (1.0 - config.core_spy_weight)
+                available_sleeve_capacity = max(
+                    0.0,
+                    max_sleeve_dollars - non_due_stock_value - locked_cash,
+                )
                 max_single_name_dollars = current_nav * config.max_single_name_weight
                 remaining_biotech_dollars = max(
                     0.0,
-                    current_nav * config.max_binary_biotech_weight - existing_biotech_value,
+                    current_nav * config.max_binary_biotech_weight - non_due_biotech_value,
                 )
+                equal_target = available_sleeve_capacity / float(n_selected)
 
-                eligible: list[tuple[ScheduledPosition, int, float, float]] = []
-                for cand in day_candidates:
-                    if cand.security_id in excluded_security_ids:
-                        continue
-                    if cand.binary_biotech and (
-                        config.max_binary_biotech_weight == 0.0
-                        or remaining_biotech_dollars <= _ZERO_TOL
-                    ):
-                        continue
-                    col_idx = sec_to_col[cand.security_id]
-                    entry_px = float(close_arr[t_idx, col_idx])
-                    if not _is_valid_price(entry_px):
-                        continue
-                    headroom = max(
-                        0.0,
-                        max_single_name_dollars - existing_name_value.get(cand.security_id, 0.0),
+                all_selected_cands: list[ScheduledPosition] = [
+                    cand for cand, _, _, _ in kept_items
+                ] + [cand for cand, _, _ in new_items]
+                hyst_targets: list[float] = [
+                    min(
+                        equal_target,
+                        max(
+                            0.0,
+                            max_single_name_dollars
+                            - non_due_name_value.get(cand.security_id, 0.0),
+                        ),
                     )
-                    if headroom <= _ZERO_TOL:
-                        continue
-                    eligible.append((cand, col_idx, entry_px, headroom))
+                    for cand in all_selected_cands
+                ]
+                biotech_target_sum = sum(
+                    target
+                    for cand, target in zip(all_selected_cands, hyst_targets, strict=True)
+                    if cand.binary_biotech
+                )
+                if biotech_target_sum > remaining_biotech_dollars + _ZERO_TOL:
+                    bio_scale = remaining_biotech_dollars / biotech_target_sum
+                    hyst_targets = [
+                        (target * bio_scale if cand.binary_biotech else target)
+                        for cand, target in zip(all_selected_cands, hyst_targets, strict=True)
+                    ]
 
-                eligible.sort(key=lambda item: (-item[0].score, item[0].security_id))
+                kept_targets = hyst_targets[: len(kept_items)]
+                new_targets = hyst_targets[len(kept_items) :]
 
-                active_sids = set(existing_name_value.keys())
-                selected: list[tuple[ScheduledPosition, int, float, float]] = []
-                for item in eligible:
-                    if len(selected) >= config.max_names:
-                        break
-                    sid = item[0].security_id
-                    if sid not in active_sids and len(active_sids) >= config.max_names:
-                        continue
-                    active_sids.add(sid)
-                    selected.append(item)
+                planned_hyst_buys: list[
+                    tuple[ScheduledPosition, int, float, float, float, _OpenLot | None]
+                ] = []
 
-                if selected:
-                    equal_target = tranche_budget / float(len(selected))
-                    targets = [min(equal_target, item[3]) for item in selected]
-
-                    biotech_target_sum = sum(
-                        target
-                        for (cand, _, _, _), target in zip(selected, targets, strict=True)
-                        if cand.binary_biotech
-                    )
-                    if biotech_target_sum > remaining_biotech_dollars + _ZERO_TOL:
-                        bio_scale = remaining_biotech_dollars / biotech_target_sum
-                        targets = [
-                            (target * bio_scale if cand.binary_biotech else target)
-                            for (cand, _, _, _), target in zip(selected, targets, strict=True)
-                        ]
-
-                    planned_orders: list[tuple[ScheduledPosition, int, float, float, float]] = []
-                    for (cand, col_idx, entry_px, _), target in zip(
-                        selected, targets, strict=True
-                    ):
-                        if target > _ZERO_TOL:
-                            buy_rate = cost_model.one_way_rate(cand.cohort)
-                            planned_orders.append((cand, col_idx, entry_px, target, buy_rate))
-
-                    if planned_orders:
-                        cash_needed = sum(
-                            target * (1.0 + buy_rate)
-                            for _, _, _, target, buy_rate in planned_orders
+                # Trim overweight kept lots first so net proceeds fund top-ups and new buys.
+                for (cand, col_idx, close_px, lots), target_usd in zip(
+                    kept_items, kept_targets, strict=True
+                ):
+                    if len(lots) == 1:
+                        lot = lots[0]
+                    else:
+                        lot = _OpenLot(
+                            security_id=cand.security_id,
+                            ticker=cand.ticker,
+                            cohort=lots[0].cohort,
+                            col_idx=col_idx,
+                            entry_date=lots[0].entry_date,
+                            exit_date=lots[0].exit_date,
+                            shares=sum(x.shares for x in lots),
+                            entry_notional_usd=sum(x.entry_notional_usd for x in lots),
+                            entry_cost_usd=sum(x.entry_cost_usd for x in lots),
+                            settlement_basis_notional_usd=sum(
+                                x.settlement_basis_notional_usd for x in lots
+                            ),
+                            entry_unadjusted_price_usd=cand.entry_unadjusted_price_usd,
+                            binary_biotech=cand.binary_biotech,
+                            last_valid_price=close_px,
+                            score=cand.score,
+                            mark_is_stale=False,
                         )
 
-                        # Liquidate only the SPY shares needed to fund stock buys + buy fees.
-                        if cash_needed > cash + _ZERO_TOL and spy_shares > 0.0:
-                            shortfall = cash_needed - cash
-                            max_spy_notional = spy_shares * spy_px
-                            gross_spy_needed = shortfall / (1.0 - spy_rate)
-                            spy_sell_notional = min(gross_spy_needed, max_spy_notional)
-                            if spy_sell_notional > _ZERO_TOL:
-                                spy_sell_cost = spy_sell_notional * spy_rate
-                                net_spy_proceeds = spy_sell_notional - spy_sell_cost
-                                shares_sold = spy_sell_notional / spy_px
-                                spy_shares = max(0.0, spy_shares - shares_sold)
-                                if spy_shares <= _ZERO_TOL:
-                                    spy_shares = 0.0
-                                cash += net_spy_proceeds
-                                total_transaction_costs_usd += spy_sell_cost
-                                total_turnover_notional_usd += spy_sell_notional
-                                total_trades += 1
+                    current_val = lot.shares * close_px
+                    if current_val > target_usd + _ZERO_TOL:
+                        trim_notional = current_val - target_usd
+                        trim_shares = min(lot.shares, trim_notional / close_px)
+                        trim_frac = trim_shares / lot.shares if lot.shares > 0.0 else 1.0
+                        sell_notional = trim_shares * close_px
+                        sell_rate = cost_model.one_way_rate(lot.cohort)
+                        sell_cost = sell_notional * sell_rate
+                        net_proceeds = sell_notional - sell_cost
 
-                        # Strictly prevent negative cash / hidden margin if fees exceed 100% cash.
-                        if cash_needed > cash and cash_needed > 0.0:
-                            funding_scale = max(0.0, cash / cash_needed)
-                            planned_orders = [
-                                (cand, col_idx, entry_px, target * funding_scale, buy_rate)
-                                for cand, col_idx, entry_px, target, buy_rate in planned_orders
-                            ]
+                        cash += net_proceeds
+                        total_transaction_costs_usd += sell_cost
+                        total_turnover_notional_usd += sell_notional
+                        total_trades += 1
 
-                        for cand, col_idx, entry_px, buy_notional, buy_rate in planned_orders:
-                            if buy_notional <= _ZERO_TOL:
-                                continue
-                            buy_cost = buy_notional * buy_rate
-                            total_outflow = buy_notional + buy_cost
-                            cash -= total_outflow
-                            shares_bought = buy_notional / entry_px
-                            total_transaction_costs_usd += buy_cost
-                            total_turnover_notional_usd += buy_notional
+                        trimmed_entry_notional = lot.entry_notional_usd * trim_frac
+                        trimmed_entry_cost = lot.entry_cost_usd * trim_frac
+                        trimmed_pnl = (
+                            net_proceeds - trimmed_entry_notional - trimmed_entry_cost
+                        )
+                        realized_pnl_by_sid[lot.security_id] = (
+                            realized_pnl_by_sid.get(lot.security_id, 0.0) + trimmed_pnl
+                        )
+
+                        lot.shares -= trim_shares
+                        lot.entry_notional_usd -= trimmed_entry_notional
+                        lot.entry_cost_usd -= trimmed_entry_cost
+
+                        if lot.shares > _ZERO_TOL:
+                            lot.ticker = cand.ticker
+                            lot.cohort = cand.cohort
+                            lot.entry_date = session
+                            lot.exit_date = cand.exit_date
+                            lot.entry_unadjusted_price_usd = cand.entry_unadjusted_price_usd
+                            lot.binary_biotech = cand.binary_biotech
+                            lot.last_valid_price = close_px
+                            lot.score = cand.score
+                            lot.mark_is_stale = False
+                            lot.settlement_basis_notional_usd = lot.shares * close_px
+                            open_lots.append(lot)
+                    elif current_val < target_usd - _ZERO_TOL:
+                        lot.ticker = cand.ticker
+                        lot.cohort = cand.cohort
+                        lot.entry_date = session
+                        lot.exit_date = cand.exit_date
+                        lot.entry_unadjusted_price_usd = cand.entry_unadjusted_price_usd
+                        lot.binary_biotech = cand.binary_biotech
+                        lot.last_valid_price = close_px
+                        lot.score = cand.score
+                        lot.mark_is_stale = False
+                        lot.settlement_basis_notional_usd = lot.shares * close_px
+                        open_lots.append(lot)
+                        buy_shortfall = target_usd - current_val
+                        buy_rate = cost_model.one_way_rate(cand.cohort)
+                        planned_hyst_buys.append(
+                            (cand, col_idx, close_px, buy_shortfall, buy_rate, lot)
+                        )
+                    else:
+                        lot.ticker = cand.ticker
+                        lot.cohort = cand.cohort
+                        lot.entry_date = session
+                        lot.exit_date = cand.exit_date
+                        lot.entry_unadjusted_price_usd = cand.entry_unadjusted_price_usd
+                        lot.binary_biotech = cand.binary_biotech
+                        lot.last_valid_price = close_px
+                        lot.score = cand.score
+                        lot.mark_is_stale = False
+                        lot.settlement_basis_notional_usd = lot.shares * close_px
+                        open_lots.append(lot)
+
+                for (cand, col_idx, close_px), target_usd in zip(
+                    new_items, new_targets, strict=True
+                ):
+                    if target_usd > _ZERO_TOL:
+                        buy_rate = cost_model.one_way_rate(cand.cohort)
+                        planned_hyst_buys.append(
+                            (cand, col_idx, close_px, target_usd, buy_rate, None)
+                        )
+
+                if planned_hyst_buys:
+                    cash_needed = sum(
+                        buy_notional * (1.0 + buy_rate)
+                        for _, _, _, buy_notional, buy_rate, _ in planned_hyst_buys
+                    )
+
+                    # Liquidate only the SPY shares needed to fund incremental buys + fees.
+                    if cash_needed > cash + _ZERO_TOL and spy_shares > 0.0:
+                        shortfall = cash_needed - cash
+                        max_spy_notional = spy_shares * spy_px
+                        gross_spy_needed = shortfall / (1.0 - spy_rate)
+                        spy_sell_notional = min(gross_spy_needed, max_spy_notional)
+                        if spy_sell_notional > _ZERO_TOL:
+                            spy_sell_cost = spy_sell_notional * spy_rate
+                            net_spy_proceeds = spy_sell_notional - spy_sell_cost
+                            shares_sold = spy_sell_notional / spy_px
+                            spy_shares = max(0.0, spy_shares - shares_sold)
+                            if spy_shares <= _ZERO_TOL:
+                                spy_shares = 0.0
+                            cash += net_spy_proceeds
+                            total_transaction_costs_usd += spy_sell_cost
+                            total_turnover_notional_usd += spy_sell_notional
                             total_trades += 1
+
+                    # Strictly prevent negative cash / hidden margin if fees exceed 100% cash.
+                    if cash_needed > cash and cash_needed > 0.0:
+                        funding_scale = max(0.0, cash / cash_needed)
+                        planned_hyst_buys = [
+                            (
+                                cand,
+                                col_idx,
+                                entry_px,
+                                buy_notional * funding_scale,
+                                buy_rate,
+                                lot_ref,
+                            )
+                            for (
+                                cand,
+                                col_idx,
+                                entry_px,
+                                buy_notional,
+                                buy_rate,
+                                lot_ref,
+                            ) in planned_hyst_buys
+                        ]
+
+                    for (
+                        cand,
+                        col_idx,
+                        entry_px,
+                        buy_notional,
+                        buy_rate,
+                        lot_ref,
+                    ) in planned_hyst_buys:
+                        if buy_notional <= _ZERO_TOL:
+                            continue
+                        buy_cost = buy_notional * buy_rate
+                        total_outflow = buy_notional + buy_cost
+                        cash -= total_outflow
+                        shares_bought = buy_notional / entry_px
+                        total_transaction_costs_usd += buy_cost
+                        total_turnover_notional_usd += buy_notional
+                        total_trades += 1
+                        if lot_ref is not None:
+                            lot_ref.shares += shares_bought
+                            lot_ref.entry_notional_usd += buy_notional
+                            lot_ref.entry_cost_usd += buy_cost
+                            lot_ref.settlement_basis_notional_usd = lot_ref.shares * entry_px
+                        else:
                             open_lots.append(
                                 _OpenLot(
                                     security_id=cand.security_id,
@@ -773,14 +987,206 @@ def simulate_funded_portfolio(
                                     shares=shares_bought,
                                     entry_notional_usd=buy_notional,
                                     entry_cost_usd=buy_cost,
+                                    settlement_basis_notional_usd=buy_notional,
                                     entry_unadjusted_price_usd=cand.entry_unadjusted_price_usd,
                                     binary_biotech=cand.binary_biotech,
                                     last_valid_price=entry_px,
+                                    score=cand.score,
                                     mark_is_stale=False,
                                 )
                             )
-                        if -1e-9 < cash < 0.0:
-                            cash = 0.0
+                    if -1e-9 < cash < 0.0:
+                        cash = 0.0
+        else:
+            open_lots = remaining_open
+
+            # ------------------------------------------------------------------
+            # Step 2: Mark current portfolio equity (pre-entry)
+            # ------------------------------------------------------------------
+            locked_cash = sum(s_lot.proceeds_usd for s_lot in settled_lots)
+            current_open_stock_value = sum(
+                lot.shares * lot.last_valid_price for lot in open_lots
+            )
+            current_spy_value = spy_shares * spy_px
+            current_nav = cash + locked_cash + current_spy_value + current_open_stock_value
+
+            # ------------------------------------------------------------------
+            # Step 3: Process new entries scheduled for entry_date == session
+            # ------------------------------------------------------------------
+            if not is_parked and day_candidates and current_nav > _ZERO_TOL:
+                max_sleeve_dollars = current_nav * (1.0 - config.core_spy_weight)
+                available_sleeve_capacity = max(
+                    0.0,
+                    max_sleeve_dollars - current_open_stock_value - locked_cash,
+                )
+                tranche_budget = min(
+                    max_sleeve_dollars / float(config.overlapping_tranches),
+                    available_sleeve_capacity,
+                )
+
+                if tranche_budget > _ZERO_TOL:
+                    existing_name_value: dict[str, float] = {}
+                    existing_biotech_value = 0.0
+                    for lot in open_lots:
+                        lot_val = lot.shares * lot.last_valid_price
+                        existing_name_value[lot.security_id] = (
+                            existing_name_value.get(lot.security_id, 0.0) + lot_val
+                        )
+                        if lot.binary_biotech:
+                            existing_biotech_value += lot_val
+
+                    max_single_name_dollars = current_nav * config.max_single_name_weight
+                    remaining_biotech_dollars = max(
+                        0.0,
+                        current_nav * config.max_binary_biotech_weight - existing_biotech_value,
+                    )
+
+                    eligible: list[tuple[ScheduledPosition, int, float, float]] = []
+                    for cand in day_candidates:
+                        if cand.security_id in excluded_security_ids:
+                            continue
+                        if cand.binary_biotech and (
+                            config.max_binary_biotech_weight == 0.0
+                            or remaining_biotech_dollars <= _ZERO_TOL
+                        ):
+                            continue
+                        col_idx = sec_to_col[cand.security_id]
+                        entry_px = float(close_arr[t_idx, col_idx])
+                        if not _is_valid_price(entry_px):
+                            continue
+                        headroom = max(
+                            0.0,
+                            max_single_name_dollars
+                            - existing_name_value.get(cand.security_id, 0.0),
+                        )
+                        if headroom <= _ZERO_TOL:
+                            continue
+                        eligible.append((cand, col_idx, entry_px, headroom))
+
+                    eligible.sort(key=lambda item: (-item[0].score, item[0].security_id))
+
+                    active_sids = set(existing_name_value.keys())
+                    selected: list[tuple[ScheduledPosition, int, float, float]] = []
+                    for item in eligible:
+                        if len(selected) >= config.max_names:
+                            break
+                        sid = item[0].security_id
+                        if sid not in active_sids and len(active_sids) >= config.max_names:
+                            continue
+                        active_sids.add(sid)
+                        selected.append(item)
+
+                    if selected:
+                        equal_target = tranche_budget / float(len(selected))
+                        targets = [min(equal_target, item[3]) for item in selected]
+
+                        biotech_target_sum = sum(
+                            target
+                            for (cand, _, _, _), target in zip(selected, targets, strict=True)
+                            if cand.binary_biotech
+                        )
+                        if biotech_target_sum > remaining_biotech_dollars + _ZERO_TOL:
+                            bio_scale = remaining_biotech_dollars / biotech_target_sum
+                            targets = [
+                                (target * bio_scale if cand.binary_biotech else target)
+                                for (cand, _, _, _), target in zip(
+                                    selected, targets, strict=True
+                                )
+                            ]
+
+                        planned_orders: list[
+                            tuple[ScheduledPosition, int, float, float, float]
+                        ] = []
+                        for (cand, col_idx, entry_px, _), target in zip(
+                            selected, targets, strict=True
+                        ):
+                            if target > _ZERO_TOL:
+                                buy_rate = cost_model.one_way_rate(cand.cohort)
+                                planned_orders.append(
+                                    (cand, col_idx, entry_px, target, buy_rate)
+                                )
+
+                        if planned_orders:
+                            cash_needed = sum(
+                                target * (1.0 + buy_rate)
+                                for _, _, _, target, buy_rate in planned_orders
+                            )
+
+                            # Liquidate only the SPY shares needed to fund stock buys + buy fees.
+                            if cash_needed > cash + _ZERO_TOL and spy_shares > 0.0:
+                                shortfall = cash_needed - cash
+                                max_spy_notional = spy_shares * spy_px
+                                gross_spy_needed = shortfall / (1.0 - spy_rate)
+                                spy_sell_notional = min(gross_spy_needed, max_spy_notional)
+                                if spy_sell_notional > _ZERO_TOL:
+                                    spy_sell_cost = spy_sell_notional * spy_rate
+                                    net_spy_proceeds = spy_sell_notional - spy_sell_cost
+                                    shares_sold = spy_sell_notional / spy_px
+                                    spy_shares = max(0.0, spy_shares - shares_sold)
+                                    if spy_shares <= _ZERO_TOL:
+                                        spy_shares = 0.0
+                                    cash += net_spy_proceeds
+                                    total_transaction_costs_usd += spy_sell_cost
+                                    total_turnover_notional_usd += spy_sell_notional
+                                    total_trades += 1
+
+                            # Strictly prevent negative cash / hidden margin if fees exceed 100% cash.
+                            if cash_needed > cash and cash_needed > 0.0:
+                                funding_scale = max(0.0, cash / cash_needed)
+                                planned_orders = [
+                                    (
+                                        cand,
+                                        col_idx,
+                                        entry_px,
+                                        target * funding_scale,
+                                        buy_rate,
+                                    )
+                                    for (
+                                        cand,
+                                        col_idx,
+                                        entry_px,
+                                        target,
+                                        buy_rate,
+                                    ) in planned_orders
+                                ]
+
+                            for (
+                                cand,
+                                col_idx,
+                                entry_px,
+                                buy_notional,
+                                buy_rate,
+                            ) in planned_orders:
+                                if buy_notional <= _ZERO_TOL:
+                                    continue
+                                buy_cost = buy_notional * buy_rate
+                                total_outflow = buy_notional + buy_cost
+                                cash -= total_outflow
+                                shares_bought = buy_notional / entry_px
+                                total_transaction_costs_usd += buy_cost
+                                total_turnover_notional_usd += buy_notional
+                                total_trades += 1
+                                open_lots.append(
+                                    _OpenLot(
+                                        security_id=cand.security_id,
+                                        ticker=cand.ticker,
+                                        cohort=cand.cohort,
+                                        col_idx=col_idx,
+                                        entry_date=cand.entry_date,
+                                        exit_date=cand.exit_date,
+                                        shares=shares_bought,
+                                        entry_notional_usd=buy_notional,
+                                        entry_cost_usd=buy_cost,
+                                        settlement_basis_notional_usd=buy_notional,
+                                        entry_unadjusted_price_usd=cand.entry_unadjusted_price_usd,
+                                        binary_biotech=cand.binary_biotech,
+                                        last_valid_price=entry_px,
+                                        score=cand.score,
+                                        mark_is_stale=False,
+                                    )
+                                )
+                            if -1e-9 < cash < 0.0:
+                                cash = 0.0
 
         # ------------------------------------------------------------------
         # Step 4: Idle capital sweep / Core-SPY rebalance at end of session
@@ -941,6 +1347,7 @@ def simulate_with_concentration_sensitivity(
     cost_model: CostModel = DEFAULT_COST_MODEL,
     settlements: Sequence[DocumentarySettlement] = (),
     excluded_security_ids: frozenset[str] = frozenset(),
+    regime_park_dates: frozenset[str] = frozenset(),
     run_2x_cost_stress: bool = True,
 ) -> ConcentrationSensitivityResult:
     """Run base simulation plus accounting-exact ex-top-1, ex-top-3, and optional 2x cost stress."""
@@ -954,6 +1361,7 @@ def simulate_with_concentration_sensitivity(
         cost_model=cost_model,
         settlements=settlements,
         excluded_security_ids=excluded_security_ids,
+        regime_park_dates=regime_park_dates,
     )
 
     positive_winners = [
@@ -974,6 +1382,7 @@ def simulate_with_concentration_sensitivity(
         cost_model=cost_model,
         settlements=settlements,
         excluded_security_ids=excluded_security_ids | frozenset(top_1_ids),
+        regime_park_dates=regime_park_dates,
     )
     ex_top_3 = simulate_funded_portfolio(
         sessions=sessions,
@@ -985,6 +1394,7 @@ def simulate_with_concentration_sensitivity(
         cost_model=cost_model,
         settlements=settlements,
         excluded_security_ids=excluded_security_ids | frozenset(top_3_ids),
+        regime_park_dates=regime_park_dates,
     )
 
     cost_stress_2x: PortfolioSimulationResult | None = None
@@ -1003,6 +1413,7 @@ def simulate_with_concentration_sensitivity(
             cost_model=stressed_cost_model,
             settlements=settlements,
             excluded_security_ids=excluded_security_ids,
+            regime_park_dates=regime_park_dates,
         )
 
     return ConcentrationSensitivityResult(

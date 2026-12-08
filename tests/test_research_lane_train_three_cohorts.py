@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -27,6 +28,7 @@ from market_predictor.research_lane.train_three_cohorts import (
     CohortBundlePayload,
     CrossSectionalDataset,
     EarningsDataset,
+    Stage2ResidualEstimator,
     ZeroFitBaselineEstimator,
     build_cross_sectional_dataset_from_panel,
     compute_feature_contract_sha256,
@@ -537,7 +539,15 @@ def test_pooled_training_per_cohort_scoring_and_acceptance_gates() -> None:
         random_state=42,
     )
 
-    assert set(out1.keys()) == {"equal_rank_24", "ridge_base", "ridge_sec_content", "hgbr_pooled_sec_content"}
+    assert set(out1.keys()) == {
+        "equal_rank_24",
+        "ridge_base",
+        "ridge_sec_content",
+        "hgbr_pooled_sec_content",
+        "stage1_beta_neutral",
+        "stage2_bn_sec_ridge",
+        "stage2_bn_sec_hgbr",
+    }
     # Exact determinism across repeated runs.
     np.testing.assert_array_equal(
         out1["hgbr_pooled_sec_content"].oos_time_block_scores,
@@ -680,7 +690,12 @@ def test_pooled_training_per_cohort_scoring_and_acceptance_gates() -> None:
         era_labels=tuple("development_pre_2024_05_28" for _ in range(e_rows)),
     )
     earn_outs, earn_ext = run_earnings_ablation(e_ds, n_splits=5, embargo_sessions=10, min_stocks_per_date=2, top_k=2)
-    assert set(earn_outs.keys()) == {"sp500_gap_ridge", "sp500_gap_plus_day1_sec", "pooled_sp500_midcap_earnings"}
+    assert set(earn_outs.keys()) == {
+        "sp500_gap_ridge",
+        "sp500_gap_plus_day1_sec",
+        "pooled_sp500_midcap_earnings",
+        "sp500_day1_sue_quality_gated",
+    }
     assert earn_ext["included"] is False
 
 
@@ -893,3 +908,340 @@ def test_plain_english_summary_renderer_concrete_language() -> None:
         assert re.search(rf"\b{banned}\b", summary, flags=re.IGNORECASE) is None, (
             f"Summary unexpectedly contained vague jargon word {banned!r}"
         )
+
+
+def test_stage2_factor_neutral_future_poison_and_bundle_verification(tmp_path: Path) -> None:
+    """Factor-neutral Stage-1+2 models are future-poison invariant and round-trip cleanly through joblib/bundle verification."""
+    poison_row = 300
+    panel_c, unadj_c, sp_c, meta_c, fil_c, ev8k_c, facts_c, dec_start = _build_synthetic_panel_inputs(
+        poison_after_row=None,
+    )
+    panel_p, unadj_p, sp_p, meta_p, fil_p, ev8k_p, facts_p, _ = _build_synthetic_panel_inputs(
+        poison_after_row=poison_row,
+    )
+    cutoff_iso = str(np.datetime_as_string(panel_c.sessions[poison_row], unit="D"))
+
+    ds_clean, _ = build_cross_sectional_dataset_from_panel(
+        panel_c,
+        unadjusted_close=unadj_c,
+        sp500_member_mask=sp_c,
+        submissions_meta=meta_c,
+        sec_filings_by_sid=fil_c,
+        sec_8k_events_by_sid=ev8k_c,
+        company_facts_loader=lambda cik: facts_c.get(cik),
+        horizon_sessions=10,
+        decision_start=dec_start,
+    )
+    ds_poison, _ = build_cross_sectional_dataset_from_panel(
+        panel_p,
+        unadjusted_close=unadj_p,
+        sp500_member_mask=sp_p,
+        submissions_meta=meta_p,
+        sec_filings_by_sid=fil_p,
+        sec_8k_events_by_sid=ev8k_p,
+        company_facts_loader=lambda cik: facts_p.get(cik),
+        horizon_sessions=10,
+        decision_start=dec_start,
+    )
+
+    assert ds_clean.stage1_beta_neutral is not None
+    assert ds_clean.beta_252d is not None
+    assert ds_clean.idio_vol_60d is not None
+    assert ds_poison.stage1_beta_neutral is not None
+    assert ds_poison.beta_252d is not None
+    assert ds_poison.idio_vol_60d is not None
+
+    c_mask = np.asarray([d <= cutoff_iso for d in ds_clean.decision_dates], dtype=bool)
+    p_mask = np.asarray([d <= cutoff_iso for d in ds_poison.decision_dates], dtype=bool)
+    assert np.any(np.isfinite(ds_clean.stage1_beta_neutral[c_mask]))
+    assert np.array_equal(ds_clean.stage1_beta_neutral[c_mask], ds_poison.stage1_beta_neutral[p_mask], equal_nan=True)
+    assert np.array_equal(ds_clean.beta_252d[c_mask], ds_poison.beta_252d[p_mask], equal_nan=True)
+    assert np.array_equal(ds_clean.idio_vol_60d[c_mask], ds_poison.idio_vol_60d[p_mask], equal_nan=True)
+
+    # Purged CV label-poison causality across all 3 new factor-neutral models.
+    out_clean = run_cross_sectional_ablation(
+        ds_clean,
+        n_splits=3,
+        embargo_sessions=10,
+        min_stocks_per_date=3,
+        top_k=3,
+        hgbr_min_samples_leaf=5,
+    )
+    last_fold_id = int(out_clean["stage2_bn_sec_ridge"].fold_time_block.max())
+    last_fold_mask = out_clean["stage2_bn_sec_ridge"].fold_time_block == last_fold_id
+    poisoned_fwd = ds_clean.forward_returns.copy()
+    poisoned_fwd[last_fold_mask] = 987.654
+    ds_label_poison = CrossSectionalDataset(
+        horizon_sessions=ds_clean.horizon_sessions,
+        decision_dates=ds_clean.decision_dates,
+        entry_dates=ds_clean.entry_dates,
+        exit_dates=ds_clean.exit_dates,
+        security_ids=ds_clean.security_ids,
+        tickers=ds_clean.tickers,
+        cohorts=ds_clean.cohorts,
+        sectors=ds_clean.sectors,
+        binary_biotech=ds_clean.binary_biotech,
+        midcap_5b_eligible=ds_clean.midcap_5b_eligible,
+        base_features=ds_clean.base_features,
+        sec_features=ds_clean.sec_features,
+        log_market_cap=ds_clean.log_market_cap,
+        equal_rank_24=ds_clean.equal_rank_24,
+        forward_returns=poisoned_fwd,
+        spy_returns=ds_clean.spy_returns,
+        entry_unadjusted_prices=ds_clean.entry_unadjusted_prices,
+        base_feature_names=ds_clean.base_feature_names,
+        sec_feature_names=ds_clean.sec_feature_names,
+        sessions_calendar=ds_clean.sessions_calendar,
+        stage1_beta_neutral=ds_clean.stage1_beta_neutral,
+        beta_252d=ds_clean.beta_252d,
+        idio_vol_60d=ds_clean.idio_vol_60d,
+    )
+    out_poison = run_cross_sectional_ablation(
+        ds_label_poison,
+        n_splits=3,
+        embargo_sessions=10,
+        min_stocks_per_date=3,
+        top_k=3,
+        hgbr_min_samples_leaf=5,
+    )
+    for model_key in ("stage1_beta_neutral", "stage2_bn_sec_ridge", "stage2_bn_sec_hgbr"):
+        np.testing.assert_array_equal(
+            out_clean[model_key].oos_time_block_scores[last_fold_mask],
+            out_poison[model_key].oos_time_block_scores[last_fold_mask],
+        )
+
+    # Verify Stage2ResidualEstimator pickling + three-cohort bundle verification round-trip.
+    s2_ridge = out_clean["stage2_bn_sec_ridge"]
+    s2_hgbr = out_clean["stage2_bn_sec_hgbr"]
+    assert isinstance(s2_ridge.fitted_estimator, Stage2ResidualEstimator)
+    assert isinstance(s2_hgbr.fitted_estimator, Stage2ResidualEstimator)
+    assert s2_ridge.feature_matrix is not None
+    assert s2_hgbr.feature_matrix is not None
+
+    pred_ridge_before = s2_ridge.fitted_estimator.predict(s2_ridge.feature_matrix)
+    pred_hgbr_before = s2_hgbr.fitted_estimator.predict(s2_hgbr.feature_matrix)
+
+    base_oos = pd.DataFrame(
+        {
+            "decision_date": list(ds_clean.decision_dates[:2]),
+            "entry_date": list(ds_clean.entry_dates[:2]),
+            "exit_date": list(ds_clean.exit_dates[:2]),
+            "security_id": list(ds_clean.security_ids[:2]),
+            "ticker": list(ds_clean.tickers[:2]),
+            "cohort": ["sp500", "sp500"],
+            "sector": list(ds_clean.sectors[:2]),
+            "binary_biotech": [False, False],
+            "score": [0.1, -0.1],
+            "forward_return": [0.02, -0.01],
+            "spy_return": [0.005, 0.005],
+            "fold_time_block": [0, 1],
+            "fold_unseen_issuer": [0, 1],
+            "model_name": ["stage2_bn_sec_ridge", "stage2_bn_sec_ridge"],
+            "feature_snapshot_json": ["{}", "{}"],
+        },
+        columns=list(OOS_PREDICTIONS_REQUIRED_COLUMNS),
+    )
+
+    payloads = {
+        "sp500": CohortBundlePayload(
+            cohort="sp500",
+            model_name=s2_ridge.model_name,
+            horizon_sessions=10,
+            estimator=s2_ridge.fitted_estimator,
+            feature_names=s2_ridge.feature_names,
+            cohort_vocabulary=s2_ridge.cohort_vocabulary,
+            feature_contract_sha256=s2_ridge.feature_contract_sha256,
+            oos_predictions=base_oos,
+            training_window={"first_decision_date": ds_clean.decision_dates[0], "last_development_date": ds_clean.decision_dates[-1]},
+            source_cutoffs={"development_end": ds_clean.decision_dates[-1], "unseal_final_test_period": False},
+            acceptance_gates={"cohort": "sp500", "passed": False, "actionable": False},
+            cv_summary={"scored_dates": 2},
+            portfolio_summary={"portfolio_complete": True},
+        ),
+        "midcap_liquid": CohortBundlePayload(
+            cohort="midcap_liquid",
+            model_name=s2_hgbr.model_name,
+            horizon_sessions=10,
+            estimator=s2_hgbr.fitted_estimator,
+            feature_names=s2_hgbr.feature_names,
+            cohort_vocabulary=s2_hgbr.cohort_vocabulary,
+            feature_contract_sha256=s2_hgbr.feature_contract_sha256,
+            oos_predictions=base_oos.assign(cohort="midcap_liquid", model_name="stage2_bn_sec_hgbr"),
+            training_window={"first_decision_date": ds_clean.decision_dates[0], "last_development_date": ds_clean.decision_dates[-1]},
+            source_cutoffs={"development_end": ds_clean.decision_dates[-1], "unseal_final_test_period": False},
+            acceptance_gates={"cohort": "midcap_liquid", "passed": False, "actionable": False},
+            cv_summary={"scored_dates": 2},
+            portfolio_summary={"portfolio_complete": True},
+        ),
+        "catalyst_earnings": _make_dummy_cohort_payload("catalyst_earnings"),
+    }
+    bundle_dir = tmp_path / "stage2_bundle"
+    write_three_cohort_bundle(bundle_dir=bundle_dir, cohort_payloads=payloads, code_commit="1234567890" * 4)
+    verified = verify_three_cohort_bundle(bundle_dir)
+    assert verified["verified"] is True
+
+    loaded_ridge = joblib.load(bundle_dir / "sp500" / "model.joblib")
+    loaded_hgbr = joblib.load(bundle_dir / "midcap_liquid" / "model.joblib")
+    assert isinstance(loaded_ridge, Stage2ResidualEstimator)
+    assert isinstance(loaded_hgbr, Stage2ResidualEstimator)
+    np.testing.assert_array_equal(pred_ridge_before, loaded_ridge.predict(s2_ridge.feature_matrix))
+    np.testing.assert_array_equal(pred_hgbr_before, loaded_hgbr.predict(s2_hgbr.feature_matrix))
+
+
+def test_causal_pinned_buyout_volatility_filter() -> None:
+    """Mid-cap stock pinned to a flat buyout price (< 0.006 daily vol) is excluded while normal-vol stocks remain."""
+    panel, unadj, sp_mask, meta, filings, ev8k, facts, dec_start = _build_synthetic_panel_inputs()
+    # Pin mid-cap issuer #5 (`cik:0000100005`, ~$7.5B) to an all-cash buyout offer price with ~0.0005 daily vol.
+    pinned_sid = panel.security_ids[5]
+    normal_sid = panel.security_ids[6]
+    n_sess = len(panel.sessions)
+    flat_close = panel.close.copy()
+    flat_unadj = unadj.copy()
+    rng_flat = np.random.default_rng(77)
+    pinned_series = 50.0 * np.cumprod(1.0 + rng_flat.normal(0.0, 0.0004, size=n_sess))
+    flat_close[:, 5] = pinned_series.astype(np.float32)
+    flat_unadj[:, 5] = pinned_series
+
+    pinned_panel = ResearchPanel(
+        sessions=panel.sessions,
+        security_ids=panel.security_ids,
+        open=panel.open,
+        high=panel.high,
+        low=panel.low,
+        close=flat_close,
+        volume=panel.volume,
+        eligible=panel.eligible,
+        sector=panel.sector,
+        sector_names=panel.sector_names,
+        spy_open=panel.spy_open,
+        spy_close=panel.spy_close,
+        qqq_open=panel.qqq_open,
+        qqq_close=panel.qqq_close,
+        development_end=panel.development_end,
+    )
+
+    ds_filtered, audit_filtered = build_cross_sectional_dataset_from_panel(
+        pinned_panel,
+        unadjusted_close=flat_unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=lambda cik: facts.get(cik),
+        horizon_sessions=10,
+        decision_start=dec_start,
+        min_realized_vol_20d=0.006,
+    )
+    assert pinned_sid not in set(ds_filtered.security_ids)
+    assert normal_sid in set(ds_filtered.security_ids)
+    assert audit_filtered["excluded_pinned_low_vol"] > 0
+    assert audit_filtered["midcap_2b_filter_summary"]["exclusion_reason_counts"]["excluded_pinned_low_vol"] == (
+        audit_filtered["excluded_pinned_low_vol"]
+    )
+
+    # Disabling the vol filter (min_realized_vol_20d=0.0) retains the pinned stock.
+    ds_unfiltered, audit_unfiltered = build_cross_sectional_dataset_from_panel(
+        pinned_panel,
+        unadjusted_close=flat_unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=lambda cik: facts.get(cik),
+        horizon_sessions=10,
+        decision_start=dec_start,
+        min_realized_vol_20d=0.0,
+    )
+    assert pinned_sid in set(ds_unfiltered.security_ids)
+    assert audit_unfiltered["excluded_pinned_low_vol"] == 0
+
+
+def test_precomputed_panel_cache_bit_identical() -> None:
+    """Sharing precomputed_panel_cache across 21d and 10d calls produces bit-identical datasets without re-reading company_facts."""
+    panel, unadj, sp_mask, meta, filings, ev8k, facts, dec_start = _build_synthetic_panel_inputs()
+
+    ds21_uncached, aud21_uncached = build_cross_sectional_dataset_from_panel(
+        panel,
+        unadjusted_close=unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=lambda cik: facts.get(cik),
+        horizon_sessions=21,
+        decision_start=dec_start,
+    )
+    ds10_uncached, aud10_uncached = build_cross_sectional_dataset_from_panel(
+        panel,
+        unadjusted_close=unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=lambda cik: facts.get(cik),
+        horizon_sessions=10,
+        decision_start=dec_start,
+    )
+
+    load_calls = 0
+
+    def _counting_loader(cik: str) -> dict[str, Any] | None:
+        nonlocal load_calls
+        load_calls += 1
+        return facts.get(cik)
+
+    cache: dict[str, Any] = {}
+    ds21_cached, aud21_cached = build_cross_sectional_dataset_from_panel(
+        panel,
+        unadjusted_close=unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=_counting_loader,
+        horizon_sessions=21,
+        decision_start=dec_start,
+        precomputed_panel_cache=cache,
+    )
+    calls_after_21 = load_calls
+    assert calls_after_21 == len(panel.security_ids)
+
+    ds10_cached, aud10_cached = build_cross_sectional_dataset_from_panel(
+        panel,
+        unadjusted_close=unadj,
+        sp500_member_mask=sp_mask,
+        submissions_meta=meta,
+        sec_filings_by_sid=filings,
+        sec_8k_events_by_sid=ev8k,
+        company_facts_loader=_counting_loader,
+        horizon_sessions=10,
+        decision_start=dec_start,
+        precomputed_panel_cache=cache,
+    )
+    # Second call must reuse cached slim_facts_by_cik and never invoke company_facts_loader again.
+    assert load_calls == calls_after_21
+
+    for ds_u, ds_c, aud_u, aud_c in (
+        (ds21_uncached, ds21_cached, aud21_uncached, aud21_cached),
+        (ds10_uncached, ds10_cached, aud10_uncached, aud10_cached),
+    ):
+        assert aud_u == aud_c
+        assert ds_u.decision_dates == ds_c.decision_dates
+        assert ds_u.security_ids == ds_c.security_ids
+        assert ds_u.cohorts == ds_c.cohorts
+        assert ds_u.sectors == ds_c.sectors
+        assert np.array_equal(ds_u.binary_biotech, ds_c.binary_biotech)
+        assert np.array_equal(ds_u.midcap_5b_eligible, ds_c.midcap_5b_eligible)
+        assert np.array_equal(ds_u.base_features, ds_c.base_features, equal_nan=True)
+        assert np.array_equal(ds_u.sec_features, ds_c.sec_features, equal_nan=True)
+        assert np.array_equal(ds_u.log_market_cap, ds_c.log_market_cap, equal_nan=True)
+        assert np.array_equal(ds_u.equal_rank_24, ds_c.equal_rank_24, equal_nan=True)
+        assert ds_u.stage1_beta_neutral is not None and ds_c.stage1_beta_neutral is not None
+        assert ds_u.beta_252d is not None and ds_c.beta_252d is not None
+        assert ds_u.idio_vol_60d is not None and ds_c.idio_vol_60d is not None
+        assert np.array_equal(ds_u.stage1_beta_neutral, ds_c.stage1_beta_neutral, equal_nan=True)
+        assert np.array_equal(ds_u.beta_252d, ds_c.beta_252d, equal_nan=True)
+        assert np.array_equal(ds_u.idio_vol_60d, ds_c.idio_vol_60d, equal_nan=True)
+        assert np.array_equal(ds_u.forward_returns, ds_c.forward_returns, equal_nan=True)
+        assert np.array_equal(ds_u.spy_returns, ds_c.spy_returns, equal_nan=True)
+        assert np.array_equal(ds_u.entry_unadjusted_prices, ds_c.entry_unadjusted_prices, equal_nan=True)
