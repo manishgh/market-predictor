@@ -31,8 +31,12 @@ from market_predictor.core.prediction_contracts import (
     PredictionValidationError,
 )
 from market_predictor.research_api.forecast import ReturnForecastService
-from market_predictor.research_api.routes import register_return_model_routes
+from market_predictor.research_api.routes import (
+    register_return_model_routes,
+    register_three_cohort_routes,
+)
 from market_predictor.research_api.service import ResearchModelService
+from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 from market_predictor.serving.investment_replay import AlpacaReplayPriceProvider, InvestmentReplayService
 from market_predictor.serving.prediction_service import (
     PredictionService,
@@ -63,6 +67,7 @@ def create_app(
     maximum_body_bytes: int | None = None,
     replay_enabled: bool | None = None,
     return_model_service: ResearchModelService | None = None,
+    three_cohort_service: ThreeCohortResearchService | None = None,
 ) -> FastAPI:
     if FastAPI is None:
         raise RuntimeError("FastAPI is not installed. Install the api extras/dependencies before serving.")
@@ -323,11 +328,19 @@ def create_app(
             memory_budget_gib=forecast_budget, memory_headroom_gib=forecast_headroom)
     forecast_reservation = (settings.runtime_inference_memory_reservation_gib if settings is not None
                             else getattr(prediction_service, "inference_memory_reservation_gib", 0.5))
+    max_tickers = (
+        settings.runtime_max_tickers_per_request
+        if settings is not None
+        else getattr(prediction_service, "max_tickers_per_request", 100)
+    )
     register_return_model_routes(app, return_models, ReturnForecastService(return_models,
         memory_budget_gib=forecast_budget, memory_headroom_gib=forecast_headroom,
         admission=shared_admission, inference_memory_reservation_gib=forecast_reservation),
-        max_tickers_per_request=settings.runtime_max_tickers_per_request if settings is not None
-        else getattr(prediction_service, "max_tickers_per_request", 100))
+        max_tickers_per_request=max_tickers)
+    three_cohorts = three_cohort_service or ThreeCohortResearchService(
+        Path(getattr(prediction_service, "root", "."))
+    )
+    register_three_cohort_routes(app, three_cohorts, max_tickers_per_request=max_tickers)
     return app
 
 
@@ -441,6 +454,8 @@ def _required_scope(method: str, path: str) -> str | None:
         ("GET", "/v1/research/models"): "predictions.read",
         ("POST", "/v1/research/predict"): "predictions.read",
         ("POST", "/v1/research/forecast"): "predictions.read",
+        ("GET", "/v1/research/cohorts"): "predictions.read",
+        ("POST", "/v1/research/cohorts/predict"): "predictions.read",
         ("GET", "/v1/operations/health"): "operations.read",
         ("GET", "/v1/metrics"): "metrics.read",
         ("POST", "/v1/replays/investment"): "replay.execute",

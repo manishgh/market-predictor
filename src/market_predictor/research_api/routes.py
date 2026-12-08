@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, date, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI
 from fastapi.security import HTTPBearer
@@ -22,6 +22,7 @@ from market_predictor.research_api.service import (
     ResearchModelService,
     ResearchModelUnavailableError,
 )
+from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 
 RETURN_DESCRIPTION = (
     "Returns signed ten-session stock net return minus SPY gross return as a fraction: "
@@ -69,6 +70,50 @@ class ReturnForecastRequest(ReturnModelQuery):
         return value
 
 
+class ThreeCohortPredictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Field(
+        examples=["sp500"],
+        description="One of the three server-owned research cohorts listed by GET /v1/research/cohorts.",
+    )
+    session_date: date = Field(
+        examples=["2019-07-09"],
+        description="Exact historical exchange session with verified saved out-of-sample cohort predictions.",
+    )
+    tickers: (
+        Annotated[
+            list[str],
+            Field(
+                min_length=1,
+                max_length=100,
+                examples=[["MSFT", "AAPL"]],
+                description="Optional canonical US symbols; if omitted, returns the top_k ranked candidates.",
+            ),
+        ]
+        | None
+    ) = None
+    top_k: int = Field(
+        default=15,
+        ge=1,
+        le=100,
+        description="Maximum ranked candidates to return when tickers is omitted.",
+    )
+    exclude_binary_biotech: bool = Field(
+        default=False,
+        description="When true, excludes candidates flagged with binary biotech event risk.",
+    )
+
+    @field_validator("tickers")
+    @classmethod
+    def validate_tickers(cls, tickers: list[str] | None) -> list[str] | None:
+        if tickers is None:
+            return None
+        normalized = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+        if any(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker) is None for ticker in normalized):
+            raise ValueError("tickers must use canonical US symbol syntax")
+        return normalized
+
+
 def register_return_model_routes(app: FastAPI, models: ResearchModelService,
                                  forecasts: ReturnForecastService, *, max_tickers_per_request: int = 100) -> None:
     if max_tickers_per_request < 1:
@@ -106,6 +151,65 @@ def register_return_model_routes(app: FastAPI, models: ResearchModelService,
         admit(request)
         return _query(forecasts.forecast, model_id=request.model_id, tickers=request.tickers,
                       as_of=request.as_of or datetime.now(UTC))
+
+
+def register_three_cohort_routes(
+    app: FastAPI,
+    cohorts: ThreeCohortResearchService,
+    *,
+    max_tickers_per_request: int = 100,
+) -> None:
+    if max_tickers_per_request < 1:
+        raise ValueError("three-cohort request ticker limit must be positive")
+    auth_docs = [
+        Depends(
+            HTTPBearer(
+                auto_error=False,
+                scheme_name="ApiBearer",
+                description="Use the bearer token configured for the canonical V1 API (predictions.read scope).",
+            )
+        )
+    ]
+
+    @app.get(
+        "/v1/research/cohorts",
+        summary="List the three verified research equity cohorts",
+        description=(
+            "Reports integrity, provenance hashes, and saved session date coverage for the three "
+            "research-lane cohorts (sp500, midcap_liquid, catalyst_earnings). Research-only; actionable is always false."
+        ),
+        dependencies=auth_docs,
+        responses=ERROR_RESPONSES,
+    )
+    def cohort_catalog() -> dict[str, object]:
+        return {
+            "boundary": "research_only",
+            "actionable": False,
+            "cohorts": cohorts.cohort_states(),
+        }
+
+    @app.post(
+        "/v1/research/cohorts/predict",
+        summary="Query verified out-of-sample rankings for one research cohort",
+        description=(
+            "Reads SHA-256 verified saved out-of-sample rankings for a single research cohort on an exact "
+            "historical session date. Research-only estimates; actionable is always false and raw prices, "
+            "news, features, or artifact paths are not accepted."
+        ),
+        dependencies=auth_docs,
+        responses=ERROR_RESPONSES,
+    )
+    def cohort_predict(request: ThreeCohortPredictRequest) -> dict[str, Any]:
+        if request.tickers is not None and len(request.tickers) > max_tickers_per_request:
+            raise PredictionValidationError
+        return _query(
+            cohorts.predict,
+            cohort=request.cohort,
+            session_date=request.session_date,
+            tickers=request.tickers,
+            top_k=request.top_k,
+            exclude_binary_biotech=request.exclude_binary_biotech,
+        )
 
 
 def _query(method: Any, **parameters: Any) -> dict[str, Any]:
