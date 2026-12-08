@@ -74,6 +74,13 @@ from market_predictor.research_lane.panel import (
 )
 from market_predictor.research_lane.predictors import centered_rank
 from market_predictor.research_lane.sec_filings import FILINGS_DIRECTORY, FILINGS_FILE, event_rows
+from market_predictor.research_lane.sector_classification import (
+    UNKNOWN_SECTOR,
+    classify_issuer_sector,
+)
+from market_predictor.research_lane.sector_classification import (
+    sic_to_sector as sic_to_sector,
+)
 from market_predictor.research_lane.unadjusted_prices import UNADJUSTED_DIRECTORY
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.sec import SecSource
@@ -129,58 +136,6 @@ class WiderUniverseData:
     report: dict[str, Any]
 
 
-def sic_to_sector(sic_value: str | int | None) -> str:
-    """Deterministic mapping of 4-digit SEC SIC codes into the 11 GICS-equivalent equity sectors."""
-    digits = "".join(ch for ch in str(sic_value or "") if ch.isdigit())
-    if not digits:
-        return "Industrials"
-    code = int(digits[:4])
-    if (1300 <= code <= 1399) or (2900 <= code <= 2999) or (4600 <= code <= 4699):
-        return "Energy"
-    if (2830 <= code <= 2836) or (3840 <= code <= 3851) or (8000 <= code <= 8099):
-        return "Health Care"
-    if (3570 <= code <= 3579) or (3660 <= code <= 3679) or (3810 <= code <= 3829) or (7370 <= code <= 7379):
-        return "Information Technology"
-    if (4800 <= code <= 4899) or (7800 <= code <= 7849) or (2700 <= code <= 2749):
-        return "Communication Services"
-    if 4900 <= code <= 4949:
-        return "Utilities"
-    if code == 6798 or (6500 <= code <= 6599):
-        return "Real Estate"
-    if (6000 <= code <= 6499) or (6700 <= code <= 6799):
-        return "Financials"
-    if (
-        (100 <= code <= 999)
-        or (2000 <= code <= 2199)
-        or (2840 <= code <= 2844)
-        or (5140 <= code <= 5159)
-        or (5400 <= code <= 5499)
-        or code == 5912
-    ):
-        return "Consumer Staples"
-    if (
-        (1000 <= code <= 1299)
-        or (1400 <= code <= 1499)
-        or (2400 <= code <= 2499)
-        or (2600 <= code <= 2699)
-        or (2800 <= code <= 2899)
-        or (3000 <= code <= 3499)
-    ):
-        return "Materials"
-    if (
-        (2200 <= code <= 2399)
-        or (2500 <= code <= 2599)
-        or (3710 <= code <= 3716)
-        or code == 3751
-        or (3900 <= code <= 3999)
-        or (5010 <= code <= 5015)
-        or (5200 <= code <= 5399)
-        or (5500 <= code <= 5999)
-        or (7000 <= code <= 7299)
-        or (7500 <= code <= 7999)
-    ):
-        return "Consumer Discretionary"
-    return "Industrials"
 
 
 def _is_clean_common_symbol(raw_ticker: str) -> str | None:
@@ -429,7 +384,7 @@ def _parse_submissions_payload(
         "name": name,
         "ticker": chosen_ticker,
         "sic": sic,
-        "sector": sic_to_sector(sic),
+        "sector": classify_issuer_sector(sic, cik=cik, as_of_date=development_end),
         "first_filing_date": first_f,
         "last_filing_date": last_f,
         "events_8k": events_8k,
@@ -805,11 +760,11 @@ def collect_wider_us_universe(
                                 fetch_overflow_8k=True, allow_form4_xml=False,
                             )
                             if isinstance(sub_json, dict)
-                            else {"cik": c_id, "sic": "", "sector": "Industrials", "events_8k": []}
+                            else {"cik": c_id, "sic": "", "sector": UNKNOWN_SECTOR, "events_8k": []}
                         )
                     except Exception as exc:
                         if "404" in str(exc):
-                            parsed = {"cik": c_id, "sic": "", "sector": "Industrials", "events_8k": []}
+                            parsed = {"cik": c_id, "sic": "", "sector": UNKNOWN_SECTOR, "events_8k": []}
                         else:
                             raise
                     sub_cache[c_id] = parsed

@@ -83,3 +83,28 @@ def test_exit_reconciles_only_owned_fills_and_carries_matched_research():
     closed = audit.exit_reconciliation([row], [first, first, second], deadline, deadline, period, True)
     assert closed["broker_reconciled_flat"] and closed["realized_order_pnl_before_fees_usd"] == 100
     assert closed["matched_research_net"] == {"sector": 0.04, "unfiltered": 0.02} and closed["matched_spy"] == 0.01
+
+
+def test_execution_parity_flags_nov30_partial_fills_and_passes_equal_full_fills():
+    nov30_rows = [
+        {"symbol": "CXW", "filled_usd": 751.20},
+        {"symbol": "VAC", "filled_usd": 984.69},
+        {"symbol": "URBN", "filled_usd": 1799.97},
+        {"symbol": "BHC", "filled_usd": 756.90},
+        {"symbol": "BFH", "filled_usd": 1999.99},
+    ]
+    parity = audit.execution_parity_summary(nov30_rows, Decimal(10000))
+    assert parity["parity_gradeable"] is False
+    assert parity["deployed_usd"] == pytest.approx(6292.75)
+    assert parity["deployed_share"] == pytest.approx(0.629275)
+    assert parity["idle_unfilled_usd"] == pytest.approx(3707.25)
+    assert parity["actual_weights_pct"]["BFH"] == pytest.approx(100.0 * 1999.99 / 6292.75)
+    assert parity["max_weight_distortion_pp"] == pytest.approx(100.0 * 1999.99 / 6292.75 - 20.0)
+    assert any(i.startswith("deployed_capital_below_threshold:") for i in parity["parity_issues"])
+    assert any(i.startswith("weight_distortion_exceeds_threshold:") for i in parity["parity_issues"])
+
+    full_rows = [{"symbol": s, "filled_usd": 2000.0} for s in ("CXW", "VAC", "URBN", "BHC", "BFH")]
+    full_parity = audit.execution_parity_summary(full_rows, Decimal(10000))
+    assert full_parity["parity_gradeable"] is True
+    assert full_parity["parity_issues"] == []
+    assert full_parity["max_weight_distortion_pp"] == pytest.approx(0.0)

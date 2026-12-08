@@ -831,7 +831,24 @@ def _fetch_name_change_transitions(
             raise DataReadinessError(f"incomplete Alpaca name-change page {page} for {start_day}..{end_day}: {exc}") from exc
 
 
-SEC_DELISTING_FORMS: Final = frozenset({"25", "25-NSE", "25/A", "25-NSE/A", "8-K", "8-K/A", "6-K", "6-K/A"})
+SEC_DELISTING_FORMS: Final = frozenset({
+    "25",
+    "25-NSE",
+    "25/A",
+    "25-NSE/A",
+    "15",
+    "15/A",
+    "15-12G",
+    "15-12G/A",
+    "15-12B",
+    "15-12B/A",
+    "15-15D",
+    "15-15D/A",
+    "8-K",
+    "8-K/A",
+    "6-K",
+    "6-K/A",
+})
 
 
 def _extract_sec_delisting_evidence(
@@ -888,7 +905,10 @@ def _extract_sec_delisting_evidence(
     symbol = re.escape(ticker.casefold())
     date_texts = (effective.isoformat(), f"{effective:%B} {effective.day}, {effective.year}")
     date_pattern = "|".join(re.escape(value.casefold()) for value in date_texts)
-    action = r"was delisted|was removed from (?:exchange )?listing|ceased trading|was permanently suspended from trading"
+    action = (
+        r"was delisted|was removed from (?:exchange )?listing|ceased trading"
+        r"|was permanently suspended from trading|was terminated from otc trading"
+    )
     claim = rf"(?:the )?{title} ?\( ?{symbol} ?\) (?:{action}) (?:effective|as of|on) (?:{date_pattern}) ?\.?"
     if re.fullmatch(claim, quote) is None:
         return None
@@ -1509,6 +1529,8 @@ def _fresh_supplemental_owner(
         and json_sha256(submissions) == owner["submissions_sha256"]
     ):
         raise DataReadinessError(f"fresh SEC filings require another ownership review for {cik}/{ticker}")
+    if not cfg.has_alpaca:
+        raise DataReadinessError(f"Alpaca credentials are required to renew OTC supplemental ownership for {cik}/{ticker}")
     alpaca = AlpacaSource(cfg)
     asset_url = f"{alpaca.assets_url}/{ticker}"
     asset = alpaca.client.get_json(asset_url, headers=alpaca.headers)
@@ -1522,7 +1544,12 @@ def _fresh_supplemental_owner(
         and asset.get("status") == "active"
         and isinstance(asset.get("tradable"), bool)
     ):
-        raise DataReadinessError(f"fresh independent OTC security identity differs for {cik}/{ticker}")
+        status_val = asset.get("status") if isinstance(asset, dict) else None
+        exchange_val = asset.get("exchange") if isinstance(asset, dict) else None
+        raise DataReadinessError(
+            f"fresh independent OTC security identity differs for {cik}/{ticker} "
+            f"(status={status_val!r}, exchange={exchange_val!r}); reviewed OTC termination or ownership update is required"
+        )
     return {
         **owner,
         "verified_through": target.isoformat(),
@@ -1658,12 +1685,71 @@ def refresh_live_mid_small_authorities(
             ticker = wider_universe._is_clean_common_symbol(entry["ticker"])
             if ticker:
                 sec_owners.setdefault(ticker, set()).add(str(entry["cik_str"]).zfill(10))
+        # The reviewed roster ledger names supplemental OTC owners and any pinned SEC delisting/termination filings.
         supplemental_owners: list[dict[str, Any]] = []
+        delisted_owners: list[dict[str, Any]] = []
+        delisted_caps: dict[tuple[str, str], date] = {}
+        sel_set = set(selected_ciks)
         if reviewed is not None:
-            for owner in review["terminal_owner_evidence"]:
-                ticker, cik = owner["ticker"], owner["cik"]
+            owner_evidence = review.get("terminal_owner_evidence", [])
+            if not isinstance(owner_evidence, list) or not all(isinstance(item, dict) for item in owner_evidence):
+                raise DataReadinessError("reviewed terminal_owner_evidence must be a list of issuer records")
+            reviews = review.get("terminal_delisting_evidence", [])
+            if not isinstance(reviews, list) or not all(isinstance(item, dict) for item in reviews):
+                raise DataReadinessError("reviewed delisting evidence must be a list of filing records")
+            reviewed_by_security: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for record in reviews:
+                key = str(record.get("cik", "")).zfill(10), str(record.get("ticker", "")).upper().strip()
+                reviewed_by_security.setdefault(key, []).append(record)
+            review_directory = reviewed[1].parent
+            for owner in owner_evidence:
+                ticker = str(owner["ticker"]).upper().strip()
+                cik = str(owner["cik"]).zfill(10)
                 if ticker in sec_owners:
                     continue
+                otc_term_records = reviewed_by_security.get((cik, ticker), [])
+                if otc_term_records:
+                    if len(otc_term_records) != 1 or not isinstance(otc_term_records[0].get("filing_path"), str):
+                        raise DataReadinessError(f"invalid reviewed OTC termination evidence for {cik}/{ticker}")
+                    term_record = otc_term_records[0]
+                    try:
+                        term_effective = date.fromisoformat(str(term_record.get("effective_date")))
+                    except ValueError as exc:
+                        raise DataReadinessError(
+                            f"invalid reviewed OTC termination effective_date for {cik}/{ticker}"
+                        ) from exc
+                    if term_effective <= target_day:
+                        try:
+                            filing = paths.read_child(review_directory, term_record["filing_path"])
+                            submissions = sec_client.client.get_json(sec_client.submissions_url.format(cik=cik))
+                            filing_bytes = filing.read_bytes()
+                        except Exception as exc:
+                            raise DataReadinessError(
+                                f"reviewed OTC termination evidence unreadable for {cik}/{ticker}: {exc}"
+                            ) from exc
+                        verified_term = (
+                            _extract_sec_delisting_evidence(
+                                submissions,
+                                cik=cik,
+                                ticker=ticker,
+                                through_day=target_day,
+                                review=term_record,
+                                filing_bytes=filing_bytes,
+                            )
+                            if isinstance(submissions, dict)
+                            else None
+                        )
+                        if verified_term is None:
+                            raise DataReadinessError(
+                                f"reviewed OTC termination evidence failed verification for {cik}/{ticker}"
+                            )
+                        delisted_caps[(cik, ticker)] = date.fromisoformat(verified_term["terminal_valid_to"])
+                        delisted_owners.append({
+                            **verified_term,
+                            "filing_path": (review_directory / term_record["filing_path"]).as_posix(),
+                            "termination_basis": "reviewed_otc_termination",
+                        })
+                        continue
                 if target_day > date.fromisoformat(owner["verified_through"]):
                     renewed = _fresh_supplemental_owner(cfg, sec_client, owner, target_day, now_fn().astimezone(UTC))
                 else:
@@ -1673,18 +1759,6 @@ def refresh_live_mid_small_authorities(
                     renewed = owner
                 supplemental_owners.append(renewed)
                 sec_owners[ticker] = {cik}
-        # The reviewed roster ledger names each SEC filing and its pinned copy relative to the review directory.
-        delisted_owners: list[dict[str, Any]] = []
-        delisted_caps: dict[tuple[str, str], date] = {}
-        sel_set = set(selected_ciks)
-        if reviewed is not None:
-            reviews = review.get("terminal_delisting_evidence", [])
-            if not isinstance(reviews, list) or not all(isinstance(item, dict) for item in reviews):
-                raise DataReadinessError("reviewed delisting evidence must be a list of filing records")
-            reviewed_by_security: dict[tuple[str, str], list[dict[str, Any]]] = {}
-            for record in reviews:
-                key = str(record.get("cik")), str(record.get("ticker"))
-                reviewed_by_security.setdefault(key, []).append(record)
             missing: set[tuple[str, str]] = set()
             for span in base_roster_df.to_dict(orient="records"):
                 cik, symbol = str(span["cik"]), str(span["ticker"])
@@ -1694,8 +1768,9 @@ def refresh_live_mid_small_authorities(
                             symbol = new
                     if sec_owners.get(symbol) != {cik}:
                         missing.add((cik, symbol))
-            review_directory = reviewed[1].parent
             for cik, ticker in sorted(missing):
+                if (cik, ticker) in delisted_caps:
+                    continue
                 records = reviewed_by_security.get((cik, ticker), [])
                 if len(records) != 1 or not isinstance(records[0].get("filing_path"), str):
                     continue

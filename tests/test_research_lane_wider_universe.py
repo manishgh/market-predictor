@@ -652,3 +652,278 @@ def test_roster_tracks_chained_renames_and_rejects_unverified_ownership() -> Non
             live_cohort._extend_roster_spans(base, {cik}, end, actions, unverified)
     with pytest.raises(DataReadinessError, match="conflicting transition"):
         live_cohort._extend_roster_spans(base, {cik}, end, [*actions, (first, "OLD", "OTHER")], owners)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "valid_renewal",
+        "changed_sec_digest",
+        "inactive_otc_asset",
+        "verified_otc_termination",
+        "tampered_otc_termination",
+    ],
+)
+def test_mdrx_post_2026_11_27_refresh_renewal_fail_closed_and_dated_otc_termination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Verify MDRX renewal, fail-closed digest/asset checks, dated OTC termination, and 2026-11-30 ticker resolution."""
+    mdrx_cik = "0001124804"
+    shortlist_issuers = [
+        ("0001070985", "CXW"),
+        ("0001524358", "VAC"),
+        ("0000912615", "URBN"),
+        ("0000885590", "BHC"),
+        ("0001101215", "BFH"),
+        ("0001830043", "BMBL"),
+    ]
+    all_ciks = [mdrx_cik, *(c for c, _ in shortlist_issuers)]
+    parent_day = date(2026, 11, 24)
+    prior_day = date(2026, 11, 27)
+    target_day = date(2026, 11, 30)
+
+    base = pd.DataFrame([
+        {
+            "cik": cik,
+            "ticker": tk,
+            "valid_from": date(2026, 7, 1),
+            "valid_to": parent_day,
+            "source_priority": 1,
+        }
+        for cik, tk in [(mdrx_cik, "MDRX"), *shortlist_issuers]
+    ])
+    base_path = tmp_path / "base.parquet"
+    base.to_parquet(base_path, index=False)
+    wider = tmp_path / "wider"
+    wider.mkdir()
+    selected_file = wider / "selected_ciks.json"
+    selected_file.write_text(json.dumps({"selected_ciks": all_ciks}), encoding="utf-8")
+    backfill = tmp_path / "backfill"
+    backfill.mkdir()
+    (tmp_path / live_cohort.COMPANY_FACTS_DIRECTORY / live_cohort.COMPANY_FACTS_SOURCES).mkdir(parents=True)
+
+    auth = tmp_path / "authority"
+    review_dir = auth / "review"
+    review_dir.mkdir(parents=True)
+    reviewed_roster = review_dir / "reviewed_roster.parquet"
+    base.to_parquet(reviewed_roster, index=False)
+
+    base_submissions: dict[str, Any] = {
+        "cik": mdrx_cik,
+        "name": "Veradigm Inc.",
+        "tickers": [],
+        "exchanges": [],
+        "filings": {"recent": {"accessionNumber": [], "form": [], "filingDate": [], "primaryDocument": []}},
+    }
+    term_accession = "0001124804-26-000099"
+    term_document = "form15.htm"
+    term_submissions: dict[str, Any] = {
+        "cik": mdrx_cik,
+        "name": "Veradigm Inc.",
+        "tickers": [],
+        "exchanges": [],
+        "filings": {
+            "recent": {
+                "accessionNumber": [term_accession],
+                "form": ["15-12G"],
+                "filingDate": ["2026-11-28"],
+                "primaryDocument": [term_document],
+            }
+        },
+    }
+    active_asset: dict[str, Any] = {
+        "id": "8df729b2-2345-460d-809c-59f6c7980c17",
+        "class": "us_equity",
+        "symbol": "MDRX",
+        "name": "VERADIGM INC COM",
+        "exchange": "OTC",
+        "status": "active",
+        "tradable": False,
+    }
+
+    delisting_records: list[dict[str, Any]] = []
+    if scenario in {"verified_otc_termination", "tampered_otc_termination"}:
+        term_filing = review_dir / term_document
+        quote = "Common Stock (MDRX) was terminated from OTC trading effective November 28, 2026."
+        term_filing.write_text(f"<html><body><p>{quote}</p></body></html>", encoding="utf-8")
+        pinned_sha = file_sha256(term_filing)
+        if scenario == "tampered_otc_termination":
+            term_filing.write_text("<html><body><p>Tampered filing text.</p></body></html>", encoding="utf-8")
+        delisting_records.append({
+            "cik": mdrx_cik,
+            "ticker": "MDRX",
+            "share_class": "Common Stock",
+            "effective_date": "2026-11-28",
+            "accession_number": term_accession,
+            "filing_path": term_document,
+            "filing_sha256": pinned_sha,
+            "filing_url": (
+                f"https://www.sec.gov/Archives/edgar/data/{int(mdrx_cik)}/"
+                f"{term_accession.replace('-', '')}/{term_document}"
+            ),
+            "filing_excerpt": quote,
+        })
+
+    review_path = review_dir / "roster_review.json"
+    review_path.write_text(
+        json.dumps({
+            "schema": "reviewed_roster.v1",
+            "observed_at_utc": "2026-11-27T13:26:21+00:00",
+            "covered_through": parent_day.isoformat(),
+            "base_roster_sha256": file_sha256(base_path),
+            "selected_ciks_sha256": file_sha256(selected_file),
+            "roster_sha256": file_sha256(reviewed_roster),
+            "terminal_owner_evidence": [
+                {
+                    "cik": mdrx_cik,
+                    "ticker": "MDRX",
+                    "verified_through": prior_day.isoformat(),
+                    "submissions_sha256": json_sha256(base_submissions),
+                }
+            ],
+            "terminal_delisting_evidence": delisting_records,
+        }),
+        encoding="utf-8",
+    )
+    (auth / "roster_review.json").write_text(
+        json.dumps({
+            "review": review_path.relative_to(tmp_path).as_posix(),
+            "sha256": file_sha256(review_path),
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MARKET_PREDICTOR_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setattr(live_cohort, "guard", lambda _: None)
+    monkeypatch.setattr(
+        live_cohort,
+        "_inspect_latest_post_panel_sp500_membership",
+        lambda *a, **k: (target_day, "fixture", None, None),
+    )
+    monkeypatch.setattr(live_cohort, "_resolve_roster_parquet", lambda *a, **k: (base_path, "base.parquet", base))
+    monkeypatch.setattr(live_cohort, "_fetch_name_change_transitions", lambda *a: ([], []))
+
+    stage = "prior"
+
+    def fake_get_json(url: str, **kwargs: Any) -> dict[str, Any]:
+        if url == live_cohort.SEC_COMPANY_TICKERS_URL:
+            return {
+                str(i): {"cik_str": int(c), "ticker": tk}
+                for i, (c, tk) in enumerate(shortlist_issuers)
+            }
+        if f"CIK{mdrx_cik}" in url:
+            if stage == "prior" or scenario in {"valid_renewal", "inactive_otc_asset"}:
+                return base_submissions
+            if scenario == "changed_sec_digest":
+                return {**base_submissions, "filings": {"recent": {"form": ["8-K"]}}}
+            return term_submissions
+        if url.endswith("/MDRX"):
+            if scenario == "inactive_otc_asset":
+                return {**active_asset, "status": "inactive"}
+            return active_asset
+        raise AssertionError(f"unexpected URL: {url}")
+
+    cfg = Settings(
+        _env_file=None,
+        ALPACA_API_KEY_ID="k",
+        ALPACA_API_SECRET_KEY=SecretStr("s"),
+        SEC_USER_AGENT="MarketPredictor ops@marketpredictor.io",
+    )
+    with patch.object(HttpClient, "get_json", side_effect=fake_get_json), patch.object(
+        SecSource, "fetch_cik_company_facts", return_value=(None, MagicMock(body=b"{}"))
+    ):
+        prior_rep = live_cohort.refresh_live_mid_small_authorities(
+            root=tmp_path,
+            as_of_date=prior_day,
+            wider_rel=Path("wider"),
+            sp500_backfill_rel=Path("backfill"),
+            live_auth_rel=Path("authority"),
+            settings=cfg,
+            clock_fn=lambda: datetime(2026, 11, 27, 22, tzinfo=UTC),
+        )
+        manifest_path = auth / "_manifest.json"
+        prior_roster_path = auth / prior_rep["live_roster_parquet"]
+        saved_bytes = (manifest_path.read_bytes(), prior_roster_path.read_bytes())
+
+        stage = "post_nov27"
+        if scenario == "changed_sec_digest":
+            with pytest.raises(DataReadinessError, match="another ownership review"):
+                live_cohort.refresh_live_mid_small_authorities(
+                    root=tmp_path,
+                    as_of_date=target_day,
+                    wider_rel=Path("wider"),
+                    sp500_backfill_rel=Path("backfill"),
+                    live_auth_rel=Path("authority"),
+                    settings=cfg,
+                    clock_fn=lambda: datetime(2026, 11, 30, 22, tzinfo=UTC),
+                )
+            assert (manifest_path.read_bytes(), prior_roster_path.read_bytes()) == saved_bytes
+            return
+
+        if scenario == "inactive_otc_asset":
+            with pytest.raises(DataReadinessError, match="identity differs.*inactive"):
+                live_cohort.refresh_live_mid_small_authorities(
+                    root=tmp_path,
+                    as_of_date=target_day,
+                    wider_rel=Path("wider"),
+                    sp500_backfill_rel=Path("backfill"),
+                    live_auth_rel=Path("authority"),
+                    settings=cfg,
+                    clock_fn=lambda: datetime(2026, 11, 30, 22, tzinfo=UTC),
+                )
+            assert (manifest_path.read_bytes(), prior_roster_path.read_bytes()) == saved_bytes
+            return
+
+        if scenario == "tampered_otc_termination":
+            with pytest.raises(DataReadinessError, match="OTC termination evidence failed verification"):
+                live_cohort.refresh_live_mid_small_authorities(
+                    root=tmp_path,
+                    as_of_date=target_day,
+                    wider_rel=Path("wider"),
+                    sp500_backfill_rel=Path("backfill"),
+                    live_auth_rel=Path("authority"),
+                    settings=cfg,
+                    clock_fn=lambda: datetime(2026, 11, 30, 22, tzinfo=UTC),
+                )
+            assert (manifest_path.read_bytes(), prior_roster_path.read_bytes()) == saved_bytes
+            return
+
+        rep = live_cohort.refresh_live_mid_small_authorities(
+            root=tmp_path,
+            as_of_date=target_day,
+            wider_rel=Path("wider"),
+            sp500_backfill_rel=Path("backfill"),
+            live_auth_rel=Path("authority"),
+            settings=cfg,
+            clock_fn=lambda: datetime(2026, 11, 30, 22, tzinfo=UTC),
+        )
+
+    assert rep["covered_through"] == "2026-11-30"
+    roster_out = pd.read_parquet(auth / rep["live_roster_parquet"])
+    evidence = json.loads((auth / rep["roster_inputs"]).read_text(encoding="utf-8"))
+
+    # Dated ticker resolution on 2026-11-30 for all six sector-five-v1 / unfiltered shortlist stocks
+    shortlist_sids = tuple(f"cik:{c}" for c, _ in shortlist_issuers)
+    sid_to_tk, _ = live_cohort._active_ticker_maps_on_date(roster_out, shortlist_sids, target_day)
+    assert sid_to_tk == {f"cik:{c}": tk for c, tk in shortlist_issuers}
+
+    mdrx_rows = roster_out.loc[roster_out["cik"] == mdrx_cik]
+    assert len(mdrx_rows) == 1
+    if scenario == "valid_renewal":
+        assert mdrx_rows.iloc[0]["valid_to"] == target_day
+        assert len(evidence["supplemental_owners"]) == 1
+        assert evidence["supplemental_owners"][0]["verified_through"] == "2026-11-30"
+        assert evidence["delisted_owners"] == []
+    else:
+        assert scenario == "verified_otc_termination"
+        assert mdrx_rows.iloc[0]["valid_to"] == prior_day
+        assert evidence["supplemental_owners"] == []
+        assert len(evidence["delisted_owners"]) == 1
+        assert evidence["delisted_owners"][0]["termination_basis"] == "reviewed_otc_termination"
+        assert evidence["delisted_owners"][0]["delisting_form"] == "15-12G"
+        assert evidence["delisted_owners"][0]["terminal_valid_to"] == "2026-11-27"
+        # MDRX is NOT active on 2026-11-30 after its dated OTC termination!
+        mdrx_map, _ = live_cohort._active_ticker_maps_on_date(roster_out, (f"cik:{mdrx_cik}",), target_day)
+        assert mdrx_map == {}

@@ -155,6 +155,64 @@ def audit_pick(symbol, attempts, observations, entry, now, budget, research_leg,
     }
 
 
+def execution_parity_summary(
+    rows,
+    total_budget,
+    *,
+    min_deployed_share=0.95,
+    max_weight_distortion_pp=2.0,
+):
+    """Quantify capital deployment and equal-weight distortion across one paper basket.
+
+    Flags baskets whose partial/missing fills leave excess idle cash or skew realized
+    weights away from the equal-weight research specification.
+    """
+    target_total = float(total_budget)
+    n_picks = len(rows)
+    target_weight_pct = (100.0 / n_picks) if n_picks else 0.0
+    priced_rows = [r for r in rows if r.get("filled_usd") is not None]
+    all_priced = len(priced_rows) == n_picks and n_picks > 0
+    deployed_usd = sum(float(r["filled_usd"]) for r in priced_rows) if all_priced else None
+    deployed_share = (deployed_usd / target_total) if (deployed_usd is not None and target_total > 0) else None
+    idle_unfilled_usd = (target_total - deployed_usd) if deployed_usd is not None else None
+
+    actual_weights_pct = {}
+    max_distortion_pp = None
+    if deployed_usd is not None and deployed_usd > 0:
+        for r in rows:
+            actual_weights_pct[r["symbol"]] = 100.0 * float(r["filled_usd"]) / deployed_usd
+        max_distortion_pp = max(abs(w - target_weight_pct) for w in actual_weights_pct.values())
+    elif all_priced:
+        for r in rows:
+            actual_weights_pct[r["symbol"]] = 0.0
+        max_distortion_pp = target_weight_pct
+
+    parity_issues = []
+    if not all_priced:
+        parity_issues.append("unpriced_or_empty_basket")
+    if deployed_share is not None and deployed_share < min_deployed_share:
+        parity_issues.append(
+            f"deployed_capital_below_threshold:{deployed_share * 100:.2f}%<{min_deployed_share * 100:.2f}%"
+        )
+    if max_distortion_pp is not None and max_distortion_pp > max_weight_distortion_pp:
+        parity_issues.append(
+            f"weight_distortion_exceeds_threshold:{max_distortion_pp:.2f}pp>{max_weight_distortion_pp:.2f}pp"
+        )
+    return {
+        "target_total_usd": target_total,
+        "deployed_usd": deployed_usd,
+        "idle_unfilled_usd": idle_unfilled_usd,
+        "deployed_share": deployed_share,
+        "target_equal_weight_pct": target_weight_pct,
+        "actual_weights_pct": actual_weights_pct,
+        "max_weight_distortion_pp": max_distortion_pp,
+        "min_deployed_share_threshold": min_deployed_share,
+        "max_weight_distortion_pp_threshold": max_weight_distortion_pp,
+        "parity_gradeable": all_priced and not parity_issues,
+        "parity_issues": parity_issues,
+    }
+
+
 def exit_reconciliation(rows, saved_orders, exit_time, now, period, completed):
     """Reconcile cumulative broker sell fills to actual entry quantities; leave outstanding shares open."""
     details = []
@@ -301,7 +359,12 @@ def audit_cycle(review, state, output, worker, now, destination):
         if sid in matched and matched[sid] != symbol:
             row["flags"].append("entry_symbol_changed")
         rows.append(row)
-    complete = not issues and all(r["status"] == "filled" and r["accepted_orders"] == 1 and not r["flags"] for r in rows)
+    parity = execution_parity_summary(rows, Decimal(str(review["TotalUsd"])))
+    complete = (
+        not issues
+        and parity["parity_gradeable"]
+        and all(r["status"] == "filled" and r["accepted_orders"] == 1 and not r["flags"] for r in rows)
+    )
     report = {
         "as_of_utc": now.isoformat(),
         "decision_sha256": review["DecisionHash"],
@@ -311,6 +374,7 @@ def audit_cycle(review, state, output, worker, now, destination):
         "worker_observed": cycle.get("TimestampUtc"),
         "status": "pending_open" if now < entry else "verified" if complete else "review_required",
         "issues": issues,
+        "execution_parity": parity,
         "picks": rows,
         "exit_comparison": exit_reconciliation(
             rows, saved_orders, datetime.fromisoformat(decision["exit"]), now, period, ledger.get("Completed", False)
