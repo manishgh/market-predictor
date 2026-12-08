@@ -77,6 +77,7 @@ Three cases illustrate why the timestamp and the economic exposure matter.
 
 ## Retained authorities and blockers
 
+- The December review archive includes the Catalyst migration, Carbon fixes, roster scheduling, overnight SEC collection and four-way model reviews. [Review folders and verified links](../../data/reports/review_archive/README.md)
 - **Persisted research model (`research_only = true`, `actionable = false`):** `data/research/research_lane/models/mid_small_beta_neutral_sec_xgb` (`_manifest.json` SHA-256 `cd18356701f35b44c884d9f587a8e14ed7473878f12f75e2ec27548b4d8ebf04`, feature contract SHA-256 `d244cea55bde7b79c22167da6bc83ad315f5165b33fbb3a39826b32d022b868e`).
 - **Original November snapshots (preserved read-only):** `data/research/research_lane/forward_records/2026-11-16..2026-11-20`. Audited in `data/research/research_lane/forward_evaluations/prospective_audit_step8` (`3/5` recorded after entry; `0/5` qualify for `mid_small_beta_neutral_sec_xgb`).
 - **Retrospective CLI parity replay (`non-prospective diagnostic`):** `data/research/research_lane/forward_records_retrospective_replay_step8/{2024-04-16,2024-04-30}` and `data/research/research_lane/forward_evaluations/retrospective_replay_step8` (`0.0` max abs score/feature/return difference vs. batch across `741` `cik:` stocks).

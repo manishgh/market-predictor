@@ -90,6 +90,13 @@ Words such as "correctness", "readiness", "integrity", "validation" or "blocked"
 must not substitute for an explanation. Use plain, specific language and explain any
 technical term that is necessary, immediately where it appears.
 
+In portfolio reports and chat updates, write what the strategy actually did. Say
+what it bought, how much it invested, where the remaining money went, and when
+it sold. Spell out model inputs and comparison periods. For example, write
+“buy the five selected stocks and keep unused money in cash.” Introduce SPY as
+the fund that tracks the S&P 500 and define maximum drawdown as the largest
+drop from a previous portfolio high, with the measurement frequency.
+
 When reporting a problem, limitation or reason to stop, explain what was observed,
 what is missing or failing, which exact action it prevents, why that action would
 produce an incorrect or misleading result, and what concrete step resolves it.
