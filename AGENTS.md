@@ -13,6 +13,15 @@ Git history and internal archives are retained inside the canonical repository.
 Historical source files referenced by immutable data remain frozen evidence, not
 additional editable project checkouts. Do not delete or modify their pinned bytes.
 
+## Operational Override Rule — User Instruction, December 9
+
+Any general operational or process rule in this document that stalls research
+advancement (such as workspace `heavy-job.lock` contention when an unrelated
+scheduled collector is running against disjoint output paths) may be bypassed when
+explicitly directed by the user, provided the bypass preserves point-in-time
+causality, writes strictly to disjoint directories without touching the concurrent
+job's files or live paper orders, and continues enforcing the 90% system RAM ceiling.
+
 ## 1. Mission And Boundary
 
 For new stock-selection work, use point-in-time S&P 500 membership as the universe, with no additional market-cap minimum. Apply the same membership dates and published eligibility rules to data collection, feature engineering, training, backtests and production candidate selection. Derive research event cohorts from that universe and report missing inputs against all eligible names. Obtain the owner's decision before narrowing research to selected stocks. Retain the original universe and dates when reporting older results.

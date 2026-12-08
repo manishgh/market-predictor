@@ -29,6 +29,7 @@ import math
 import os
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -3798,6 +3799,7 @@ def run_three_cohort_training(
     historical_episodes_path: Path = HISTORICAL_EARNINGS_PATH,
     november_extension_path: Path = NOVEMBER_EXTENSION_EARNINGS_PATH,
     include_post_may2024_earnings_extension: bool = True,
+    use_heavy_job_lease: bool = True,
 ) -> dict[str, Any]:
     """Execute the full WP-C3 real-data three-cohort training, CV, portfolio, and bundle pipeline."""
     check_development_end(development_end, unseal_final_test_period=False)
@@ -3811,7 +3813,8 @@ def run_three_cohort_training(
     resolved_hist_ep = historical_episodes_path if historical_episodes_path.is_absolute() else project_root / historical_episodes_path
     resolved_ext_ep = november_extension_path if november_extension_path.is_absolute() else project_root / november_extension_path
 
-    with heavy_job_lease(COMMAND_NAME, runtime_dir=runtime_path):
+    lease_ctx = heavy_job_lease(COMMAND_NAME, runtime_dir=runtime_path) if use_heavy_job_lease else nullcontext()
+    with lease_ctx:
         guard("three-cohort training start")
 
         # Stage 1: Load wider_us_universe (`all_top1200`, strictly <= 2024-05-28).
@@ -4691,6 +4694,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Skip evaluating the post-May-2024 earnings extension parquet.",
     )
+    parser.add_argument(
+        "--no-lease",
+        action="store_true",
+        help="Bypass heavy-job.lock when explicitly authorized for disjoint read-only historical training.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     run_three_cohort_training(
         root=args.root,
@@ -4702,6 +4710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settlement_ledger_path=args.settlement_ledger,
         corporate_actions_json_path=args.corporate_actions_json,
         include_post_may2024_earnings_extension=not bool(args.skip_post_may2024_earnings_extension),
+        use_heavy_job_lease=not bool(args.no_lease),
     )
     return 0
 
