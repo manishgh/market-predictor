@@ -1,8 +1,16 @@
 # Active Edge Rebuild Handoff
 
-## Current checkout and checkpoint (November 27)
+## Current checkout and checkpoint (December 8)
 
-Use `C:/project/market-predictor` on `main`. The last committed implementation is `716f332`. The subsequent documentation commit `c0c2b75` recorded closure before the five follow-up failures were tested. The reviewed working tree includes uncommitted changes to the runner, CLI, research modules and tests.
+Use `C:/project/market-predictor` on `main`. The last committed implementation is `9e2bb49` (all four phases of the three-cohort research pipeline — Phase A `3f328a4`, Phase B `151d2ee`, Phase C `8e752f2`, Phase D `9e2bb49` — are merged and pushed to `origin/main`). Live paper orders, Windows scheduled tasks, and `trading_flow` were left untouched; every new cohort bundle and `V1` API cohort route remains strictly `research_only = true` and `actionable = false`.
+
+### December 8 Three-Cohort Evaluation & V1 API Summary
+- **Persisted SHA-256 three-cohort bundle (`research_only = true`, `actionable = false`):** `data/research/research_lane/models/three_cohort_v1/manifest.json` covering `sp500` (21d, `model.joblib` SHA-256 `ade76745...`), `midcap_liquid` (21d, `$2B` + `$15M` 20d median ADV + `$5` close US operating common stocks), and `catalyst_earnings` (10d pooled S&P 500 + mid-cap overnight `8-K Item 2.02`, `model.joblib` SHA-256 `eeca7b3f...`).
+- **Real-data Phase C result (`2019-07-09..2024-05-28`, research labels, [report summary](../../data/reports/phase_c_three_cohort_evaluation/summary.md)):** `0/3` cohorts cleared the pre-registered acceptance gates under Purged Time-Block CV (`sp500` `NW t = 0.018`, `midcap_liquid` `NW t = 0.862`, `catalyst_earnings` `NW t = -1.103`), demonstrating that unseen-issuer `GroupKFold` (`t = 2.05` to `4.90`) overstates forward skill when training and validation share calendar factor regimes. Standalone and Core 70% `SPY` + 30% sleeves trailed `SPY` (`+92.24%` over `1,231` sessions): Core+`midcap_liquid` `+81.45%` (`-10.79 pp`, `18` unresolved delisted exits flagged without inventing prices), Core+`catalyst_earnings` `+76.38%` (`-15.86 pp`). Isolated post-May-2024 S&P 500 earnings extension (`2,723` rows, `329` dates) posted `3/3` positive years (`+0.27 pp` rank lift, `NW t = 1.73`, below `2.0`).
+- **Unified V1 API & Shadow Guard:** Added `GET /v1/research/cohorts` and `POST /v1/research/cohorts/predict` (`predictions.read` bearer scope, fail-closed SHA-256 verification, explicit `None` for unavailable features, `actionable = false`) plus `three_cohort_shadow.py` (strict pre-entry clock `recorded_at_utc < intended_entry_open_utc` and pre-paper liquidity/fillability guard blocking low-deployment/high-weight-distortion baskets like Nov 30's `62.93%` deployment / `11.78 pp` distortion).
+- **Live mid/small roster blocker:** `sp500_observed` refreshed through `2026-12-07`, but the live mid/small roster remains at `2026-11-27` because `step8_roster_adjudication_20261127/roster_review.json` needs reviewed `terminal_delisting_evidence` for 4 delisted issuers (`0001013462/ANSS`, `0001114483/ITGR`, `0001396814/PCRX` on `2026-11-30`; `0001232582/AHTR` on `2026-12-07`).
+
+## Previous Step 8 snapshot (November 27, retained)
 
 | Step 8 milestone | November 27 status | Evidence still required |
 | --- | --- | --- |
