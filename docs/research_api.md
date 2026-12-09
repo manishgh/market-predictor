@@ -1,20 +1,75 @@
-# Research return API V1
+# Research & Three-Cohort API V1
 
-The canonical V1 application provides six trained specifications: technical,
-relationships and news profiles, each with ridge and XGBoost. All research
-responses are non-actionable. A trained model is not a promoted release, and
-these routes grant no trading admission.
+All research endpoints are mounted under the canonical `/v1/` FastAPI service (`src/market_predictor/api.py`) and require Bearer authentication with the `predictions.read` scope. Every research response is strictly non-actionable (`research_only: true`, `actionable: false`) and never grants broker trading authority.
 
-Start the optional workbench using the factory command in [README](../README.md).
-Use its bearer-token field, or send `Authorization: Bearer <token>`. Development
-mode requires `API_ENVIRONMENT=development`, `API_AUTH_MODE=development` and a
-private `API_DEVELOPMENT_BEARER_TOKEN` of at least 32 characters. Entra mode uses
-its configured issuer, audience and local JWKS. The routes require
-`predictions.read`; a missing token returns 401 and insufficient scope returns 403.
+Start the server using `configs/runs/api_server.toml` settings (see [README.md](../README.md)):
 
-In development, open `/docs`, select **Authorize**, enter the token and use
-**Try it out**. `/openapi.json` contains the same schemas, examples and error
-models. Entra mode disables both documentation endpoints.
+```powershell
+$env:API_ENVIRONMENT = "development"
+$env:API_AUTH_MODE = "development"
+$env:API_DEVELOPMENT_BEARER_TOKEN = "replace-with-a-private-token-at-least-32-chars"
+.venv\Scripts\uvicorn.exe market_predictor.api:create_app --factory --host 127.0.0.1 --port 8000
+```
+
+In development mode, open `/docs` (Swagger UI) or `/openapi.json`. In `entra` production mode, interactive docs are disabled and JWT verification uses the configured issuer, audience, and local JWKS.
+
+---
+
+## Three-Cohort & Two-Signal Endpoints (Active Research Surface)
+
+These routes serve SHA-256-verified outputs from `data/research/research_lane/models/three_cohort_v1` across the three active equity cohorts: `sp500`, `midcap_liquid`, and `catalyst_earnings`.
+
+### `GET /v1/research/cohorts`
+
+Lists all three cohorts, their bundle SHA-256 digests, model names, horizons, saved out-of-sample session date ranges, pre-registered acceptance flags, and explicit `actionable: false` governance status.
+
+```powershell
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/v1/research/cohorts" `
+  -Headers @{ Authorization = "Bearer $env:API_DEVELOPMENT_BEARER_TOKEN" }
+```
+
+### `POST /v1/research/cohorts/predict`
+
+Returns ranked out-of-sample cohort candidates for an exact saved `session_date`, exposing **separate** `technical_signal` (Signal 1: momentum/trend rank) and `catalyst_news_signal` (Signal 2: SEC filings, direct-issuer news, `-7%` high-volume shock, `VIX > VIX3M` panic, and binary clinical-biotech flags) alongside `combined_signal_action`.
+
+**Request (`extra="forbid"`):**
+
+```json
+{
+  "cohort": "sp500",
+  "session_date": "2024-05-28",
+  "top_k": 5,
+  "exclude_binary_biotech": true
+}
+```
+
+- `cohort`: `"sp500"`, `"midcap_liquid"`, or `"catalyst_earnings"`.
+- `session_date`: exact ISO `YYYY-MM-DD` date present in the verified bundle (no silent substitution of nearby dates).
+- `top_k`: integer `1..100` (default `15`).
+- `exclude_binary_biotech`: boolean (default `true`; filters SIC `2834`/`2836` clinical-trial biotech names).
+- `tickers`: optional list of up to `100` canonical US symbols to filter the returned cross-section.
+
+**Key Response Fields (`200 OK`):**
+
+| Field | Type | Meaning |
+|---|---|---|
+| `research_only` / `actionable` | `bool` | Always `true` / `false` in research mode |
+| `bundle_manifest_sha256` | `string` | SHA-256 digest of the verified `manifest.json` |
+| `cohort`, `model_name`, `session_date` | `string` | Resolved cohort, active estimator, and scoring date |
+| `ranked_candidates[]` | `array` | Ordered top-K candidates with `rank`, `ticker`, `security_id`, `sector`, `score`, `risk_flags`, `unavailable_features` |
+| `ranked_candidates[].technical_signal` | `object` | Signal 1 (`score`, `momentum_rank_pct`, `above_sma50`, `above_sma200`, `action`: `BUY`/`HOLD`/`SELL`/`UNAVAILABLE`, `reason`) |
+| `ranked_candidates[].catalyst_news_signal` | `object` | Signal 2 (`state`: `POSITIVE`/`NEUTRAL`/`NEGATIVE`/`UNAVAILABLE`, `negative_news_or_filing_trigger`, `negative_shock_trigger`, `macro_vix_panic_trigger`, `binary_biotech`, `reasons[]`) |
+| `ranked_candidates[].combined_signal_action` | `string` | Priority-resolved decision (`SELL_MACRO_PANIC` > `SELL_NEGATIVE_NEWS` > `VETO_NEGATIVE_CATALYST` > `UNAVAILABLE` > `SELL_TECHNICAL` > `BUY` > `HOLD`) |
+
+**Null vs. Zero Semantics & Error Codes:**
+- Missing inputs remain `null` and appear in `unavailable_features[]` — never coerced to `0.0`.
+- `401` missing/invalid token, `403` missing `predictions.read` scope, `404` unknown `session_date`, `409` bundle SHA-256 tamper/integrity conflict, `422` validation error (unknown fields or bad symbol), `429` rate limit exceeded, `503` bundle unavailable or memory guard active.
+
+---
+
+## Legacy Six-Specification Return Endpoints
+
+The canonical V1 application also retains six earlier historical return specifications (`technical`, `relationships`, and `news` profiles, each with ridge and XGBoost) under the same non-actionable `predictions.read` boundary.
 
 ## Requests
 

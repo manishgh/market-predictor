@@ -12,11 +12,18 @@ instructions, and a consumer must never treat them as trading authority.
 
 ## Endpoints
 
-- `POST /v1/predictions/swing`: the only prediction endpoint.
+- `POST /v1/predictions/swing`: canonical governed swing prediction endpoint (`predictions.read`).
 - `GET /v1/health/live`: 200 while the process runs.
 - `GET /v1/health/ready`: 200 only when a promoted model, live inputs and an actionable
   drift assessment are all available; otherwise 503. Nothing is promoted today, so a
   deployment answers 503.
+- `GET /v1/operations/health`: operational readiness and dependency summary (`operations.read`).
+- `GET /v1/metrics`: Prometheus-style runtime and inference metrics (`metrics.read`).
+- Research-only `/v1/research/*` endpoints (`GET /v1/research/cohorts`,
+  `POST /v1/research/cohorts/predict`, `GET /v1/research/models`,
+  `POST /v1/research/predict`, `POST /v1/research/forecast`) are documented in
+  [docs/research_api.md](../research_api.md) and always carry `research_only = true`
+  and `actionable = false`.
 
 Authentication follows the deployment (`Authorization: Bearer <token>`).
 
