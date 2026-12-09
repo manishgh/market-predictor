@@ -27,12 +27,6 @@ from market_predictor.collection.prospective_broker_actions import (
 from market_predictor.collection.prospective_sip_session import collect_prospective_sip_session
 from market_predictor.config import get_settings
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.swing_broker_specialists import (
-    train_swing_broker_specialists,
-)
-from market_predictor.edge_rebuild.swing_event_ablation import (
-    publish_swing_analyst_revision_ablation,
-)
 from market_predictor.edge_rebuild.swing_history_acquisition import (
     publish_swing_history_acquisition_plan,
 )
@@ -348,90 +342,6 @@ def register_edge_rebuild_commands(app: typer.Typer, console: Any) -> None:
                 "blocked_families": result.manifest["blocked_families"],
                 "production_ready": False,
                 "directory": str(result.directory),
-            }
-        )
-
-    @app.command("publish-edge-swing-analyst-revision-ablation")
-    @serialized_heavy_job("publish-edge-swing-analyst-revision-ablation")
-    def publish_edge_swing_analyst_revision_ablation(
-        technical_panel_dir: Path = typer.Option(
-            ...,
-            help="Current catalyst-independent technical swing panel.",
-        ),
-        event_authority_dir: list[Path] = typer.Option(
-            ...,
-            "--event-authority-dir",
-            help="Issuer event-family authority; pass the two historical eras.",
-        ),
-        precision_audit_dir: list[Path] = typer.Option(
-            ...,
-            "--precision-audit-dir",
-            help="Final precision audit; pass the same two historical eras.",
-        ),
-        out_dir: Path = typer.Option(..., help="New immutable A3.4 directory."),
-        policy: Path = typer.Option(
-            Path("configs/swing_analyst_revision_ablation.toml"),
-        ),
-        contract: Path = typer.Option(
-            Path("configs/edge_rebuild_strategy_contract.toml"),
-        ),
-    ) -> None:
-        """Publish matched technical, broker-action, and combined datasets."""
-
-        result = publish_swing_analyst_revision_ablation(
-            technical_panel_directory=technical_panel_dir,
-            event_authority_directories=event_authority_dir,
-            precision_audit_directories=precision_audit_dir,
-            policy_path=policy,
-            strategy_contract=load_strategy_contract(contract),
-            output_directory=out_dir,
-        )
-        console.print(
-            {
-                "status": result["status"],
-                "prediction_rows_per_comparison_dataset": result["rows_per_profile"],
-                "unique_latest_broker_announcements": result["unique_latest_announcement_count"],
-                "profiles": result["profiles"],
-                "production_ready": result["production_ready"],
-            }
-        )
-
-    @app.command("train-edge-swing-broker-specialists")
-    @serialized_heavy_job("train-edge-swing-broker-specialists")
-    def train_edge_swing_broker_specialists(
-        source_dir: Path = typer.Option(
-            ...,
-            help="Verified A3.4 broker-action comparison directory.",
-        ),
-        out_dir: Path = typer.Option(
-            ...,
-            help="New immutable development experiment directory.",
-        ),
-        policy: Path = typer.Option(
-            Path("configs/swing_broker_action_specialists.toml"),
-        ),
-        contract: Path = typer.Option(
-            Path("configs/edge_rebuild_strategy_contract.toml"),
-        ),
-        swing_training_policy: Path = typer.Option(
-            Path("configs/edge_rebuild_swing_training.toml"),
-        ),
-    ) -> None:
-        """Train the swing broker-action specialists frozen by the supplied policy."""
-
-        result = train_swing_broker_specialists(
-            source_directory=source_dir,
-            output_directory=out_dir,
-            policy_path=policy,
-            strategy_contract_path=contract,
-            swing_training_policy_path=swing_training_policy,
-        )
-        console.print(
-            {
-                "status": result["status"],
-                "specialists": {item["specialist"]: item["status"] for item in result["specialists"]},
-                "locked_test_outcomes_read": result["locked_test_outcomes_read"],
-                "promotion_permitted": result["promotion_permitted"],
             }
         )
 
