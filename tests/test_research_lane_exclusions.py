@@ -13,10 +13,16 @@ import pandas as pd
 import pytest
 
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.core.run_config import ExclusionsRunConfig, load_run_config
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.research_lane import live_cohort
 from market_predictor.research_lane.live_cohort import _extend_roster_spans
-from market_predictor.research_lane.run_config import ExclusionsRunConfig, load_run_config
+from market_predictor.universe.exclusions import (
+    DEFAULT_EXCLUSIONS_REL,
+    SecurityExclusionRegistry,
+    format_exclusion_audit_record,
+    load_security_exclusions,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPO_EXCLUSIONS_TOML = REPO_ROOT / "configs" / "runs" / "exclusions.toml"
@@ -398,3 +404,28 @@ def test_load_decision_date_cohort_masks_live_in_span_only_from_excluded_date(
             exclusions_path=tmp_path / "does_not_exist.toml",
             settings=SimpleNamespace(),  # type: ignore[arg-type]
         )
+
+
+def test_security_exclusion_registry_point_in_time_queries(tmp_path: Path) -> None:
+    """SecurityExclusionRegistry provides cohort-agnostic causal exclusion queries and audit records."""
+    assert DEFAULT_EXCLUSIONS_REL == Path("configs/runs/exclusions.toml")
+    cfg, resolved = load_security_exclusions(REPO_ROOT)
+    assert cfg is not None
+    assert resolved == REPO_EXCLUSIONS_TOML
+
+    registry = SecurityExclusionRegistry.from_path(REPO_ROOT)
+    assert not registry.is_empty
+    assert registry.config_sha256 == cfg.config_sha256()
+    assert not registry.is_excluded(cik="1013462", ticker="anss", as_of_date=date(2026, 12, 8))
+    assert registry.is_excluded(cik="1013462", ticker="anss", as_of_date=date(2026, 12, 9))
+    entry = registry.exclusion_for(cik="0001013462", ticker="ANSS", as_of_date=date(2026, 12, 9))
+    assert entry is not None
+    record = format_exclusion_audit_record(entry, terminal_valid_to=date(2026, 12, 8))
+    assert record["cik"] == "0001013462"
+    assert record["reason_code"] == "delisted_acquired"
+    assert record["terminal_valid_to"] == "2026-12-08"
+
+    empty_registry = SecurityExclusionRegistry.from_path(tmp_path)
+    assert empty_registry.is_empty
+    assert empty_registry.config_sha256 is None
+    assert empty_registry.active_for_date(date(2026, 12, 9)) == {}

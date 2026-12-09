@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import pandas as pd
@@ -29,7 +28,6 @@ from market_predictor.commands.swing_holding_materialization import register_hol
 from market_predictor.commands.swing_research import register_swing_research_commands
 from market_predictor.config import Settings, get_settings
 from market_predictor.data_quality import sanitize_events_frame
-from market_predictor.features import add_finbert, add_finbert_with_scorer, events_to_frame
 from market_predictor.global_context import score_flashpoints
 from market_predictor.price import fetch_daily_prices, fetch_intraday_prices
 from market_predictor.promotion_audit import (
@@ -39,8 +37,10 @@ from market_predictor.promotion_audit import (
     build_walk_forward_profitability_audit,
 )
 from market_predictor.schemas import NewsEvent
+from market_predictor.sentiment import add_finbert, add_finbert_with_scorer, events_to_frame
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.finviz import FinvizSource
+from market_predictor.sources.finviz_news_parser import redact_finviz_auth, redact_url_query
 from market_predictor.sources.sec import SecSource
 
 app = typer.Typer(help="Build and serve audited long-only swing market predictions.")
@@ -410,12 +410,11 @@ FINVIZ_DEFAULT_CAPS = {
 
 
 def _redact_url_query(url: str) -> str:
-    parts = urlsplit(url)
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "<redacted>", parts.fragment))
+    return redact_url_query(url)
 
 
 def _redact_finviz_auth_text(value: object) -> str:
-    return re.sub(r"auth=[^&\s]+", "auth=<redacted>", str(value))
+    return redact_finviz_auth(value)
 
 
 def _finviz_export_url(base_url: str, filters: list[str], auth: str) -> str:

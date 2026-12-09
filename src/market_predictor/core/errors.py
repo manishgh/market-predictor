@@ -21,3 +21,7 @@ class ArtifactIntegrityError(MarketPredictorError):
 
 class PromotionGateError(MarketPredictorError):
     """A model failed one or more predeclared promotion gates."""
+
+
+class SealedPeriodError(ValueError):
+    """Raised when an operation would read rows inside the sealed final-test period."""

@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.company_facts import (
+from market_predictor.core.errors import SealedPeriodError
+from market_predictor.features.fundamentals.sec_company_facts import (
     DILUTED_SHARES_TAG,
     INCOMPLETE_HISTORY,
     NOT_YET_REPORTED,
@@ -26,7 +27,6 @@ from market_predictor.research_lane.company_facts import (
     standardized_change,
     trailing_year,
 )
-from market_predictor.research_lane.panel import SealedPeriodError
 
 REVENUE = "us-gaap:Revenues"
 NET_INCOME = "us-gaap:NetIncomeLoss"
@@ -77,7 +77,7 @@ def test_reader_rejects_late_rows_if_the_filter_were_bypassed(tmp_path: Path, mo
     path = tmp_path / "company_facts.json"
     path.write_text(json.dumps(_companyfacts({ASSETS: [{"end": "2024-03-31", "val": 1, "accn": "x",
                                                         "filed": "2024-06-01"}]})), encoding="utf-8")
-    import market_predictor.research_lane.company_facts as module
+    import market_predictor.features.fundamentals.sec_company_facts_schema as module
     monkeypatch.setattr(module, "keep_filed_by", lambda document, last: (
         {ASSETS: [fact(ASSETS, None, "2024-03-31", 1, "2024-06-01")]}, module.Counter()))
     with pytest.raises(SealedPeriodError):

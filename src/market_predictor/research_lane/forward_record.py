@@ -15,13 +15,10 @@ inside `[max(2026-07-09, close_utc - 30d), close_utc(as_of_date)]` from Finviz E
 """
 from __future__ import annotations
 
-import csv
 import gc
 import hashlib
-import io
 import json
 import os
-import re
 import shutil
 import time as time_mod
 from collections.abc import Callable, Mapping
@@ -29,7 +26,6 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Final, cast
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import numpy.typing as npt
@@ -86,6 +82,11 @@ from market_predictor.research_lane.prospective_contracts import (
 from market_predictor.research_lane.sec_filings import event_rows
 from market_predictor.research_lane.trial_log import git_identity
 from market_predictor.sources.alpaca import AlpacaSource
+from market_predictor.sources.finviz_news_parser import (
+    FINVIZ_ELITE_NEWS_URL,
+    parse_finviz_elite_news_csv,
+    redact_finviz_auth,
+)
 from market_predictor.sources.sec import SecSource, _descriptor_overlaps, _validated_descriptor, validated_submission_columns
 
 FORWARD_RECORD_DIRECTORY: Final = Path("data/research/research_lane/forward_records")
@@ -94,20 +95,11 @@ FORWARD_LOG_NAME: Final = "forward_log.jsonl"
 HISTORICAL_SEALED_END: Final = date(2026, 7, 8)
 POST_CLOSE_SETTLEMENT_ET: Final = time(16, 20)
 RECORD_FORWARD_COMMAND: Final = "record-forward-research-scores"
-FINVIZ_ELITE_NEWS_URL: Final = "https://elite.finviz.com/news_export.ashx"
 SEC_COMPANY_TICKERS_URL: Final = "https://www.sec.gov/files/company_tickers.json"
 DEFAULT_CATALYST_TOP_K: Final = 100
 FROZEN_PROSPECTIVE_CANDIDATES: Final[tuple[dict[str, Any], ...]] = tuple(
     spec.to_dict() for spec in FROZEN_PROSPECTIVE_CANDIDATE_SPECS
 )
-
-
-def redact_finviz_auth(value: object, token: str | None = None) -> str:
-    """Scrub `auth=` query tokens and explicit secret strings from transport errors or URLs."""
-    text = re.sub(r"(?i)(auth=)[^&\s\"']+", r"\1<REDACTED>", str(value))
-    if token:
-        text = text.replace(token, "<REDACTED>")
-    return text
 
 
 def _default_ticker_for_security_id(sec_id: str, ticker_map: Mapping[str, str] | None = None) -> str:
@@ -208,64 +200,6 @@ def _fetch_live_prospective_panel(
         unseal_final_test_period=unseal_final_test_period,
         settings=settings,
     )
-
-
-def parse_finviz_elite_news_csv(
-    csv_text: str,
-    *,
-    ticker: str,
-    security_id: str | None = None,
-    window_start_utc: datetime,
-    cutoff_utc: datetime,
-    unseal_final_test_period: bool = False,
-) -> list[dict[str, Any]]:
-    """Parse Finviz Elite `news_export.ashx` (`v=3`) CSV rows strictly inside `[window_start_utc, cutoff_utc]`."""
-    sealed_end_utc = datetime(2026, 7, 8, 23, 59, 59, tzinfo=UTC)
-    if not unseal_final_test_period and window_start_utc <= sealed_end_utc:
-        raise SealedPeriodError("Finviz Elite live window cannot overlap sealed period <= 2026-07-08")
-
-    eastern = ZoneInfo(MARKET_TIMEZONE)
-    symbol = ticker.upper().strip()
-    resolved_sid = security_id or f"ticker:{symbol}"
-    reader = csv.DictReader(io.StringIO(csv_text))
-    items: list[dict[str, Any]] = []
-    for row in reader:
-        title = str(row.get("Title") or "").strip()
-        dt_raw = str(row.get("Date") or "").strip()
-        if not title or not dt_raw:
-            continue
-        parsed_ny: datetime | None = None
-        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
-            try:
-                parsed_ny = datetime.strptime(dt_raw, fmt).replace(tzinfo=eastern)
-                break
-            except ValueError:
-                continue
-        if parsed_ny is None:
-            continue
-        pub_utc = parsed_ny.astimezone(UTC)
-        if not unseal_final_test_period and pub_utc <= sealed_end_utc:
-            continue
-        if pub_utc < window_start_utc or pub_utc > cutoff_utc:
-            continue
-        url = str(row.get("Url") or "").strip()
-        category = str(row.get("Category") or "").strip()
-        provider = str(row.get("Source") or "").strip()
-        ev_hash = hashlib.sha256(f"finviz|{symbol}|{pub_utc.isoformat()}|{title}|{url}".encode()).hexdigest()[:20]
-        items.append({
-            "event_id": f"finviz:{ev_hash}",
-            "security_id": resolved_sid,
-            "ticker": symbol,
-            "source_family": "finviz",
-            "provider_source": provider,
-            "provider_category": category,
-            "sec_form": "",
-            "structured_catalyst": "",
-            "feature_available_at_utc": pub_utc.isoformat(),
-            "title": title,
-            "url": url,
-        })
-    return items
 
 
 def _extract_live_sec_catalysts_and_company(

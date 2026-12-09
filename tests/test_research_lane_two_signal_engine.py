@@ -8,7 +8,7 @@ import joblib
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.two_signal_engine import (
+from market_predictor.features.signals import (
     CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
     CatalystNewsSignal,
     ContinuousMomentumTwoSignalEstimator,

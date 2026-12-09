@@ -9,8 +9,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from market_predictor.research_lane import three_cohort_shadow, train_three_cohorts
-from market_predictor.research_lane.run_config import (
+from market_predictor.core.run_config import (
     ApiServerRunConfig,
     ExclusionEntry,
     ExclusionsRunConfig,
@@ -21,6 +20,7 @@ from market_predictor.research_lane.run_config import (
     load_any_run_config,
     load_run_config,
 )
+from market_predictor.research_lane import three_cohort_shadow, train_three_cohorts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNS_DIR = REPO_ROOT / "configs" / "runs"

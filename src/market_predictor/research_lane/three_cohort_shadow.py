@@ -1496,7 +1496,7 @@ def run_shadow_smoke_check_from_bundle(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point to record and verify an immutable three-cohort shadow snapshot."""
-    from market_predictor.research_lane.run_config import (
+    from market_predictor.core.run_config import (
         ShadowDailyRunConfig,
         load_run_config,
     )

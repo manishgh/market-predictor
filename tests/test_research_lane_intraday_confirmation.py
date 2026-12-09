@@ -12,7 +12,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
-from market_predictor.research_lane.intraday_confirmation import (
+from market_predictor.features.intraday import (
     DAY1_CONFIRMATION_FEATURE_NAMES,
     TRAILING_WINDOW_SESSIONS,
     Day1ConfirmationFeatures,
@@ -23,7 +23,7 @@ from market_predictor.research_lane.intraday_confirmation import (
     resolve_decision_cutoff_utc,
     row_to_day1_confirmation_features,
 )
-from market_predictor.research_lane.panel import BAR_MANIFEST, DEFAULT_DEVELOPMENT_END, PANEL_DIRECTORY
+from market_predictor.features.panel import BAR_MANIFEST, DEFAULT_DEVELOPMENT_END, PANEL_DIRECTORY
 
 
 def _make_utc_series(count: int, *, hour: int = 20, minute: int = 0) -> list[datetime]:

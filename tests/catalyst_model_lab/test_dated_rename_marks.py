@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from market_predictor.catalyst_model_lab.dated_marks import (
+from market_predictor.universe.dated_marks import (
     DEFAULT_ADJUSTED_BARS_ROOT,
     DEFAULT_SEC_IDENTITY_PATH,
     resolve_dated_ticker,

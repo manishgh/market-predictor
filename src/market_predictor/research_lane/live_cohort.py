@@ -34,6 +34,9 @@ from market_predictor.canonical.audits import CanonicalAuditReport, audit_univer
 from market_predictor.canonical.store import write_canonical_artifact
 from market_predictor.config import Settings, get_settings
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.core.run_config import (
+    ExclusionEntry,
+)
 from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.evidence.io import read_json_object
@@ -69,11 +72,6 @@ from market_predictor.research_lane.prospective_contracts import (
     parse_utc_timestamp,
     resolve_xnys_session_clock,
 )
-from market_predictor.research_lane.run_config import (
-    ExclusionEntry,
-    ExclusionsRunConfig,
-    load_run_config,
-)
 from market_predictor.research_lane.sec_filings import FILINGS_DIRECTORY, FILINGS_FILE
 from market_predictor.research_lane.wider_universe import (
     TOP_LIQUID_COUNT,
@@ -84,6 +82,15 @@ from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.http import HttpClient
 from market_predictor.sources.sec import SecSource, validated_submission_columns
 from market_predictor.sources.spglobal import observed_membership_collection as observed_source
+from market_predictor.universe.exclusions import (
+    DEFAULT_EXCLUSIONS_REL,
+)
+from market_predictor.universe.exclusions import (
+    format_exclusion_audit_record as _format_exclusion_audit_record,
+)
+from market_predictor.universe.exclusions import (
+    load_security_exclusions as _load_exclusions,
+)
 from market_predictor.universe.sp500 import observed_membership_authority as oma
 from market_predictor.universe.sp500.membership_authority import verify_membership_namespace_extension
 from market_predictor.universe.sp500.membership_history import (
@@ -115,35 +122,6 @@ SUPPLEMENTAL_OWNER_ASSETS: Final = {
 DEFAULT_SP500_BASE_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260815_v2")
 DEFAULT_SP500_CLOSED_ARCHIVE_REL: Final = Path("data/raw/index_membership/spglobal_official_20180414_20260815_v2")
 DEFAULT_SP500_CLOSED_EVENTS_REL: Final = Path("data/canonical/index_membership/spglobal_events_20180414_20260815_v3")
-DEFAULT_EXCLUSIONS_REL: Final = Path("configs/runs/exclusions.toml")
-
-
-def _load_exclusions(
-    root: Path,
-    exclusions_path: Path | None,
-) -> tuple[ExclusionsRunConfig | None, Path | None]:
-    """Load dated forward security exclusions; fail closed when an explicit path is provided."""
-    if exclusions_path is not None:
-        resolved = exclusions_path if exclusions_path.is_absolute() else root / exclusions_path
-        return load_run_config(resolved, ExclusionsRunConfig), resolved
-    candidate = root / DEFAULT_EXCLUSIONS_REL
-    if candidate.is_file():
-        return load_run_config(candidate, ExclusionsRunConfig), candidate
-    return None, None
-
-
-def _format_exclusion_audit_record(entry: ExclusionEntry, *, terminal_valid_to: date) -> dict[str, Any]:
-    """Build a canonical JSON-serializable audit record for an applied forward exclusion."""
-    record: dict[str, Any] = {
-        "cik": entry.cik,
-        "ticker": entry.ticker,
-        "excluded_from_date": entry.excluded_from_date.isoformat(),
-        "terminal_valid_to": terminal_valid_to.isoformat(),
-        "reason_code": entry.reason_code,
-    }
-    if entry.detail:
-        record["detail"] = entry.detail
-    return record
 
 
 def _applied_exclusions(

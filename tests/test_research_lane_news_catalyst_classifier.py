@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
-from market_predictor.research_lane.news_catalyst_classifier import (
+from market_predictor.catalysts.issuer_events.news_classifier import (
     NEWS_CATALYST_CATEGORIES,
     NEWS_CATALYST_FEATURE_NAMES,
     BinaryEventRiskAssessment,

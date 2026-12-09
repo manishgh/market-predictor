@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.labels import (
+from market_predictor.features.panel import (
     ENTRY_BAR_MISSING,
     EXIT_BAR_MISSING,
     KNOWN,

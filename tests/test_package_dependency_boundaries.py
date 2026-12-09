@@ -16,6 +16,7 @@ PRODUCTION_PACKAGES = (
     "universe",
     "collection",
     "catalysts",
+    "features",
     "modeling",
     "swing",
     "investment",
@@ -83,6 +84,21 @@ CATALYSTS_ALLOWED_DEPENDENCIES = (
     "market_predictor.resources",
     "market_predictor.sources",
     "market_predictor.universe",
+)
+FEATURES_ALLOWED_DEPENDENCIES = (
+    "market_predictor.canonical",
+    "market_predictor.catalysts",
+    "market_predictor.config",
+    "market_predictor.core",
+    "market_predictor.evidence",
+    "market_predictor.features",
+    "market_predictor.resources",
+    "market_predictor.sources",
+    "market_predictor.universe",
+)
+FEATURES_FORBIDDEN_EXTERNAL_DEPENDENCIES = (
+    "sklearn",
+    "xgboost",
 )
 REMOVED_PRODUCTION_MODULES = (
     "market_predictor.intraday.datasets.history_collection",
@@ -522,6 +538,49 @@ def test_catalyst_package_uses_only_approved_dependency_layers() -> None:
             violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
 
     assert not violations, "Catalyst dependency violations:\n" + "\n".join(sorted(violations))
+
+
+def test_features_package_uses_only_approved_dependency_layers_and_zero_ml_deps() -> None:
+    violations: list[str] = []
+    for path in (PACKAGE_ROOT / "features").rglob("*.py"):
+        for node, imported_name in _module_imports(path):
+            if _matches_any_dependency(imported_name, FEATURES_FORBIDDEN_EXTERNAL_DEPENDENCIES):
+                relative_path = path.relative_to(PACKAGE_ROOT.parent)
+                violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+                continue
+            if not imported_name.startswith("market_predictor."):
+                continue
+            if _matches_any_dependency(imported_name, FEATURES_ALLOWED_DEPENDENCIES):
+                continue
+            relative_path = path.relative_to(PACKAGE_ROOT.parent)
+            violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not violations, "Features dependency violations:\n" + "\n".join(sorted(violations))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        "import sklearn",
+        "from sklearn.linear_model import Ridge",
+        "import xgboost as xgb",
+        "from xgboost import XGBRegressor",
+        "from market_predictor.research_lane import panel",
+        "import market_predictor.catalyst_model_lab.dated_marks",
+        "from market_predictor.serving import service",
+        "import market_predictor.governance",
+        "from market_predictor.research import investment_features",
+    ),
+)
+def test_features_dependency_guard_recognizes_forbidden_import_forms(statement: str) -> None:
+    tree = ast.parse(statement)
+    imported_names = tuple(name for node in ast.walk(tree) for name in _imported_names(node))
+    is_forbidden = any(
+        _matches_any_dependency(name, FEATURES_FORBIDDEN_EXTERNAL_DEPENDENCIES)
+        or (name.startswith("market_predictor.") and not _matches_any_dependency(name, FEATURES_ALLOWED_DEPENDENCIES))
+        for name in imported_names
+    )
+    assert is_forbidden
 
 
 def test_removed_production_modules_have_no_imports_or_files() -> None:

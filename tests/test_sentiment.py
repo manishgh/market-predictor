@@ -5,8 +5,11 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from market_predictor.features import add_finbert_with_scorer
-from market_predictor.sentiment import _load_optional_dependency, build_sentiment_inputs
+from market_predictor.sentiment import (
+    _load_optional_dependency,
+    add_finbert_with_scorer,
+    build_sentiment_inputs,
+)
 
 
 class _FakeScorer:

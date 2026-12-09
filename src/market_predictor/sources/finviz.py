@@ -8,6 +8,12 @@ import requests
 from bs4 import BeautifulSoup
 
 from market_predictor.schemas import NewsEvent
+from market_predictor.sources.finviz_news_parser import (
+    FINVIZ_ELITE_NEWS_URL,
+    parse_finviz_elite_news_csv,
+    redact_finviz_auth,
+    redact_url_query,
+)
 
 
 class FinvizSource:
@@ -86,3 +92,12 @@ class FinvizSource:
     def _provider_from_title(title: str) -> str | None:
         match = re.search(r"\(([^()]+)\)\s*$", title)
         return match.group(1) if match else None
+
+
+__all__ = [
+    "FINVIZ_ELITE_NEWS_URL",
+    "FinvizSource",
+    "parse_finviz_elite_news_csv",
+    "redact_finviz_auth",
+    "redact_url_query",
+]

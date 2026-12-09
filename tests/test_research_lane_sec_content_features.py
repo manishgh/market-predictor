@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.sec_content_features import (
+from market_predictor.catalysts.sec_filings.content_features import (
     SEC_CONTENT_FEATURE_NAMES,
     SecFilingRecord,
     assemble_sec_content_features,

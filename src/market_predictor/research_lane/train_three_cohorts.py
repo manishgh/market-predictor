@@ -3858,7 +3858,7 @@ def run_three_cohort_training(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    from market_predictor.research_lane.run_config import (
+    from market_predictor.core.run_config import (
         ThreeCohortTrainingRunConfig,
         load_run_config,
     )

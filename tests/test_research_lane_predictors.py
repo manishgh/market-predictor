@@ -7,9 +7,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from market_predictor.research_lane.labels import HORIZONS, research_labels
-from market_predictor.research_lane.panel import ResearchPanel
-from market_predictor.research_lane.predictors import (
+from market_predictor.features.panel import HORIZONS, ResearchPanel, research_labels
+from market_predictor.features.technical.predictors import (
     COMPOSITE_GROUPS,
     EXPECTED_SIGNS,
     PREDICTOR_NAMES,

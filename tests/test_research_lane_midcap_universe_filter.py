@@ -21,7 +21,7 @@ from market_predictor.research_lane.free_backfill import (
     EXTRA_FACTS_DIR,
     existing_company_facts_paths,
 )
-from market_predictor.research_lane.midcap_universe_filter import (
+from market_predictor.universe.operating_stocks import (
     DEFAULT_MIN_ADV_USD,
     DEFAULT_MIN_MARKET_CAP_USD,
     DEFAULT_MIN_PRICE_USD,

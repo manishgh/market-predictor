@@ -10,12 +10,12 @@ import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
-from market_predictor.research_cli import app as research_app
-from market_predictor.research_lane.panel import (
+from market_predictor.features.panel import (
     SealedPeriodError,
     check_development_end,
     load_research_panel,
 )
+from market_predictor.research_cli import app as research_app
 from tests.support.research_lane_panel import POST_END_PRICE, bar_table, write_panel_files
 
 END = date(2024, 5, 28)

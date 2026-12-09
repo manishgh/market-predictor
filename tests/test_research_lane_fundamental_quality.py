@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.fundamental_quality import (
+from market_predictor.features.fundamentals import (
     FundamentalSignal,
     compute_fundamental_quality_matrices,
     evaluate_earnings_momentum_signal,

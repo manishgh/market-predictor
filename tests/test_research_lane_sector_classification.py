@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from market_predictor.research_lane.sector_classification import (
+from market_predictor.universe.sectors import (
     GICS_SECTORS,
     ISSUER_SECTOR_OVERRIDES,
     UNKNOWN_SECTOR,
