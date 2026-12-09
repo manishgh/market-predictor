@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 517" width="920" height="517" role="img" aria-label="Funded Portfolio Ablation Across Cohorts (Development 2019-07-09 to 2024-05-28)">
+  <defs>
+    <style>
+      .title { font: 700 18px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 12px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #475569; }
+      .axis-label { font: 600 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #334155; }
+      .tick { font: 400 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #64748b; }
+      .val { font: 600 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0f172a; }
+      .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #1e293b; }
+      .note { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="517" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="34" class="title">Funded Portfolio Ablation Across Cohorts (Development 2019-07-09 to 2024-05-28)</text>
+  <text x="28" y="54" class="subtitle">Loaded from phase_c_three_cohort_evaluation/report.json | SPY Benchmark = +92.24% (dashed line)</text>
+  <line x1="370.0" y1="88" x2="370.0" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="370.0" y="448" text-anchor="middle" class="tick">+0%</text>
+  <line x1="453.6" y1="88" x2="453.6" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="453.6" y="448" text-anchor="middle" class="tick">+20%</text>
+  <line x1="537.3" y1="88" x2="537.3" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="537.3" y="448" text-anchor="middle" class="tick">+40%</text>
+  <line x1="620.9" y1="88" x2="620.9" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="620.9" y="448" text-anchor="middle" class="tick">+60%</text>
+  <line x1="704.5" y1="88" x2="704.5" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="704.5" y="448" text-anchor="middle" class="tick">+80%</text>
+  <line x1="788.2" y1="88" x2="788.2" y2="430" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="788.2" y="448" text-anchor="middle" class="tick">+100%</text>
+  <line x1="755.7" y1="82" x2="755.7" y2="434" stroke="#dc2626" stroke-width="2" stroke-dasharray="5 4"/>
+  <text x="755.7" y="78" text-anchor="middle" class="val" fill="#dc2626">SPY +92.24%</text>
+  <text x="360" y="112" text-anchor="end" class="axis-label">Core 70% SPY + 30% Mid-Cap (Buffered + VIX Shield)</text>
+  <rect x="370" y="96" width="391.5" height="22" rx="4" fill="#059669"/>
+  <text x="769.5" y="111" class="val">+93.63% (+1.39 pp)</text>
+  <text x="360" y="150" text-anchor="end" class="axis-label">Core 70% SPY + 30% Mid-Cap (Buffered Only)</text>
+  <rect x="370" y="134" width="354.7" height="22" rx="4" fill="#2563eb"/>
+  <text x="732.7" y="149" class="val">+84.82% (-7.42 pp)</text>
+  <text x="360" y="188" text-anchor="end" class="axis-label">Core 70% SPY + 30% Mid-Cap (Unbuffered)</text>
+  <rect x="370" y="172" width="348.1" height="22" rx="4" fill="#2563eb"/>
+  <text x="726.1" y="187" class="val">+83.25% (-8.98 pp)</text>
+  <text x="360" y="226" text-anchor="end" class="axis-label">Core 70% SPY + 30% Pooled S&amp;P + Mid-Cap</text>
+  <rect x="370" y="210" width="328.4" height="22" rx="4" fill="#2563eb"/>
+  <text x="706.4" y="225" class="val">+78.53% (-13.71 pp)</text>
+  <text x="360" y="264" text-anchor="end" class="axis-label">Core 70% SPY + 30% Overnight Earnings Sleeve</text>
+  <rect x="370" y="248" width="319.4" height="22" rx="4" fill="#2563eb"/>
+  <text x="697.4" y="263" class="val">+76.38% (-15.86 pp)</text>
+  <text x="360" y="302" text-anchor="end" class="axis-label">Core 70% SPY + 30% S&amp;P 500 Old 39-Feature Model</text>
+  <rect x="370" y="286" width="308.6" height="22" rx="4" fill="#64748b"/>
+  <text x="686.6" y="301" class="val">+73.80% (-18.44 pp)</text>
+  <text x="360" y="340" text-anchor="end" class="axis-label">Standalone 100% Mid-Cap ($2B, Buffered)</text>
+  <rect x="370" y="324" width="257.6" height="22" rx="4" fill="#64748b"/>
+  <text x="635.6" y="339" class="val">+61.60% (-30.64 pp)</text>
+  <text x="360" y="378" text-anchor="end" class="axis-label">Standalone 100% Mid-Cap ($2B, Unbuffered)</text>
+  <rect x="370" y="362" width="236.3" height="22" rx="4" fill="#64748b"/>
+  <text x="614.3" y="377" class="val">+56.51% (-35.73 pp)</text>
+  <text x="360" y="416" text-anchor="end" class="axis-label">Standalone 100% S&amp;P 500 (Old 39-Feature Model)</text>
+  <rect x="370" y="400" width="123.4" height="22" rx="4" fill="#64748b"/>
+  <text x="501.4" y="415" class="val">+29.50% (-62.74 pp)</text>
+  <text x="28" y="501" class="note">Source: report.json (25 bps/side mid-cap, 10 bps/side S&amp;P 500, 0% binary biotech cap). Buffering + VIX shield added +12.18 pp on mid-caps.</text>
+</svg>

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 470" width="920" height="470" role="img" aria-label="S&amp;P 500 Continuous Two-Signal Net Return vs. SPY (Next-Day Open Fills, 10 bps/side)">
+  <defs>
+    <style>
+      .title { font: 700 18px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0f172a; }
+      .subtitle { font: 400 12px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #475569; }
+      .axis-label { font: 600 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #334155; }
+      .tick { font: 400 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #64748b; }
+      .val { font: 600 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0f172a; }
+      .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #1e293b; }
+      .note { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #64748b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="920" height="470" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="34" class="title">S&amp;P 500 Continuous Two-Signal Net Return vs. SPY (Next-Day Open Fills, 10 bps/side)</text>
+  <text x="28" y="54" class="subtitle">Past Dev (2019-07-09..2024-05-28) vs. Held-Out Test (2024-05-29..2026-07-08); 626 PIT S&amp;P 500 stocks</text>
+  <line x1="70" y1="367.0" x2="885" y2="367.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="371.0" text-anchor="end" class="tick">+0%</text>
+  <line x1="70" y1="327.7" x2="885" y2="327.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="331.7" text-anchor="end" class="tick">+20%</text>
+  <line x1="70" y1="288.4" x2="885" y2="288.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="292.4" text-anchor="end" class="tick">+40%</text>
+  <line x1="70" y1="249.1" x2="885" y2="249.1" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="253.1" text-anchor="end" class="tick">+60%</text>
+  <line x1="70" y1="209.9" x2="885" y2="209.9" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="213.9" text-anchor="end" class="tick">+80%</text>
+  <line x1="70" y1="170.6" x2="885" y2="170.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="174.6" text-anchor="end" class="tick">+100%</text>
+  <line x1="70" y1="131.3" x2="885" y2="131.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="135.3" text-anchor="end" class="tick">+120%</text>
+  <line x1="70" y1="92.0" x2="885" y2="92.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="60" y="96.0" text-anchor="end" class="tick">+140%</text>
+  <rect x="610" y="66" width="12" height="12" rx="2" fill="#1e40af"/>
+  <text x="628" y="76" class="legend">Past Dev (2019-2024)</text>
+  <rect x="760" y="66" width="12" height="12" rx="2" fill="#10b981"/>
+  <text x="778" y="76" class="legend">Held-Out Test (2024-2026)</text>
+  <rect x="99.5" y="183.7" width="46" height="183.3" rx="4" fill="#64748b"/>
+  <text x="122.5" y="177.7" text-anchor="middle" class="val">+93.3%</text>
+  <rect x="157.5" y="277.4" width="46" height="89.6" rx="4" fill="#94a3b8"/>
+  <text x="180.5" y="271.4" text-anchor="middle" class="val">+45.6%</text>
+  <text x="151.5" y="389" text-anchor="middle" class="axis-label">SPY Buy &amp; Hold</text>
+  <text x="151.5" y="404" text-anchor="middle" class="axis-label">(Benchmark)</text>
+  <rect x="262.5" y="186.2" width="46" height="180.8" rx="4" fill="#1e40af"/>
+  <text x="285.5" y="180.2" text-anchor="middle" class="val">+92.0%</text>
+  <rect x="320.5" y="158.9" width="46" height="208.1" rx="4" fill="#10b981"/>
+  <text x="343.5" y="152.9" text-anchor="middle" class="val">+105.9%</text>
+  <text x="314.5" y="389" text-anchor="middle" class="axis-label">Signal 1 ONLY</text>
+  <text x="314.5" y="404" text-anchor="middle" class="axis-label">(Momentum &gt;=65%)</text>
+  <rect x="425.5" y="329.1" width="46" height="37.9" rx="4" fill="#1e40af"/>
+  <text x="448.5" y="323.1" text-anchor="middle" class="val">+19.3%</text>
+  <rect x="483.5" y="297.3" width="46" height="69.7" rx="4" fill="#10b981"/>
+  <text x="506.5" y="291.3" text-anchor="middle" class="val">+35.5%</text>
+  <text x="477.5" y="389" text-anchor="middle" class="axis-label">Signal 2 ONLY</text>
+  <text x="477.5" y="404" text-anchor="middle" class="axis-label">(News / SEC Alone)</text>
+  <rect x="588.5" y="203.3" width="46" height="163.7" rx="4" fill="#1e40af"/>
+  <text x="611.5" y="197.3" text-anchor="middle" class="val">+83.3%</text>
+  <rect x="646.5" y="130.2" width="46" height="236.8" rx="4" fill="#10b981"/>
+  <text x="669.5" y="124.2" text-anchor="middle" class="val">+120.6%</text>
+  <text x="640.5" y="389" text-anchor="middle" class="axis-label">Combined</text>
+  <text x="640.5" y="404" text-anchor="middle" class="axis-label">(Sig1 + Neg-News Exit)</text>
+  <rect x="751.5" y="194.8" width="46" height="172.2" rx="4" fill="#1e40af"/>
+  <text x="774.5" y="188.8" text-anchor="middle" class="val">+87.6%</text>
+  <rect x="809.5" y="214.2" width="46" height="152.8" rx="4" fill="#10b981"/>
+  <text x="832.5" y="208.2" text-anchor="middle" class="val">+77.8%</text>
+  <text x="803.5" y="389" text-anchor="middle" class="axis-label">Combined +</text>
+  <text x="803.5" y="404" text-anchor="middle" class="axis-label">VIX &gt; VIX3M Shield</text>
+  <text x="28" y="438" class="note">Held-Out 2x-Fee Stress: Combined = +72.79 pp vs SPY (+118.42%); Combined + VIX Shield = +24.98 pp vs SPY (+70.61%).</text>
+  <text x="28" y="454" class="note">Governance: research_only = true, actionable = false. Historical diagnostic only; prospective shadow tracking required before deployment.</text>
+</svg>
