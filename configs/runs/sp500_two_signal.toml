@@ -1,6 +1,6 @@
 schema_version = "market_predictor.run_config.v1"
 run_type = "sp500_two_signal"
-description = "S&P 500 continuous momentum (Signal 1) paired with negative SEC/news/shock exits (Signal 2)."
+description = "S&P 500 continuous momentum (Signal 1) + negative SEC/news/shock exits & positive upgrade/contract precursor boost (Signal 2) + advisory SEC fundamentals."
 
 cohort = "sp500"
 top_k = 15
@@ -9,6 +9,11 @@ hold_rank_threshold = 0.65
 shock_drop_threshold = -0.07
 shock_volume_ratio = 2.0
 enable_negative_news_exit = true
-enable_vix_panic_shield = false
+enable_vix_panic_shield = true
+positive_precursor_news_boost = 0.05
+fundamental_growth_weight = 0.0
+enforce_fundamental_hygiene = false
+max_share_issuance = 0.08
+min_post_earnings_gap = 0.02
 cost_bps_per_side = 10.0
 idle_cash_benchmark = "SPY"

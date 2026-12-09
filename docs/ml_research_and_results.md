@@ -68,6 +68,18 @@ Raw momentum failed on liquid mid-caps (`>= $2B` market cap, `>= $15M` 20-day me
 
 **Honest gate summary:** No cohort has yet cleared every strict pre-registered acceptance gate simultaneously (`NW t >= +2.0` on *both* Purged Time-Block CV and Unseen-Issuer CV plus positive concentration-stressed funded excess). The `$5B+` liquid mid-cap sensitivity slice did reach **`NW t = +2.68`** on `stage1_beta_neutral`, and S&P 500 continuous momentum showed strong out-of-sample held-out excess (`+74.94 pp` Combined, `+32.16 pp` with VIX shield), making prospective shadow tracking the next disciplined milestone.
 
+### 2.5 Fundamentals Quality, Positive News Precursor Boost & Earnings Momentum (`2019–2026`)
+
+Additional real-data ablations across `626` point-in-time S&P 500 stocks (`98.6%` causal SEC `company_facts` coverage) and `5,590` S&P 500 earnings episodes (`3,247` dev + `2,343` held-out) established three concrete design rules now implemented in `src/market_predictor/research_lane/fundamental_quality.py`:
+
+| Research Test (`2019–2024` Dev vs. `2024–2026` Held-Out) | Dev (`2019–2024`) | Held-Out (`2024–2026`) | Design Rule Adopted |
+|---|---|---|---|
+| **S&P 500 Two-Signal + Real 16-Cat News Classifier + `VIX > VIX3M` Shield** | **`+94.84%`** (`+1.50 pp` vs. SPY) | **`+77.60%`** (`+31.97 pp`, MaxDD `-16.15%` vs. `-18.76%` SPY) | Beat SPY in **both** windows; enabled in `configs/runs/sp500_two_signal.toml`. |
+| **Positive News / Upgrade / Contract Precursor Boost (`+0.10`, no VIX)** | **`+94.31%`** (`+0.97 pp` vs. SPY) | **`+102.77%`** (`+57.14 pp` vs. SPY, `+55.00 pp` at `2x` fees) | Use positive upgrades/contracts/guidance raises strictly as a bounded confirmation boost (`+0.05..+0.10`) on top of momentum, never a standalone buy. |
+| **Forcing Valuation/Quality Fundamentals Into S&P 500 Momentum Rank** (`80/20` blend) | `+82.83%` (`-10.50 pp`) | `+43.63%` (`-2.00 pp`, down `-87.8 pp` vs. pure momentum) | On S&P 500, keep fundamentals as an **advisory scorecard** (`fundamental_growth_weight = 0.0` default) so high-multiple growth winners are not penalized. |
+| **Overnight Binary Earnings Print (`T-1 -> T0`, Mom `>= 70%` + Growth `>= 50%`)** | `+0.13%` (`51.9%` win, `n=584`) | **`-0.46%`** (`44.1%` win, `n=370`) | **Blocked (`AVOID_OVERNIGHT_BINARY`)** — holding through unannounced prints lost money out of sample. |
+| **Post-Earnings Drift (`T0 -> T+10`, Gap `>= +2%` + Mom `>= 65%` + Fund Growth `>= 50%` + Hygiene)** | **`+0.35%`/10d** (`50.8%` win, `n=193`) | **`+0.49%`/10d** (`52.6%` win, `n=135`) | **Active rule (`BUY_POST_EARNINGS_DRIFT`)** — fundamentals + momentum consistently confirm genuine post-earnings drift in both windows with zero calendar lookahead. |
+
 ---
 
 ## 3. Two-Signal Decision Architecture

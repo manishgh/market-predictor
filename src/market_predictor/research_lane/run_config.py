@@ -83,6 +83,11 @@ class Sp500TwoSignalRunConfig(BaseRunConfig):
     shock_volume_ratio: float = Field(default=2.0, ge=1.0)
     enable_negative_news_exit: bool = True
     enable_vix_panic_shield: bool = False
+    positive_precursor_news_boost: float = Field(default=0.05, ge=0.0, le=0.25)
+    fundamental_growth_weight: float = Field(default=0.0, ge=0.0, le=0.50)
+    enforce_fundamental_hygiene: bool = False
+    max_share_issuance: float = Field(default=0.08, gt=0.0, le=0.50)
+    min_post_earnings_gap: float = Field(default=0.02, ge=0.0, le=0.50)
     cost_bps_per_side: float = Field(default=10.0, ge=0.0, le=200.0)
     idle_cash_benchmark: str = "SPY"
 
