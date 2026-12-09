@@ -41,6 +41,7 @@ from market_predictor.research_lane.train_three_cohorts import (
     verify_three_cohort_bundle,
     write_three_cohort_bundle,
 )
+from market_predictor.research_lane.two_signal_engine import ContinuousMomentumTwoSignalEstimator
 
 
 def _business_dates(start: date, count: int) -> tuple[date, ...]:
@@ -389,7 +390,13 @@ def test_future_poison_causality_features_and_purged_cv() -> None:
         top_k=3,
         hgbr_min_samples_leaf=5,
     )
-    for model_key in ("equal_rank_24", "ridge_base", "ridge_sec_content", "hgbr_pooled_sec_content"):
+    for model_key in (
+        "equal_rank_24",
+        "ridge_base",
+        "ridge_sec_content",
+        "hgbr_pooled_sec_content",
+        "sp500_continuous_momentum_two_signal",
+    ):
         np.testing.assert_array_equal(
             out_clean[model_key].oos_time_block_scores[last_fold_mask],
             out_poison[model_key].oos_time_block_scores[last_fold_mask],
@@ -547,6 +554,7 @@ def test_pooled_training_per_cohort_scoring_and_acceptance_gates() -> None:
         "stage1_beta_neutral",
         "stage2_bn_sec_ridge",
         "stage2_bn_sec_hgbr",
+        "sp500_continuous_momentum_two_signal",
     }
     # Exact determinism across repeated runs.
     np.testing.assert_array_equal(
@@ -1245,3 +1253,41 @@ def test_precomputed_panel_cache_bit_identical() -> None:
         assert np.array_equal(ds_u.forward_returns, ds_c.forward_returns, equal_nan=True)
         assert np.array_equal(ds_u.spy_returns, ds_c.spy_returns, equal_nan=True)
         assert np.array_equal(ds_u.entry_unadjusted_prices, ds_c.entry_unadjusted_prices, equal_nan=True)
+
+
+def test_sp500_continuous_momentum_two_signal_ablation_and_bundle_roundtrip(tmp_path: Path) -> None:
+    """sp500_continuous_momentum_two_signal runs on shared CV folds and round-trips cleanly via joblib bundle."""
+    ds, _, _, _, _ = _make_synthetic_signal_dataset()
+    outcomes = run_cross_sectional_ablation(
+        ds,
+        n_splits=5,
+        embargo_sessions=21,
+        min_stocks_per_date=4,
+        top_k=3,
+        newey_west_lag=2,
+        hgbr_min_samples_leaf=5,
+        random_state=42,
+    )
+    assert "sp500_continuous_momentum_two_signal" in outcomes
+    cm = outcomes["sp500_continuous_momentum_two_signal"]
+    assert isinstance(cm.fitted_estimator, ContinuousMomentumTwoSignalEstimator)
+    assert cm.cohort_vocabulary is None
+    assert cm.feature_matrix is not None
+    assert "px_mom_12_1" in cm.feature_names
+    assert "px_mom_6_1" in cm.feature_names
+    assert "px_high_52w_proximity" in cm.feature_names
+    assert "ind_dist_sma_50" in cm.feature_names
+    assert "ind_dist_sma_200" in cm.feature_names
+    assert "dilutive_offering_flag_60d" in cm.feature_names
+    assert "accounting_distress_flag_60d" in cm.feature_names
+    assert cm.time_block_report.get_slice("sp500").scored_dates > 0
+    assert cm.unseen_issuer_report.get_slice("sp500").scored_dates > 0
+
+    # Verify joblib persistence and bundle verification compatibility.
+    model_path = tmp_path / "sp500_cm.joblib"
+    joblib.dump(cm.fitted_estimator, model_path)
+    loaded = joblib.load(model_path)
+    np.testing.assert_array_equal(
+        cm.fitted_estimator.predict(cm.feature_matrix),
+        loaded.predict(cm.feature_matrix),
+    )

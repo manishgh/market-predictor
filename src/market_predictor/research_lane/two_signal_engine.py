@@ -12,7 +12,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Final, Literal
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+
+FloatArray = npt.NDArray[np.float64]
 
 TechnicalAction = Literal["BUY", "HOLD", "SELL", "UNAVAILABLE"]
 CatalystState = Literal["POSITIVE", "NEUTRAL", "NEGATIVE_VETO", "NEGATIVE_SELL", "UNAVAILABLE"]
@@ -32,6 +38,21 @@ DEFAULT_SHOCK_DROP_THRESHOLD = -0.07
 DEFAULT_SHOCK_VOLUME_RATIO = 2.0
 NEGATIVE_EARNINGS_REACTION_THRESHOLD = -0.05
 POSITIVE_EARNINGS_REACTION_THRESHOLD = 0.02
+
+CONTINUOUS_MOMENTUM_FEATURES: Final[tuple[str, ...]] = (
+    "px_mom_12_1",
+    "px_mom_6_1",
+    "px_high_52w_proximity",
+)
+CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS: Final[tuple[str, ...]] = (
+    "px_mom_12_1",
+    "px_mom_6_1",
+    "px_high_52w_proximity",
+    "ind_dist_sma_50",
+    "ind_dist_sma_200",
+    "dilutive_offering_flag_60d",
+    "accounting_distress_flag_60d",
+)
 
 
 def _finite_float_or_none(value: float | None) -> float | None:
@@ -460,4 +481,208 @@ def combine_two_signals(
         catalyst_news_signal=catalyst,
         combined_action=combined_action,
         explanation=explanation,
+    )
+
+
+@dataclass(frozen=True)
+class ContinuousMomentumTwoSignalEstimator:
+    """Picklable zero-fit S&P 500 continuous two-signal momentum-uptrend estimator.
+
+    Scores each row using the equal-weighted mean of available momentum features
+    (``px_mom_12_1``, ``px_mom_6_1``, ``px_high_52w_proximity``) while strictly
+    ignoring RSI, short-term reversal, and low-volatility features. Applies
+    explicit downward penalties for stocks below SMA50 (``ind_dist_sma_50 < 0``),
+    below SMA200 (``ind_dist_sma_200 < 0``), or carrying active negative SEC
+    catalyst flags (``dilutive_offering_flag_60d == 1`` or
+    ``accounting_distress_flag_60d == 1``).
+
+    Deterministic and NaN-safe: if all momentum features are missing/non-finite
+    for a row, the predicted score remains ``np.nan`` (never coerced to ``0.0``).
+    """
+
+    feature_names: tuple[str, ...] = CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS
+    sma50_penalty: float = 0.25
+    sma200_penalty: float = 0.50
+    dilutive_offering_penalty: float = 1.0
+    accounting_distress_penalty: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.feature_names:
+            raise ValueError("feature_names must be non-empty")
+        if not any(name in self.feature_names for name in CONTINUOUS_MOMENTUM_FEATURES):
+            raise ValueError(
+                f"feature_names must include at least one momentum feature from {CONTINUOUS_MOMENTUM_FEATURES}"
+            )
+        for label, val in (
+            ("sma50_penalty", self.sma50_penalty),
+            ("sma200_penalty", self.sma200_penalty),
+            ("dilutive_offering_penalty", self.dilutive_offering_penalty),
+            ("accounting_distress_penalty", self.accounting_distress_penalty),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(f"{label} must be finite and non-negative, got {val!r}")
+
+    def fit(
+        self,
+        x: npt.ArrayLike,
+        y: npt.ArrayLike | None = None,
+    ) -> ContinuousMomentumTwoSignalEstimator:
+        arr = np.asarray(x, dtype=np.float64)
+        if arr.ndim != 2:
+            raise ValueError(f"expected 2D array, got shape {arr.shape}")
+        if arr.shape[1] != len(self.feature_names):
+            raise ValueError(
+                f"expected {len(self.feature_names)} feature columns matching feature_names, got {arr.shape[1]}"
+            )
+        return self
+
+    def predict(self, x: npt.ArrayLike) -> FloatArray:
+        arr = np.asarray(x, dtype=np.float64)
+        if arr.ndim != 2:
+            raise ValueError(f"expected 2D array, got shape {arr.shape}")
+        if arr.shape[1] != len(self.feature_names):
+            raise ValueError(
+                f"expected {len(self.feature_names)} feature columns matching feature_names, got {arr.shape[1]}"
+            )
+        n_rows = arr.shape[0]
+        if n_rows == 0:
+            return np.empty(0, dtype=np.float64)
+
+        name_to_idx = {name: idx for idx, name in enumerate(self.feature_names)}
+        mom_indices = [name_to_idx[name] for name in CONTINUOUS_MOMENTUM_FEATURES if name in name_to_idx]
+        mom_block = arr[:, mom_indices]
+        finite_mom = np.isfinite(mom_block)
+        mom_counts = finite_mom.sum(axis=1)
+        mom_sums = np.where(finite_mom, mom_block, 0.0).sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            scores = np.where(mom_counts > 0, mom_sums / np.maximum(mom_counts, 1), np.nan).astype(np.float64)
+
+        has_score = np.isfinite(scores)
+        penalties = np.zeros(n_rows, dtype=np.float64)
+
+        sma50_idx = name_to_idx.get("ind_dist_sma_50")
+        if sma50_idx is not None:
+            col = arr[:, sma50_idx]
+            penalties = np.where(np.isfinite(col) & (col < 0.0), penalties + self.sma50_penalty, penalties)
+
+        sma200_idx = name_to_idx.get("ind_dist_sma_200")
+        if sma200_idx is not None:
+            col = arr[:, sma200_idx]
+            penalties = np.where(np.isfinite(col) & (col < 0.0), penalties + self.sma200_penalty, penalties)
+
+        dil_idx = name_to_idx.get("dilutive_offering_flag_60d")
+        if dil_idx is not None:
+            col = arr[:, dil_idx]
+            penalties = np.where(
+                np.isfinite(col) & (col >= 1.0),
+                penalties + self.dilutive_offering_penalty,
+                penalties,
+            )
+
+        distress_idx = name_to_idx.get("accounting_distress_flag_60d")
+        if distress_idx is not None:
+            col = arr[:, distress_idx]
+            penalties = np.where(
+                np.isfinite(col) & (col >= 1.0),
+                penalties + self.accounting_distress_penalty,
+                penalties,
+            )
+
+        return np.where(has_score, scores - penalties, np.nan).astype(np.float64)
+
+
+@dataclass(frozen=True, slots=True)
+class ContinuousMomentumScores:
+    """Strictly causal continuous momentum score matrix and moving-average trend indicators.
+
+    ``above_sma50`` and ``above_sma200`` use ``1.0`` (close > SMA), ``0.0`` (close <= SMA),
+    and ``np.nan`` (unavailable/insufficient warm-up or ineligible), never coercing missing
+    values to ``0.0`` or ``False``.
+    """
+
+    score: FloatArray
+    rank_ret_126: FloatArray
+    rank_ret_252: FloatArray
+    rank_prox_52w: FloatArray
+    above_sma50: FloatArray
+    above_sma200: FloatArray
+
+
+def _cross_sectional_pct_rank(values: FloatArray, eligible: npt.NDArray[np.bool_]) -> FloatArray:
+    """Per-session tie-averaged cross-sectional percentile rank in ``(0.0, 1.0]`` over eligible finite cells."""
+    masked = np.where(eligible & np.isfinite(values), values, np.nan)
+    ranked: FloatArray = pd.DataFrame(masked).rank(axis=1, method="average", pct=True).to_numpy(dtype=np.float64)
+    return ranked
+
+
+def compute_continuous_momentum_scores(
+    close: npt.ArrayLike,
+    eligible: npt.ArrayLike,
+    *,
+    sma50_window: int = 50,
+    sma200_window: int = 200,
+) -> ContinuousMomentumScores:
+    """Compute strictly causal ``(rank(ret_126) + rank(ret_252) + rank(prox_52w)) / 3.0`` and SMA trend masks.
+
+    Every value at session row ``t`` depends strictly on closing prices at rows ``<= t``.
+    Incomplete lookback windows and ineligible cells remain ``np.nan``.
+    """
+    if isinstance(sma50_window, bool) or sma50_window < 1:
+        raise ValueError(f"sma50_window must be an integer >= 1, got {sma50_window!r}")
+    if isinstance(sma200_window, bool) or sma200_window < 1:
+        raise ValueError(f"sma200_window must be an integer >= 1, got {sma200_window!r}")
+
+    close_arr = np.asarray(close, dtype=np.float64)
+    elig_arr = np.asarray(eligible, dtype=bool)
+    if close_arr.ndim != 2:
+        raise ValueError(f"close must be a 2D array (sessions x securities), got shape {close_arr.shape}")
+    if elig_arr.shape != close_arr.shape:
+        raise ValueError(f"eligible shape {elig_arr.shape} must match close shape {close_arr.shape}")
+
+    n_sess, n_sec = close_arr.shape
+    clean_close = np.where(np.isfinite(close_arr) & (close_arr > 0.0), close_arr, np.nan)
+
+    ret_126 = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+    if n_sess > 126:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ret_126[126:, :] = clean_close[126:, :] / clean_close[:-126, :] - 1.0
+
+    ret_252 = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+    if n_sess > 252:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ret_252[252:, :] = clean_close[252:, :] / clean_close[:-252, :] - 1.0
+
+    roll_max_252: FloatArray = (
+        pd.DataFrame(clean_close).rolling(252, min_periods=252).max().to_numpy(dtype=np.float64)
+    )
+    with np.errstate(invalid="ignore", divide="ignore"):
+        prox_52w = np.where(
+            np.isfinite(clean_close) & np.isfinite(roll_max_252) & (roll_max_252 > 0.0),
+            clean_close / roll_max_252,
+            np.nan,
+        ).astype(np.float64)
+
+    rank_ret_126 = _cross_sectional_pct_rank(ret_126, elig_arr)
+    rank_ret_252 = _cross_sectional_pct_rank(ret_252, elig_arr)
+    rank_prox_52w = _cross_sectional_pct_rank(prox_52w, elig_arr)
+    score = ((rank_ret_126 + rank_ret_252 + rank_prox_52w) / 3.0).astype(np.float64)
+
+    sma50: FloatArray = (
+        pd.DataFrame(clean_close).rolling(sma50_window, min_periods=sma50_window).mean().to_numpy(dtype=np.float64)
+    )
+    sma200: FloatArray = (
+        pd.DataFrame(clean_close).rolling(sma200_window, min_periods=sma200_window).mean().to_numpy(dtype=np.float64)
+    )
+    valid_50 = elig_arr & np.isfinite(clean_close) & np.isfinite(sma50) & (sma50 > 0.0)
+    valid_200 = elig_arr & np.isfinite(clean_close) & np.isfinite(sma200) & (sma200 > 0.0)
+    above_sma50 = np.where(valid_50, (clean_close > sma50).astype(np.float64), np.nan).astype(np.float64)
+    above_sma200 = np.where(valid_200, (clean_close > sma200).astype(np.float64), np.nan).astype(np.float64)
+
+    return ContinuousMomentumScores(
+        score=score,
+        rank_ret_126=rank_ret_126,
+        rank_ret_252=rank_ret_252,
+        rank_prox_52w=rank_prox_52w,
+        above_sma50=above_sma50,
+        above_sma200=above_sma200,
     )

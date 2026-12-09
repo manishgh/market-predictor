@@ -23,6 +23,7 @@ from market_predictor.research_lane.three_cohort_shadow import (
     ProposedOrder,
     ShadowCandidateRow,
     evaluate_fillability_guard,
+    main,
     record_three_cohort_shadow_snapshot,
     run_shadow_smoke_check_from_bundle,
     verify_shadow_snapshot,
@@ -552,6 +553,90 @@ def test_run_shadow_smoke_check_from_synthetic_bundle(tmp_path: Path) -> None:
     earn_doc = json.loads((shadow_out / "2024-02-08" / "catalyst_earnings.json").read_text(encoding="utf-8"))
     assert sp500_doc["candidates"][0]["median_dollar_volume_20d"] is None
     assert earn_doc["candidates"][0]["median_dollar_volume_20d"] == pytest.approx(50_000_000.0)
+
+    # Verify two-signal fields are populated on every recorded shadow candidate.
+    for doc in (sp500_doc, earn_doc):
+        cand0 = doc["candidates"][0]
+        assert isinstance(cand0["technical_signal"], dict)
+        assert cand0["technical_signal"]["action"] in {"BUY", "HOLD", "SELL", "UNAVAILABLE"}
+        assert isinstance(cand0["catalyst_news_signal"], dict)
+        assert cand0["catalyst_news_signal"]["state"] in {
+            "POSITIVE",
+            "NEUTRAL",
+            "NEGATIVE_VETO",
+            "NEGATIVE_SELL",
+            "UNAVAILABLE",
+        }
+        assert isinstance(cand0["combined_signal_action"], str) and cand0["combined_signal_action"]
+
+
+def test_shadow_candidate_row_backward_compatible_and_two_signal_roundtrip() -> None:
+    legacy_raw: dict[str, Any] = {
+        "rank": 1,
+        "security_id": "cik:0000320193",
+        "ticker": "AAPL",
+        "cohort": "sp500",
+        "sector": "Information Technology",
+        "score": 0.42,
+        "binary_biotech": False,
+        "median_dollar_volume_20d": 1_000_000_000.0,
+        "target_weight": 0.2,
+        "actionable": False,
+    }
+    legacy_row = ShadowCandidateRow.from_mapping(legacy_raw)
+    assert legacy_row.technical_signal is None
+    assert legacy_row.catalyst_news_signal is None
+    assert legacy_row.combined_signal_action is None
+
+    enriched_row = ShadowCandidateRow(
+        rank=1,
+        security_id="cik:0000320193",
+        ticker="AAPL",
+        cohort="sp500",
+        sector="Information Technology",
+        score=0.42,
+        binary_biotech=False,
+        median_dollar_volume_20d=1_000_000_000.0,
+        target_weight=0.2,
+        actionable=False,
+        technical_signal={"action": "BUY", "score": 0.42, "momentum_rank_pct": 0.95},
+        catalyst_news_signal={"state": "NEUTRAL", "binary_biotech": False, "reasons": ["Clean"]},
+        combined_signal_action="BUY",
+    )
+    roundtripped = ShadowCandidateRow.from_mapping(enriched_row.to_dict())
+    assert roundtripped == enriched_row
+
+
+def test_three_cohort_shadow_cli_main_records_verifies_and_prints_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    shadow_out = tmp_path / "cli_shadow_out"
+    bundle_sha = _create_synthetic_bundle(bundle_dir)
+
+    rc = main(
+        [
+            "--bundle-dir",
+            str(bundle_dir),
+            "--output-dir",
+            str(shadow_out),
+            "--top-k",
+            "4",
+        ]
+    )
+    assert rc == 0
+    stdout = capsys.readouterr().out
+    summary = json.loads(stdout)
+    assert summary["schema"] == SHADOW_SNAPSHOT_SCHEMA
+    assert summary["research_only"] is True
+    assert summary["actionable"] is False
+    assert summary["observation_mode"] == SHADOW_OBSERVATION_MODE
+    assert summary["verified"] is True
+    assert summary["bundle_manifest_sha256"] == bundle_sha
+    assert summary["candidate_counts"] == {c: 4 for c in THREE_COHORT_NAMES}
+    assert summary["fillability_guard_admitted"] is False
+    assert verify_shadow_snapshot(Path(summary["snapshot_dir"]), expected_bundle_manifest_sha256=bundle_sha)["verified"] is True
 
 
 @pytest.mark.skipif(

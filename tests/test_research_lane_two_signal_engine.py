@@ -2,14 +2,20 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
+import joblib
+import numpy as np
 import pytest
 
 from market_predictor.research_lane.two_signal_engine import (
+    CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
     CatalystNewsSignal,
+    ContinuousMomentumTwoSignalEstimator,
     TechnicalSignal,
     TwoSignalDecision,
     combine_two_signals,
+    compute_continuous_momentum_scores,
     evaluate_catalyst_news_signal,
     evaluate_technical_signal,
 )
@@ -287,3 +293,97 @@ def test_combine_two_signals_priority_and_serialization() -> None:
     assert payload["catalyst_news_signal"]["state"] == "POSITIVE"
     assert isinstance(payload["catalyst_news_signal"]["reasons"], list)
     assert isinstance(payload["explanation"], str) and payload["explanation"]
+
+
+def test_continuous_momentum_estimator_ranking_penalties_nan_and_joblib(tmp_path: Path) -> None:
+    feature_names = (
+        *CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
+        "ind_rsi_14",
+        "px_reversal_5d",
+        "px_idio_vol_60d",
+    )
+    est = ContinuousMomentumTwoSignalEstimator(feature_names=feature_names)
+
+    # Row 0: Strong momentum uptrend stock (high RSI, negative reversal, high vol -> must be ignored)
+    # Row 1: Oversold low-vol laggard (low momentum, oversold RSI, strong reversal, low vol -> must lose to Row 0)
+    # Row 2: Strong momentum stock below SMA50 & SMA200 -> penalized below Row 0
+    # Row 3: Strong momentum stock with dilutive offering flag -> penalized below Row 0
+    # Row 4: Strong momentum stock with accounting distress flag -> penalized below Row 0
+    # Row 5: Missing all momentum features -> must stay np.nan (never 0.0)
+    x = np.asarray(
+        [
+            [0.45, 0.40, 0.48, 0.12, 0.25, 0.0, 0.0, 0.90, -0.45, 0.45],
+            [-0.35, -0.30, -0.40, 0.02, 0.05, 0.0, 0.0, -0.45, 0.45, -0.45],
+            [0.45, 0.40, 0.48, -0.10, -0.15, 0.0, 0.0, 0.50, 0.00, 0.00],
+            [0.45, 0.40, 0.48, 0.12, 0.25, 1.0, 0.0, 0.50, 0.00, 0.00],
+            [0.45, 0.40, 0.48, 0.12, 0.25, 0.0, 1.0, 0.50, 0.00, 0.00],
+            [np.nan, np.nan, np.nan, 0.10, 0.10, 0.0, 0.0, 0.50, 0.50, 0.50],
+        ],
+        dtype=np.float64,
+    )
+    y = np.asarray([0.1, -0.1, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    fitted = est.fit(x, y)
+    assert fitted is est
+
+    preds = fitted.predict(x)
+    assert preds.shape == (6,)
+    assert preds[0] > preds[1]
+    assert preds[0] > preds[2]
+    assert preds[0] > preds[3]
+    assert preds[0] > preds[4]
+    assert np.isnan(preds[5])
+
+    # Changing RSI, reversal, and low-vol columns must produce bit-identical scores.
+    x_perturbed = x.copy()
+    x_perturbed[:, 7:] = -99.0
+    np.testing.assert_array_equal(preds, fitted.predict(x_perturbed))
+
+    # Joblib serialization round-trip must be bit-identical.
+    model_path = tmp_path / "cm_est.joblib"
+    joblib.dump(fitted, model_path)
+    loaded = joblib.load(model_path)
+    assert isinstance(loaded, ContinuousMomentumTwoSignalEstimator)
+    np.testing.assert_array_equal(preds, loaded.predict(x))
+
+
+def test_compute_continuous_momentum_scores_causality_and_ordering() -> None:
+    n_sess = 270
+    n_sec = 4
+    t = np.arange(n_sess, dtype=np.float64)
+    # Sec 0: strong steady uptrend; Sec 1: mild uptrend; Sec 2: flat; Sec 3: downtrend
+    close = np.column_stack(
+        [
+            100.0 * np.exp(0.0020 * t),
+            100.0 * np.exp(0.0008 * t),
+            np.full(n_sess, 100.0, dtype=np.float64),
+            100.0 * np.exp(-0.0012 * t),
+        ]
+    )
+    eligible = np.ones((n_sess, n_sec), dtype=bool)
+    eligible[:, 2] = True
+
+    res = compute_continuous_momentum_scores(close, eligible, sma50_window=50, sma200_window=200)
+
+    # Warm-up rows (< 252) must stay NaN for composite score; SMA50 warm-up (< 49) stays NaN.
+    assert np.all(np.isnan(res.score[:252, :]))
+    assert np.all(np.isnan(res.above_sma50[:49, :]))
+    assert np.all(np.isnan(res.above_sma200[:199, :]))
+
+    # At row 260: Sec 0, 1, 2 are all tied at prox_52w=1.0 (avg rank 0.75), while ret_126 & ret_252
+    # rank Sec 0 (1.0) > Sec 1 (0.75) > Sec 2 (0.50) > Sec 3 (0.25).
+    row = 260
+    assert res.score[row, 0] == pytest.approx((1.0 + 1.0 + 0.75) / 3.0)
+    assert res.score[row, 0] > res.score[row, 1] > res.score[row, 2] > res.score[row, 3]
+    assert res.above_sma50[row, 0] == 1.0
+    assert res.above_sma200[row, 0] == 1.0
+    assert res.above_sma50[row, 3] == 0.0
+    assert res.above_sma200[row, 3] == 0.0
+
+    # Strict causality: poisoning prices after row 260 leaves rows <= 260 bit-identical.
+    poisoned = close.copy()
+    poisoned[row + 1 :, :] *= 5.0
+    res_poison = compute_continuous_momentum_scores(poisoned, eligible, sma50_window=50, sma200_window=200)
+    np.testing.assert_array_equal(res.score[: row + 1, :], res_poison.score[: row + 1, :])
+    np.testing.assert_array_equal(res.above_sma50[: row + 1, :], res_poison.above_sma50[: row + 1, :])
+    np.testing.assert_array_equal(res.above_sma200[: row + 1, :], res_poison.above_sma200[: row + 1, :])

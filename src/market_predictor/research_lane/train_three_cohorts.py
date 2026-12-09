@@ -136,6 +136,10 @@ from market_predictor.research_lane.trial_log import (
     append_trial,
     git_identity,
 )
+from market_predictor.research_lane.two_signal_engine import (
+    CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
+    ContinuousMomentumTwoSignalEstimator,
+)
 
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
@@ -1942,6 +1946,35 @@ def run_cross_sectional_ablation(
         iss_s2h_lbl,
         s2h_est,
         x_s2,
+    )
+
+    # 8. sp500_continuous_momentum_two_signal (zero-fit momentum-uptrend + SEC catalyst penalty)
+    cm_candidate_names = (
+        *CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
+        "activist_13d_flag_60d",
+        "sec_8k_202_reaction_21d",
+    )
+    cm_feat_names = tuple(name for name in cm_candidate_names if name in full_raw_names)
+    cm_col_idx = [full_raw_names.index(name) for name in cm_feat_names]
+    cm_mat = x_full_raw[:, cm_col_idx]
+    cm_sha = compute_feature_contract_sha256(cm_feat_names, cohort_vocabulary=None)
+
+    def _cm_factory() -> _FitPredictEstimator:
+        return ContinuousMomentumTwoSignalEstimator(feature_names=cm_feat_names)
+
+    tb_cm, tb_cm_lbl, cm_est = _fit_predict_folds(cm_mat, y_rank, tb_folds, _cm_factory)
+    iss_cm, iss_cm_lbl, _ = _fit_predict_folds(cm_mat, y_rank, issuer_folds, _cm_factory)
+    outcomes["sp500_continuous_momentum_two_signal"] = _package(
+        "sp500_continuous_momentum_two_signal",
+        cm_feat_names,
+        None,
+        cm_sha,
+        tb_cm,
+        iss_cm,
+        tb_cm_lbl,
+        iss_cm_lbl,
+        cm_est,
+        cm_mat,
     )
 
     return outcomes
@@ -3950,7 +3983,11 @@ def run_three_cohort_training(
             "ridge_base",
             "equal_rank_24",
         )
-        best_sp500 = _select_best_model_for_cohort(cs_21_outcomes, "sp500", model_order)
+        best_sp500 = (
+            cs_21_outcomes["sp500_continuous_momentum_two_signal"]
+            if "sp500_continuous_momentum_two_signal" in cs_21_outcomes
+            else _select_best_model_for_cohort(cs_21_outcomes, "sp500", model_order)
+        )
         best_midcap = _select_best_model_for_cohort(cs_21_outcomes, "midcap_liquid", model_order)
         best_pooled = cs_21_outcomes["hgbr_pooled_sec_content"]
 

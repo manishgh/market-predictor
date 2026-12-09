@@ -30,6 +30,7 @@ Provides two fail-closed research-lane safeguards for the frozen three-cohort mo
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -56,6 +57,11 @@ from market_predictor.research_lane.train_three_cohorts import (
     DEFAULT_BUNDLE_DIR,
     THREE_COHORT_NAMES,
     verify_three_cohort_bundle,
+)
+from market_predictor.research_lane.two_signal_engine import (
+    combine_two_signals,
+    evaluate_catalyst_news_signal,
+    evaluate_technical_signal,
 )
 
 SHADOW_SNAPSHOT_SCHEMA: Final[str] = "market_predictor.research_lane.three_cohort_shadow.v1"
@@ -169,6 +175,9 @@ class ShadowCandidateRow:
     median_dollar_volume_20d: float | None
     target_weight: float
     actionable: bool = False
+    technical_signal: dict[str, Any] | None = None
+    catalyst_news_signal: dict[str, Any] | None = None
+    combined_signal_action: str | None = None
 
     def __post_init__(self) -> None:
         if self.actionable is not False:
@@ -202,6 +211,20 @@ class ShadowCandidateRow:
                 )
         if isinstance(self.target_weight, bool) or not math.isfinite(self.target_weight) or not (0.0 <= self.target_weight <= 1.0):
             raise ValueError(f"target_weight must be a finite float in [0.0, 1.0], got {self.target_weight!r}")
+        if self.technical_signal is not None and not isinstance(self.technical_signal, dict):
+            raise ValueError(
+                f"technical_signal must be a dict or None, got {type(self.technical_signal).__name__}"
+            )
+        if self.catalyst_news_signal is not None and not isinstance(self.catalyst_news_signal, dict):
+            raise ValueError(
+                f"catalyst_news_signal must be a dict or None, got {type(self.catalyst_news_signal).__name__}"
+            )
+        if self.combined_signal_action is not None and (
+            not isinstance(self.combined_signal_action, str) or not self.combined_signal_action.strip()
+        ):
+            raise ValueError(
+                f"combined_signal_action must be a non-empty string or None, got {self.combined_signal_action!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -217,6 +240,11 @@ class ShadowCandidateRow:
             ),
             "target_weight": float(self.target_weight),
             "actionable": False,
+            "technical_signal": None if self.technical_signal is None else _json_safe(self.technical_signal),
+            "catalyst_news_signal": (
+                None if self.catalyst_news_signal is None else _json_safe(self.catalyst_news_signal)
+            ),
+            "combined_signal_action": self.combined_signal_action,
         }
 
     @classmethod
@@ -257,6 +285,32 @@ class ShadowCandidateRow:
             raise ValueError(f"ShadowCandidateRow median_dollar_volume_20d must be float or None, got {raw_adv!r}")
         else:
             adv_val = float(raw_adv)
+        raw_tech = raw.get("technical_signal")
+        tech_val: dict[str, Any] | None
+        if raw_tech is None:
+            tech_val = None
+        elif isinstance(raw_tech, Mapping):
+            tech_val = dict(raw_tech)
+        else:
+            raise ValueError(f"ShadowCandidateRow technical_signal must be a mapping or None, got {raw_tech!r}")
+        raw_cat = raw.get("catalyst_news_signal")
+        cat_val: dict[str, Any] | None
+        if raw_cat is None:
+            cat_val = None
+        elif isinstance(raw_cat, Mapping):
+            cat_val = dict(raw_cat)
+        else:
+            raise ValueError(f"ShadowCandidateRow catalyst_news_signal must be a mapping or None, got {raw_cat!r}")
+        raw_comb = raw.get("combined_signal_action")
+        comb_val: str | None
+        if raw_comb is None:
+            comb_val = None
+        elif isinstance(raw_comb, str) and raw_comb.strip():
+            comb_val = raw_comb.strip()
+        else:
+            raise ValueError(
+                f"ShadowCandidateRow combined_signal_action must be a non-empty string or None, got {raw_comb!r}"
+            )
         return cls(
             rank=raw_rank,
             security_id=str(raw["security_id"]),
@@ -268,6 +322,9 @@ class ShadowCandidateRow:
             median_dollar_volume_20d=adv_val,
             target_weight=float(raw_weight),
             actionable=raw["actionable"],
+            technical_signal=tech_val,
+            catalyst_news_signal=cat_val,
+            combined_signal_action=comb_val,
         )
 
 
@@ -1182,6 +1239,57 @@ def _clean_sector(raw: object) -> str:
     return UNKNOWN_SECTOR
 
 
+def _parse_feature_snapshot(raw_snap: object) -> dict[str, Any]:
+    if not isinstance(raw_snap, str) or not raw_snap.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_snap)
+    except json.JSONDecodeError:
+        return {}
+    return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+
+def _snapshot_optional_float(snapshot: Mapping[str, Any], key: str) -> float | None:
+    if key not in snapshot:
+        return None
+    raw = snapshot[key]
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(cast(Any, raw))
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _snapshot_optional_flag(snapshot: Mapping[str, Any], primary_key: str, fallback_key: str) -> bool | None:
+    if primary_key in snapshot:
+        raw = snapshot[primary_key]
+    elif fallback_key in snapshot:
+        raw = snapshot[fallback_key]
+    else:
+        return None
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    try:
+        val = float(cast(Any, raw))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val > 0.0
+
+
+def _compute_cohort_rank_percentiles(values_by_id: Mapping[str, float]) -> dict[str, float]:
+    if not values_by_id:
+        return {}
+    series = pd.Series(values_by_id, dtype="float64")
+    ranked = series.rank(method="average", pct=True)
+    return {str(sid): float(val) for sid, val in ranked.items()}
+
+
 def run_shadow_smoke_check_from_bundle(
     bundle_dir: Path,
     output_dir: Path,
@@ -1259,33 +1367,81 @@ def run_shadow_smoke_check_from_bundle(
     proposed_orders: list[ProposedOrder] = []
     for cohort_name in THREE_COHORT_NAMES:
         df = frames[cohort_name]
-        sub = df.loc[df["decision_date"].astype(str) == selected_date_str].copy()
-        sub["score"] = pd.to_numeric(sub["score"], errors="coerce")
-        sub = sub.loc[sub["score"].notna()].copy()
-        sub = sub.sort_values(by=["score", "security_id"], ascending=[False, True], kind="mergesort")
-        sub = sub.drop_duplicates(subset=["security_id"], keep="first").head(top_k)
+        sub_all = df.loc[df["decision_date"].astype(str) == selected_date_str].copy()
+        sub_all["score"] = pd.to_numeric(sub_all["score"], errors="coerce")
+        sub_all = sub_all.loc[sub_all["score"].notna()].copy()
+        sub_all = sub_all.sort_values(by=["score", "security_id"], ascending=[False, True], kind="mergesort")
+        sub_all = sub_all.drop_duplicates(subset=["security_id"], keep="first")
 
-        n_selected = len(sub)
+        all_records = [cast(Mapping[str, Any], rec) for rec in sub_all.to_dict(orient="records")]
+        snapshots_by_sid: dict[str, dict[str, Any]] = {}
+        mom_by_sid: dict[str, float] = {}
+        score_by_sid: dict[str, float] = {}
+        for rec_map in all_records:
+            sid = str(rec_map["security_id"])
+            snap = _parse_feature_snapshot(rec_map.get("feature_snapshot_json"))
+            snapshots_by_sid[sid] = snap
+            score_by_sid[sid] = float(rec_map["score"])
+            mom_val = _snapshot_optional_float(snap, "px_mom_12_1")
+            if mom_val is not None:
+                mom_by_sid[sid] = mom_val
+
+        rank_pct_by_sid = (
+            _compute_cohort_rank_percentiles(mom_by_sid)
+            if mom_by_sid
+            else _compute_cohort_rank_percentiles(score_by_sid)
+        )
+
+        selected_records = all_records[:top_k]
+        n_selected = len(selected_records)
         if n_selected == 0:
             raise ValueError(
                 f"Cohort {cohort_name!r} has zero finite-score rows on decision_date {selected_date_str}"
             )
         weight = 1.0 / float(n_selected)
         rows: list[ShadowCandidateRow] = []
-        for rank_idx, record in enumerate(sub.to_dict(orient="records"), start=1):
-            rec_map = cast(Mapping[str, Any], record)
+        for rank_idx, rec_map in enumerate(selected_records, start=1):
+            sid = str(rec_map["security_id"])
             adv_val = _extract_raw_adv_from_oos_row(rec_map)
+            snap = snapshots_by_sid[sid]
+            is_biotech = bool(rec_map["binary_biotech"])
+
+            dist_sma50 = _snapshot_optional_float(snap, "ind_dist_sma_50")
+            above_sma50 = (dist_sma50 > 0.0) if dist_sma50 is not None else None
+            dist_sma200 = _snapshot_optional_float(snap, "ind_dist_sma_200")
+            above_sma200 = (dist_sma200 > 0.0) if dist_sma200 is not None else None
+
+            tech_sig = evaluate_technical_signal(
+                score=float(rec_map["score"]),
+                momentum_rank_pct=rank_pct_by_sid.get(sid),
+                above_sma50=above_sma50,
+                above_sma200=above_sma200,
+            )
+            cat_sig = evaluate_catalyst_news_signal(
+                dilutive_offering=_snapshot_optional_flag(snap, "dilutive_offering_flag_60d", "dilutive_offering"),
+                accounting_distress=_snapshot_optional_flag(
+                    snap, "accounting_distress_flag_60d", "accounting_distress"
+                ),
+                activist_13d=_snapshot_optional_flag(snap, "activist_13d_flag_60d", "activist_13d"),
+                sec_8k_202_reaction=_snapshot_optional_float(snap, "sec_8k_202_reaction_21d"),
+                binary_biotech=is_biotech,
+            )
+            decision = combine_two_signals(tech_sig, cat_sig)
+
             cand = ShadowCandidateRow(
                 rank=rank_idx,
-                security_id=str(rec_map["security_id"]),
+                security_id=sid,
                 ticker=str(rec_map["ticker"]),
                 cohort=cohort_name,
                 sector=_clean_sector(rec_map.get("sector")),
                 score=float(rec_map["score"]),
-                binary_biotech=bool(rec_map["binary_biotech"]),
+                binary_biotech=is_biotech,
                 median_dollar_volume_20d=adv_val,
                 target_weight=weight,
                 actionable=False,
+                technical_signal=tech_sig.to_dict(),
+                catalyst_news_signal=cat_sig.to_dict(),
+                combined_signal_action=decision.combined_action,
             )
             rows.append(cand)
             proposed_orders.append(
@@ -1336,6 +1492,75 @@ def run_shadow_smoke_check_from_bundle(
     }
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point to record and verify an immutable three-cohort shadow snapshot."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Record and verify an immutable pre-entry three-cohort shadow snapshot "
+            "(always research_only=True, actionable=False)."
+        )
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        type=Path,
+        default=DEFAULT_BUNDLE_DIR,
+        help="Path to the verified three-cohort model bundle directory.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_SHADOW_DIR,
+        help="Output directory where the immutable shadow snapshot will be written.",
+    )
+    parser.add_argument(
+        "--decision-date",
+        type=str,
+        default=None,
+        help="Optional ISO YYYY-MM-DD decision date (defaults to latest common date across all three cohorts).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=15,
+        help="Maximum number of ranked shadow candidates to record per cohort (default: 15).",
+    )
+    parser.add_argument(
+        "--notional-per-order-usd",
+        type=float,
+        default=2_000.0,
+        help="Proposed notional per candidate order for the shadow-mode fillability guard (default: 2000.0).",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    result = run_shadow_smoke_check_from_bundle(
+        bundle_dir=args.bundle_dir,
+        output_dir=args.output_dir,
+        decision_date=args.decision_date,
+        top_k=args.top_k,
+        notional_per_order_usd=args.notional_per_order_usd,
+    )
+    verified = verify_shadow_snapshot(
+        Path(result["snapshot_dir"]),
+        expected_bundle_manifest_sha256=str(result["bundle_manifest_sha256"]),
+    )
+    summary = {
+        "schema": SHADOW_SNAPSHOT_SCHEMA,
+        "research_only": True,
+        "actionable": False,
+        "observation_mode": SHADOW_OBSERVATION_MODE,
+        "verified": bool(verified["verified"]),
+        "decision_date": result["decision_date"],
+        "intended_entry_date": result["intended_entry_date"],
+        "bundle_manifest_sha256": result["bundle_manifest_sha256"],
+        "snapshot_dir": result["snapshot_dir"],
+        "snapshot_manifest_sha256": verified["snapshot_manifest_sha256"],
+        "candidate_counts": verified["candidate_counts"],
+        "fillability_guard_admitted": bool(result["fillability_guard"]["admitted"]),
+    }
+    print(json.dumps(_json_safe(summary), indent=2, sort_keys=True, allow_nan=False))
+    return 0
+
+
 __all__ = [
     "CohortShadowPayload",
     "DEFAULT_BUNDLE_DIR",
@@ -1350,7 +1575,12 @@ __all__ = [
     "SHADOW_SNAPSHOT_SCHEMA",
     "ShadowCandidateRow",
     "evaluate_fillability_guard",
+    "main",
     "record_three_cohort_shadow_snapshot",
     "run_shadow_smoke_check_from_bundle",
     "verify_shadow_snapshot",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
