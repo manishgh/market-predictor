@@ -132,3 +132,55 @@ def test_earnings_momentum_signal_blocks_overnight_binary_and_qualifies_post_ear
         negative_catalyst_veto=True,
     )
     assert post_veto.action == "VETO_NEGATIVE_CATALYST"
+
+    guidance_cut_veto = evaluate_earnings_momentum_signal(
+        phase="post_earnings",
+        signed_gap=0.05,
+        momentum_rank_pct=0.85,
+        fundamental_signal=fund_ok,
+        guidance_cut=True,
+        earnings_beat=True,
+    )
+    assert guidance_cut_veto.action == "VETO_NEGATIVE_CATALYST"
+    assert guidance_cut_veto.guidance_cut is True
+
+    faded_uptrend = evaluate_earnings_momentum_signal(
+        phase="post_earnings",
+        signed_gap=0.04,
+        momentum_rank_pct=0.85,
+        fundamental_signal=fund_ok,
+        day1_gap_held=False,
+    )
+    assert faded_uptrend.action == "WATCH"
+
+    pullback_fund = evaluate_fundamental_signal(
+        operating_profitability=0.25,
+        net_share_issuance=0.0,
+        fundamental_growth_rank=0.40,
+        fundamental_quality_rank=0.85,
+    )
+    # Without Day-1 hold confirmation, pulled-back bounce stays WATCH (avoiding trapped-seller fade)
+    pullback_unconfirmed = evaluate_earnings_momentum_signal(
+        phase="post_earnings",
+        signed_gap=0.06,
+        momentum_rank_pct=0.35,
+        fundamental_signal=pullback_fund,
+        pullback_from_3m_high=-0.14,
+        day1_gap_held=False,
+        day1_close_location=0.25,
+    )
+    assert pullback_unconfirmed.action == "WATCH"
+
+    # With Day-1 gap held AND strong close near high, pulled-back quality rebound confirms!
+    pullback_confirmed = evaluate_earnings_momentum_signal(
+        phase="post_earnings",
+        signed_gap=0.06,
+        momentum_rank_pct=0.35,
+        fundamental_signal=pullback_fund,
+        pullback_from_3m_high=-0.14,
+        day1_gap_held=True,
+        day1_close_location=0.82,
+        guidance_raise=True,
+    )
+    assert pullback_confirmed.action == "BUY_PULLBACK_EARNINGS_CONFIRMATION"
+    assert pullback_confirmed.to_dict()["day1_gap_held"] is True

@@ -23,9 +23,15 @@ from market_predictor.research_api.service import (
     ResearchFeatureUnavailableError,
     ResearchModelUnavailableError,
 )
+from market_predictor.research_lane.fundamental_quality import evaluate_fundamental_signal
 from market_predictor.research_lane.panel import MARKET_TIMEZONE
 from market_predictor.research_lane.prospective_contracts import resolve_xnys_session_clock
 from market_predictor.research_lane.sector_classification import UNKNOWN_SECTOR
+from market_predictor.research_lane.three_cohort_shadow import (
+    DEFAULT_SHADOW_DIR,
+    SHADOW_OBSERVATION_MODE,
+    verify_shadow_snapshot,
+)
 from market_predictor.research_lane.train_three_cohorts import (
     DEFAULT_BUNDLE_DIR,
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
@@ -193,7 +199,12 @@ def _candidate_sort_key(candidate: Mapping[str, Any]) -> tuple[int, float, str]:
 class ThreeCohortResearchService:
     """Verified read-only query service for ``sp500``, ``midcap_liquid``, and ``catalyst_earnings``."""
 
-    def __init__(self, repository_root: Path, bundle_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        repository_root: Path,
+        bundle_dir: Path | None = None,
+        shadow_dir: Path | None = None,
+    ) -> None:
         self.repository_root = repository_root.resolve()
         if bundle_dir is None:
             resolved_bundle = (self.repository_root / DEFAULT_BUNDLE_DIR).resolve()
@@ -202,6 +213,13 @@ class ThreeCohortResearchService:
         else:
             resolved_bundle = (self.repository_root / bundle_dir).resolve()
         self.bundle_dir = resolved_bundle
+        if shadow_dir is None:
+            resolved_shadow = (self.repository_root / DEFAULT_SHADOW_DIR).resolve()
+        elif shadow_dir.is_absolute():
+            resolved_shadow = shadow_dir.resolve()
+        else:
+            resolved_shadow = (self.repository_root / shadow_dir).resolve()
+        self.shadow_dir = resolved_shadow
 
     def cohort_states(self) -> list[dict[str, Any]]:
         try:
@@ -595,3 +613,277 @@ class ThreeCohortResearchService:
                 }
             )
         return candidates
+
+    def latest_shadow(
+        self,
+        *,
+        cohort: str,
+        top_k: int = 5,
+        exclude_binary_biotech: bool = True,
+        decision_date: date | None = None,
+    ) -> dict[str, Any]:
+        """Serve a SHA-256 verified pre-entry shadow snapshot (always research_only, actionable=False)."""
+        if cohort not in THREE_COHORT_NAMES:
+            raise KeyError(f"Unknown research cohort: {cohort!r}")
+        if top_k < 1:
+            raise ValueError("top_k must be at least 1")
+
+        if not self.shadow_dir.is_dir():
+            raise ResearchFeatureUnavailableError(
+                "No verified three-cohort shadow snapshots exist on disk yet."
+            )
+
+        if decision_date is not None:
+            target_dir = self.shadow_dir / decision_date.isoformat()
+            if not target_dir.is_dir():
+                raise ResearchFeatureUnavailableError(
+                    f"No shadow snapshot exists for decision_date={decision_date.isoformat()}."
+                )
+        else:
+            dated_dirs = sorted(
+                d
+                for d in self.shadow_dir.iterdir()
+                if d.is_dir() and len(d.name) == 10 and d.name[4] == "-" and d.name[7] == "-"
+            )
+            if not dated_dirs:
+                raise ResearchFeatureUnavailableError(
+                    "No verified three-cohort shadow snapshots exist on disk yet."
+                )
+            target_dir = dated_dirs[-1]
+
+        try:
+            verified = verify_shadow_snapshot(target_dir)
+            manifest = json.loads((target_dir / "_manifest.json").read_text(encoding="utf-8"))
+            cohort_entry = manifest["cohorts"][cohort]
+            cohort_bytes = _verified_contained_bytes(
+                target_dir,
+                str(cohort_entry["file"]),
+                str(cohort_entry["sha256"]),
+            )
+            cohort_payload = json.loads(cohort_bytes.decode("utf-8"))
+            raw_candidates = cohort_payload.get("candidates", [])
+            if not isinstance(raw_candidates, list):
+                raise ValueError("shadow cohort payload candidates must be a list")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ResearchModelUnavailableError(
+                "Three-cohort shadow snapshot failed SHA-256, R1 pre-entry clock, or schema verification."
+            ) from exc
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw_candidates:
+            if not isinstance(rec, Mapping):
+                continue
+            is_biotech = bool(rec.get("binary_biotech", False))
+            if exclude_binary_biotech and is_biotech:
+                continue
+            clean_rec: dict[str, Any] = {}
+            for k, v in rec.items():
+                if v is None or (isinstance(v, float) and not math.isfinite(v)):
+                    clean_rec[str(k)] = None
+                elif isinstance(v, (bool, np.bool_)):
+                    clean_rec[str(k)] = bool(v)
+                elif isinstance(v, (int, np.integer)):
+                    clean_rec[str(k)] = int(v)
+                elif isinstance(v, (float, np.floating)):
+                    fv = float(v)
+                    clean_rec[str(k)] = fv if math.isfinite(fv) else None
+                else:
+                    clean_rec[str(k)] = v
+            clean_rec["actionable"] = False
+            rows.append(clean_rec)
+
+        rows = rows[:top_k]
+        for idx, item in enumerate(rows, start=1):
+            item["rank"] = idx
+
+        return {
+            "cohort": cohort,
+            "decision_date": str(manifest["decision_date"]),
+            "intended_entry_date": str(manifest["intended_entry_date"]),
+            "recorded_at_utc": str(manifest["recorded_at_utc"]),
+            "intended_entry_open_utc": str(manifest["intended_entry_open_utc"]),
+            "observation_mode": SHADOW_OBSERVATION_MODE,
+            "research_only": True,
+            "actionable": False,
+            "bundle_manifest_sha256": str(manifest["bundle_manifest_sha256"]),
+            "snapshot_manifest_sha256": str(verified["snapshot_manifest_sha256"]),
+            "ranked_candidates": rows,
+        }
+
+    def monitor(
+        self,
+        *,
+        cohort: str,
+        positions: Sequence[Mapping[str, Any]],
+        watchlist: Sequence[str],
+        session_date: date | None = None,
+        exclude_binary_biotech: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate held positions (currently_held=True, hold>=65%) and watchlist (buy>=85%) with fundamentals."""
+        if cohort not in THREE_COHORT_NAMES:
+            raise KeyError(f"Unknown research cohort: {cohort!r}")
+
+        try:
+            verified = verify_three_cohort_bundle(self.bundle_dir)
+            if (
+                verified.get("verified") is not True
+                or verified.get("research_only") is not True
+                or verified.get("actionable") is not False
+            ):
+                raise ValueError("three-cohort bundle verification flags are invalid")
+            manifest = self._load_top_manifest()
+            cohort_info = verified["cohorts"][cohort]
+            entry = manifest["cohorts"][cohort]
+            bm_bytes = _verified_contained_bytes(
+                self.bundle_dir,
+                str(entry["bundle_manifest_path"]),
+                str(cohort_info["bundle_manifest_sha256"]),
+            )
+            bundle_manifest = json.loads(bm_bytes.decode("utf-8"))
+            expected_feature_names = tuple(bundle_manifest["feature_names"])
+            oos_bytes = _verified_contained_bytes(
+                self.bundle_dir,
+                str(entry["oos_predictions_path"]),
+                str(cohort_info["oos_predictions_sha256"]),
+            )
+            frame = pd.read_parquet(io.BytesIO(oos_bytes))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ResearchModelUnavailableError(
+                "Pinned three-cohort bundle artifacts are missing, modified, or inconsistent."
+            ) from exc
+
+        date_series = frame["decision_date"].astype(str).str.strip()
+        available_dates = sorted({v for v in date_series.tolist() if v and v.lower() != "nan"})
+        if not available_dates:
+            raise ResearchFeatureUnavailableError(f"Cohort '{cohort}' contains zero saved session dates.")
+        resolved_iso = session_date.isoformat() if session_date is not None else available_dates[-1]
+        session_frame = frame.loc[date_series == resolved_iso]
+        if session_frame.empty:
+            raise ResearchFeatureUnavailableError(
+                f"No saved predictions for cohort '{cohort}' on {resolved_iso} "
+                f"(available: {available_dates[0]}..{available_dates[-1]})."
+            )
+
+        # Build lookup by ticker with raw parsed fields so we can evaluate currently_held True vs False accurately
+        parsed_by_ticker: dict[str, dict[str, Any]] = {}
+        mom_values: dict[str, float] = {}
+        score_values: dict[str, float] = {}
+        for row in session_frame.to_dict("records"):
+            sid = str(row.get("security_id") or "").strip()
+            tk = str(row.get("ticker") or "").strip().upper()
+            if not sid or not tk:
+                continue
+            raw_snap = row.get("feature_snapshot_json")
+            snap: dict[str, Any] = json.loads(str(raw_snap)) if raw_snap and not pd.isna(raw_snap) else {}
+            sc = _parse_score(row.get("score"))
+            mom = _parse_optional_float(snap, "px_mom_12_1")
+            if mom is not None:
+                mom_values[sid] = mom
+            if sc is not None:
+                score_values[sid] = sc
+            parsed_by_ticker[tk] = {
+                "security_id": sid,
+                "ticker": tk,
+                "sector": _normalize_sector(row.get("sector")),
+                "score": sc,
+                "binary_biotech": bool(row.get("binary_biotech", False)),
+                "snapshot": snap,
+            }
+        rank_pct_by_id = _compute_rank_percentiles(mom_values if mom_values else score_values)
+
+        def _score_one(ticker: str, *, currently_held: bool, entry_date_str: str | None) -> dict[str, Any]:
+            tk = ticker.strip().upper()
+            item = parsed_by_ticker.get(tk)
+            if item is None:
+                return {
+                    "ticker": tk,
+                    "status": "out_of_universe",
+                    "currently_held": currently_held,
+                    "entry_date": entry_date_str,
+                    "security_id": None,
+                    "sector": None,
+                    "technical_signal": None,
+                    "catalyst_news_signal": None,
+                    "fundamental_signal": evaluate_fundamental_signal().to_dict(),
+                    "combined_signal_action": "UNAVAILABLE",
+                    "explanation": f"Ticker {tk} is not present in cohort '{cohort}' on {resolved_iso}.",
+                    "unavailable_features": list(expected_feature_names),
+                    "actionable": False,
+                }
+            sid = str(item["security_id"])
+            snap = cast(dict[str, Any], item["snapshot"])
+            sc = cast(float | None, item["score"])
+            is_biotech = bool(item["binary_biotech"])
+            dist50 = _parse_optional_float(snap, "ind_dist_sma_50")
+            dist200 = _parse_optional_float(snap, "ind_dist_sma_200")
+            tech = evaluate_technical_signal(
+                score=sc,
+                momentum_rank_pct=rank_pct_by_id.get(sid),
+                above_sma50=(dist50 > 0.0) if dist50 is not None else None,
+                above_sma200=(dist200 > 0.0) if dist200 is not None else None,
+                currently_held=currently_held,
+            )
+            cat = evaluate_catalyst_news_signal(
+                dilutive_offering=_parse_optional_flag(snap, "dilutive_offering_flag_60d", "dilutive_offering"),
+                accounting_distress=_parse_optional_flag(snap, "accounting_distress_flag_60d", "accounting_distress"),
+                activist_13d=_parse_optional_flag(snap, "activist_13d_flag_60d", "activist_13d"),
+                sec_8k_202_reaction=_parse_optional_float(snap, "sec_8k_202_reaction_21d"),
+                binary_biotech=is_biotech,
+            )
+            decision = combine_two_signals(tech, cat)
+            fund = evaluate_fundamental_signal(
+                operating_profitability=_parse_optional_float(snap, "operating_profitability"),
+                free_cash_flow_yield=_parse_optional_float(snap, "free_cash_flow_yield"),
+                gross_profit_to_assets=_parse_optional_float(snap, "gross_profit_to_assets"),
+                accruals=_parse_optional_float(snap, "accruals"),
+                net_share_issuance=_parse_optional_float(snap, "net_share_issuance"),
+                earnings_surprise=_parse_optional_float(snap, "sue_eps_surprise"),
+                revenue_surprise=_parse_optional_float(snap, "revenue_acceleration_yoy"),
+            )
+            action = decision.combined_action
+            explanation = decision.explanation
+            if not currently_held and exclude_binary_biotech and is_biotech:
+                action = "VETO_NEGATIVE_CATALYST"
+                explanation = f"{explanation} Excluded from new entries by exclude_binary_biotech=true."
+            return {
+                "ticker": tk,
+                "status": "monitored",
+                "currently_held": currently_held,
+                "entry_date": entry_date_str,
+                "security_id": sid,
+                "sector": str(item["sector"]),
+                "technical_signal": tech.to_dict(),
+                "catalyst_news_signal": cat.to_dict(),
+                "fundamental_signal": fund.to_dict(),
+                "combined_signal_action": action,
+                "explanation": explanation,
+                "unavailable_features": _extract_unavailable_features(snap, expected_feature_names),
+                "actionable": False,
+            }
+
+        monitored_positions = [
+            _score_one(
+                str(pos["ticker"]),
+                currently_held=True,
+                entry_date_str=(str(pos["entry_date"]) if pos.get("entry_date") is not None else None),
+            )
+            for pos in positions
+        ]
+        monitored_watchlist = [
+            _score_one(tk, currently_held=False, entry_date_str=None)
+            for tk in watchlist
+        ]
+        resolved_date_obj = date.fromisoformat(resolved_iso)
+        as_of_utc, source_cutoff_utc = _session_clocks(resolved_date_obj)
+        return {
+            "cohort": cohort,
+            "session_date": resolved_iso,
+            "model_name": str(cohort_info["model_name"]),
+            "as_of_utc": as_of_utc,
+            "source_cutoff_utc": source_cutoff_utc,
+            "research_only": True,
+            "actionable": False,
+            "model_manifest_sha256": str(cohort_info["bundle_manifest_sha256"]),
+            "monitored_positions": monitored_positions,
+            "monitored_watchlist": monitored_watchlist,
+        }

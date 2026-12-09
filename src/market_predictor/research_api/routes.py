@@ -5,7 +5,7 @@ import re
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Query
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -114,6 +114,54 @@ class ThreeCohortPredictRequest(BaseModel):
         return normalized
 
 
+class MonitoredPositionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticker: str = Field(min_length=1, max_length=15, examples=["NVDA"])
+    entry_date: date | None = Field(default=None, examples=["2024-04-01"])
+
+    @field_validator("ticker")
+    @classmethod
+    def validate_ticker(cls, ticker: str) -> str:
+        normalized = ticker.strip().upper()
+        if re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", normalized) is None:
+            raise ValueError("ticker must use canonical US symbol syntax")
+        return normalized
+
+
+class ThreeCohortMonitorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Field(
+        default="sp500",
+        description="Cohort to evaluate held positions and watchlist candidates against.",
+    )
+    session_date: date | None = Field(
+        default=None,
+        description="Optional exact saved session date; defaults to latest verified session in bundle.",
+    )
+    positions: list[MonitoredPositionInput] = Field(
+        default_factory=list,
+        max_length=100,
+        description="Open positions evaluated with currently_held=True (hold threshold 65%).",
+    )
+    watchlist: list[str] = Field(
+        default_factory=list,
+        max_length=100,
+        description="Watchlist symbols evaluated with currently_held=False (buy threshold 85%).",
+    )
+    exclude_binary_biotech: bool = Field(
+        default=True,
+        description="When true, vetoes new watchlist entries flagged as binary biotech.",
+    )
+
+    @field_validator("watchlist")
+    @classmethod
+    def validate_watchlist(cls, tickers: list[str]) -> list[str]:
+        normalized = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+        if any(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker) is None for ticker in normalized):
+            raise ValueError("watchlist must use canonical US symbol syntax")
+        return normalized
+
+
 def register_return_model_routes(app: FastAPI, models: ResearchModelService,
                                  forecasts: ReturnForecastService, *, max_tickers_per_request: int = 100) -> None:
     if max_tickers_per_request < 1:
@@ -208,6 +256,55 @@ def register_three_cohort_routes(
             session_date=request.session_date,
             tickers=request.tickers,
             top_k=request.top_k,
+            exclude_binary_biotech=request.exclude_binary_biotech,
+        )
+
+    @app.get(
+        "/v1/research/cohorts/latest-shadow",
+        summary="Serve the latest SHA-256 verified pre-entry shadow shortlist",
+        description=(
+            "Returns ranked candidates from the latest verified three-cohort pre-entry shadow snapshot "
+            "(enforcing SHA-256 integrity and recorded_at_utc < intended_entry_open_utc). "
+            "Always research_only=true and actionable=false."
+        ),
+        dependencies=auth_docs,
+        responses=ERROR_RESPONSES,
+    )
+    def cohort_latest_shadow(
+        cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Query(default="sp500"),
+        top_k: int = Query(default=5, ge=1, le=100),
+        exclude_binary_biotech: bool = Query(default=True),
+        decision_date: date | None = Query(default=None),
+    ) -> dict[str, Any]:
+        return _query(
+            cohorts.latest_shadow,
+            cohort=cohort,
+            top_k=top_k,
+            exclude_binary_biotech=exclude_binary_biotech,
+            decision_date=decision_date,
+        )
+
+    @app.post(
+        "/v1/research/cohorts/monitor",
+        summary="Monitor held positions and watchlist candidates with Two-Signal and fundamental scorecards",
+        description=(
+            "Evaluates open positions (currently_held=true, hold>=65%) and watchlist candidates "
+            "(currently_held=false, buy>=85%) with separate technical_signal, catalyst_news_signal, "
+            "and advisory fundamental_signal. Always research_only=true and actionable=false."
+        ),
+        dependencies=auth_docs,
+        responses=ERROR_RESPONSES,
+    )
+    def cohort_monitor(request: ThreeCohortMonitorRequest) -> dict[str, Any]:
+        unique_count = len({p.ticker for p in request.positions} | set(request.watchlist))
+        if unique_count == 0 or unique_count > max_tickers_per_request:
+            raise PredictionValidationError
+        return _query(
+            cohorts.monitor,
+            cohort=request.cohort,
+            positions=[p.model_dump(mode="json") for p in request.positions],
+            watchlist=request.watchlist,
+            session_date=request.session_date,
             exclude_binary_biotech=request.exclude_binary_biotech,
         )
 

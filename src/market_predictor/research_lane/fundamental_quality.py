@@ -38,6 +38,9 @@ DEFAULT_POSITIVE_PRECURSOR_BOOST: Final[float] = 0.05
 DEFAULT_POST_EARNINGS_MIN_GAP: Final[float] = 0.02
 DEFAULT_POST_EARNINGS_MIN_MOMENTUM: Final[float] = 0.65
 DEFAULT_POST_EARNINGS_MIN_GROWTH: Final[float] = 0.50
+DEFAULT_PULLBACK_REBOUND_THRESHOLD: Final[float] = -0.10
+DEFAULT_PULLBACK_MIN_QUALITY: Final[float] = 0.70
+DEFAULT_DAY1_MIN_CLOSE_LOCATION: Final[float] = 0.60
 
 PRECURSOR_HIGH_CONVICTION_CATEGORIES: Final[frozenset[str]] = frozenset(
     {
@@ -72,6 +75,7 @@ FUNDAMENTAL_QUALITY_SPECS: Final[tuple[tuple[str, float], ...]] = (
 
 EarningsMomentumAction = Literal[
     "BUY_POST_EARNINGS_DRIFT",
+    "BUY_PULLBACK_EARNINGS_CONFIRMATION",
     "WATCH",
     "VETO_NEGATIVE_CATALYST",
     "AVOID_OVERNIGHT_BINARY",
@@ -140,14 +144,19 @@ class PositivePrecursorSignal:
 
 @dataclass(frozen=True, slots=True)
 class EarningsMomentumDecision:
-    """Structured decision for post-earnings drift vs. pre-earnings binary avoidance."""
+    """Structured decision for post-earnings drift, pullback confirmation, and overnight avoidance."""
 
     action: EarningsMomentumAction
     signed_gap: float | None
     momentum_rank_pct: float | None
     fundamental_growth_rank: float | None
+    fundamental_quality_rank: float | None
     hygiene_ok: bool | None
     precursor_boost: float
+    day1_gap_held: bool | None
+    day1_close_location: float | None
+    guidance_cut: bool
+    guidance_raise: bool
     reason: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -156,8 +165,13 @@ class EarningsMomentumDecision:
             "signed_gap": self.signed_gap,
             "momentum_rank_pct": self.momentum_rank_pct,
             "fundamental_growth_rank": self.fundamental_growth_rank,
+            "fundamental_quality_rank": self.fundamental_quality_rank,
             "hygiene_ok": self.hygiene_ok,
             "precursor_boost": self.precursor_boost,
+            "day1_gap_held": self.day1_gap_held,
+            "day1_close_location": self.day1_close_location,
+            "guidance_cut": self.guidance_cut,
+            "guidance_raise": self.guidance_raise,
             "reason": self.reason,
         }
 
@@ -358,92 +372,129 @@ def evaluate_earnings_momentum_signal(
     fundamental_signal: FundamentalSignal | None = None,
     negative_catalyst_veto: bool = False,
     precursor_boost: float = 0.0,
+    guidance_cut: bool = False,
+    guidance_raise: bool = False,
+    earnings_beat: bool | None = None,
+    day1_gap_held: bool | None = None,
+    day1_close_location: float | None = None,
+    pullback_from_3m_high: float | None = None,
     min_gap: float = DEFAULT_POST_EARNINGS_MIN_GAP,
     min_momentum_rank: float = DEFAULT_POST_EARNINGS_MIN_MOMENTUM,
     min_growth_rank: float = DEFAULT_POST_EARNINGS_MIN_GROWTH,
+    pullback_threshold: float = DEFAULT_PULLBACK_REBOUND_THRESHOLD,
+    min_pullback_quality_rank: float = DEFAULT_PULLBACK_MIN_QUALITY,
+    min_day1_close_location: float = DEFAULT_DAY1_MIN_CLOSE_LOCATION,
 ) -> EarningsMomentumDecision:
-    """Evaluate post-earnings drift momentum while explicitly blocking overnight binary gambles."""
+    """Evaluate post-earnings drift, pullback Day-1 confirmation, and guidance safety."""
     clean_gap = _finite_or_none(signed_gap)
     clean_mom = _finite_or_none(momentum_rank_pct)
+    clean_close_loc = _finite_or_none(day1_close_location)
+    clean_pullback = _finite_or_none(pullback_from_3m_high)
     g_rank = None if fundamental_signal is None else fundamental_signal.fundamental_growth_rank
+    q_rank = None if fundamental_signal is None else fundamental_signal.fundamental_quality_rank
     hygiene = None if fundamental_signal is None else fundamental_signal.hygiene_ok
 
-    if phase == "pre_earnings_overnight":
+    def _decision(action: EarningsMomentumAction, reason: str) -> EarningsMomentumDecision:
         return EarningsMomentumDecision(
-            action="AVOID_OVERNIGHT_BINARY",
+            action=action,
             signed_gap=clean_gap,
             momentum_rank_pct=clean_mom,
             fundamental_growth_rank=g_rank,
+            fundamental_quality_rank=q_rank,
             hygiene_ok=hygiene,
             precursor_boost=float(precursor_boost),
-            reason=(
+            day1_gap_held=day1_gap_held,
+            day1_close_location=clean_close_loc,
+            guidance_cut=bool(guidance_cut),
+            guidance_raise=bool(guidance_raise),
+            reason=reason,
+        )
+
+    if phase == "pre_earnings_overnight":
+        return _decision(
+            "AVOID_OVERNIGHT_BINARY",
+            (
                 "Holding through an unannounced overnight earnings print is blocked: "
                 "2024-2026 held-out S&P 500 testing showed -0.46% vs SPY (44.1% win rate)."
             ),
         )
 
-    if negative_catalyst_veto:
-        return EarningsMomentumDecision(
-            action="VETO_NEGATIVE_CATALYST",
-            signed_gap=clean_gap,
-            momentum_rank_pct=clean_mom,
-            fundamental_growth_rank=g_rank,
-            hygiene_ok=hygiene,
-            precursor_boost=float(precursor_boost),
-            reason="Blocked by active negative news, SEC dilution, or accounting distress veto.",
+    if negative_catalyst_veto or guidance_cut:
+        why = (
+            "Blocked by earnings guidance cut in real-time headline/filing."
+            if guidance_cut
+            else "Blocked by active negative news, SEC dilution, or accounting distress veto."
         )
+        return _decision("VETO_NEGATIVE_CATALYST", why)
 
     if clean_gap is None or clean_mom is None:
-        return EarningsMomentumDecision(
-            action="UNAVAILABLE",
-            signed_gap=clean_gap,
-            momentum_rank_pct=clean_mom,
-            fundamental_growth_rank=g_rank,
-            hygiene_ok=hygiene,
-            precursor_boost=float(precursor_boost),
-            reason="Post-earnings gap or prior momentum rank unavailable; abstaining.",
+        return _decision(
+            "UNAVAILABLE",
+            "Post-earnings gap or prior momentum rank unavailable; abstaining.",
         )
 
     if hygiene is False:
-        return EarningsMomentumDecision(
-            action="WATCH",
-            signed_gap=clean_gap,
-            momentum_rank_pct=clean_mom,
-            fundamental_growth_rank=g_rank,
-            hygiene_ok=hygiene,
-            precursor_boost=float(precursor_boost),
-            reason="Post-earnings buy skipped: failed fundamental operating-profit or dilution hygiene.",
+        return _decision(
+            "WATCH",
+            "Post-earnings buy skipped: failed fundamental operating-profit or dilution hygiene.",
         )
 
+    if earnings_beat is False:
+        return _decision(
+            "WATCH",
+            "Post-earnings buy skipped: headline/filing indicated an earnings miss rather than a beat.",
+        )
+
+    # Path A: Uptrend leader post-earnings drift (beat SPY in both 2019-2024 and 2024-2026)
     if (
         clean_gap >= min_gap
         and clean_mom >= min_momentum_rank
         and (g_rank is not None and g_rank >= min_growth_rank)
     ):
-        return EarningsMomentumDecision(
-            action="BUY_POST_EARNINGS_DRIFT",
-            signed_gap=clean_gap,
-            momentum_rank_pct=clean_mom,
-            fundamental_growth_rank=g_rank,
-            hygiene_ok=hygiene,
-            precursor_boost=float(precursor_boost),
-            reason=(
-                f"Post-earnings drift qualified: gap {clean_gap:+.1%} >= {min_gap:+.1%}, "
+        if day1_gap_held is False:
+            return _decision(
+                "WATCH",
+                "Uptrend earnings gap faded intraday (day1_gap_held=False); waiting rather than chasing fade.",
+            )
+        extra = " with guidance raise" if guidance_raise else ""
+        return _decision(
+            "BUY_POST_EARNINGS_DRIFT",
+            (
+                f"Post-earnings drift qualified{extra}: gap {clean_gap:+.1%} >= {min_gap:+.1%}, "
                 f"momentum {clean_mom:.0%} >= {min_momentum_rank:.0%}, "
                 f"fundamental growth {g_rank:.0%} >= {min_growth_rank:.0%}."
             ),
         )
 
-    return EarningsMomentumDecision(
-        action="WATCH",
-        signed_gap=clean_gap,
-        momentum_rank_pct=clean_mom,
-        fundamental_growth_rank=g_rank,
-        hygiene_ok=hygiene,
-        precursor_boost=float(precursor_boost),
-        reason=(
-            f"Does not meet all post-earnings drift thresholds "
-            f"(gap={clean_gap:+.1%}, mom={clean_mom:.0%}, growth={g_rank if g_rank is not None else 'n/a'})."
+    # Path B: Pulled-back high-quality stock ONLY when Day-1 intraday buyers hold the jump near high
+    is_pulled_back = clean_pullback is not None and clean_pullback <= pullback_threshold
+    day1_confirmed = (
+        day1_gap_held is True
+        and clean_close_loc is not None
+        and clean_close_loc >= min_day1_close_location
+    )
+    if (
+        is_pulled_back
+        and clean_gap >= min_gap
+        and (q_rank is not None and q_rank >= min_pullback_quality_rank)
+        and day1_confirmed
+    ):
+        assert clean_pullback is not None and clean_close_loc is not None
+        return _decision(
+            "BUY_PULLBACK_EARNINGS_CONFIRMATION",
+            (
+                f"Pulled-back quality rebound confirmed intraday: 3m pullback {clean_pullback:.1%}, "
+                f"quality {q_rank:.0%} >= {min_pullback_quality_rank:.0%}, gap {clean_gap:+.1%}, "
+                f"Day-1 gap held with close location {clean_close_loc:.0%} >= {min_day1_close_location:.0%}."
+            ),
+        )
+
+    return _decision(
+        "WATCH",
+        (
+            f"Does not meet post-earnings drift or Day-1 pullback confirmation thresholds "
+            f"(gap={clean_gap:+.1%}, mom={clean_mom:.0%}, growth={g_rank if g_rank is not None else 'n/a'}, "
+            f"day1_held={day1_gap_held})."
         ),
     )
 

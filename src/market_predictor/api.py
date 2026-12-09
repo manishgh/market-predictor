@@ -456,6 +456,8 @@ def _required_scope(method: str, path: str) -> str | None:
         ("POST", "/v1/research/forecast"): "predictions.read",
         ("GET", "/v1/research/cohorts"): "predictions.read",
         ("POST", "/v1/research/cohorts/predict"): "predictions.read",
+        ("GET", "/v1/research/cohorts/latest-shadow"): "predictions.read",
+        ("POST", "/v1/research/cohorts/monitor"): "predictions.read",
         ("GET", "/v1/operations/health"): "operations.read",
         ("GET", "/v1/metrics"): "metrics.read",
         ("POST", "/v1/replays/investment"): "replay.execute",

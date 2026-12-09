@@ -752,3 +752,115 @@ def test_service_two_signals_separation_and_none_preservation(
     assert by_ticker["NANS"]["catalyst_news_signal"]["state"] == "POSITIVE"
     assert by_ticker["NANS"]["combined_signal_action"] == "SELL_TECHNICAL"
     assert by_ticker["NANS"]["actionable"] is False
+
+
+def test_latest_shadow_and_monitor_endpoints_contract_and_fail_closed(
+    synthetic_three_cohort_bundle: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from market_predictor.research_lane.three_cohort_shadow import (
+        ShadowCandidateRow,
+        record_three_cohort_shadow_snapshot,
+    )
+
+    # 1. latest-shadow returns 503 when no shadow snapshot exists
+    client = _make_client(synthetic_three_cohort_bundle)
+    missing_resp = client.get("/v1/research/cohorts/latest-shadow?cohort=sp500&top_k=5")
+    assert missing_resp.status_code == 503
+
+    # 2. Record a real pre-entry verified shadow snapshot under the workspace's default shadow dir
+    shadow_root = synthetic_three_cohort_bundle / "data" / "research" / "research_lane" / "three_cohort_shadow"
+    bundle_dir = synthetic_three_cohort_bundle / "data" / "research" / "research_lane" / "models" / "three_cohort_v1"
+    snap_date = "2022-01-05"
+
+    def _rows(cohort_name: str) -> tuple[ShadowCandidateRow, ...]:
+        return (
+            ShadowCandidateRow(
+                cohort=cohort_name,
+                rank=1,
+                security_id=f"{cohort_name}:1",
+                ticker="BIOX",
+                sector="Health Care",
+                score=0.95,
+                binary_biotech=True,
+                median_dollar_volume_20d=50_000_000.0,
+                target_weight=0.5,
+            ),
+            ShadowCandidateRow(
+                cohort=cohort_name,
+                rank=2,
+                security_id=f"{cohort_name}:2",
+                ticker="TIEA",
+                sector="Technology",
+                score=0.88,
+                binary_biotech=False,
+                median_dollar_volume_20d=120_000_000.0,
+                target_weight=0.5,
+            ),
+        )
+
+    record_three_cohort_shadow_snapshot(
+        bundle_dir=bundle_dir,
+        output_dir=shadow_root,
+        decision_date=snap_date,
+        intended_entry_date="2022-01-06",
+        recorded_at_utc=datetime(2022, 1, 5, 22, 15, tzinfo=UTC),
+        cohort_candidates={name: _rows(name) for name in THREE_COHORT_NAMES},
+    )
+    ok_shadow = client.get("/v1/research/cohorts/latest-shadow?cohort=sp500&top_k=3&exclude_binary_biotech=true")
+    assert ok_shadow.status_code == 200, ok_shadow.text
+    sh_body = ok_shadow.json()
+    assert sh_body["boundary"] == "research_only"
+    assert sh_body["research_only"] is True
+    assert sh_body["actionable"] is False
+    assert sh_body["cohort"] == "sp500"
+    assert sh_body["decision_date"] == snap_date
+    assert len(sh_body["snapshot_manifest_sha256"]) == 64
+    assert [c["ticker"] for c in sh_body["ranked_candidates"]] == ["TIEA"]
+    assert all(c["actionable"] is False for c in sh_body["ranked_candidates"])
+
+    # 3. Tampering with shadow manifest triggers fail-closed 409
+    manifest_file = shadow_root / snap_date / "_manifest.json"
+    tampered = manifest_file.read_text(encoding="utf-8").replace('"actionable": false', '"actionable": true')
+    manifest_file.write_text(tampered, encoding="utf-8")
+    tampered_resp = client.get("/v1/research/cohorts/latest-shadow?cohort=sp500")
+    assert tampered_resp.status_code == 409
+
+    # 4. POST /v1/research/cohorts/monitor evaluates held vs watchlist + out-of-universe + fundamentals
+    mon_resp = client.post(
+        "/v1/research/cohorts/monitor",
+        json={
+            "cohort": "sp500",
+            "session_date": "2022-01-05",
+            "positions": [{"ticker": "TIEA", "entry_date": "2021-12-01"}],
+            "watchlist": ["BIOX", "ZZZZ"],
+            "exclude_binary_biotech": True,
+        },
+    )
+    assert mon_resp.status_code == 200, mon_resp.text
+    mon = mon_resp.json()
+    assert mon["research_only"] is True
+    assert mon["actionable"] is False
+    assert len(mon["monitored_positions"]) == 1
+    held = mon["monitored_positions"][0]
+    assert held["ticker"] == "TIEA"
+    assert held["currently_held"] is True
+    assert held["actionable"] is False
+    assert "fundamental_signal" in held
+    assert held["fundamental_signal"]["hygiene_ok"] is None  # missing fundamentals remain null
+
+    wl_by_tk = {row["ticker"]: row for row in mon["monitored_watchlist"]}
+    assert wl_by_tk["BIOX"]["combined_signal_action"] == "VETO_NEGATIVE_CATALYST"
+    assert wl_by_tk["ZZZZ"]["status"] == "out_of_universe"
+    assert wl_by_tk["ZZZZ"]["combined_signal_action"] == "UNAVAILABLE"
+
+    # 5. Rejects empty positions+watchlist (422) and unknown fields (422)
+    assert client.post("/v1/research/cohorts/monitor", json={"cohort": "sp500"}).status_code == 422
+    assert (
+        client.post(
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": ["TIEA"], "raw_price": 123.4},
+        ).status_code
+        == 422
+    )

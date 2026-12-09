@@ -65,6 +65,31 @@ Returns ranked out-of-sample cohort candidates for an exact saved `session_date`
 - Missing inputs remain `null` and appear in `unavailable_features[]` — never coerced to `0.0`.
 - `401` missing/invalid token, `403` missing `predictions.read` scope, `404` unknown `session_date`, `409` bundle SHA-256 tamper/integrity conflict, `422` validation error (unknown fields or bad symbol), `429` rate limit exceeded, `503` bundle unavailable or memory guard active.
 
+### `GET /v1/research/cohorts/latest-shadow`
+
+Serves the latest SHA-256 verified pre-entry shadow shortlist written by `three_cohort_shadow.py` (enforcing `recorded_at_utc < intended_entry_open_utc`, `research_only: true`, and `actionable: false`).
+
+- **Query parameters:** `cohort` (`sp500` | `midcap_liquid` | `catalyst_earnings`, default `sp500`), `top_k` (`1..100`, default `5`), `exclude_binary_biotech` (default `true`), optional `decision_date` (`YYYY-MM-DD`).
+- **Fail-closed responses:** `503` when no verified shadow snapshot exists on disk; `409` if any SHA-256 digest or pre-entry clock check fails.
+
+### `POST /v1/research/cohorts/monitor`
+
+Evaluates open positions (`currently_held=true`, `hold >= 65%`) and watchlist candidates (`currently_held=false`, `buy >= 85%`) with separate `technical_signal`, `catalyst_news_signal`, and advisory `fundamental_signal` scorecards (`actionable: false`).
+
+```json
+{
+  "cohort": "sp500",
+  "session_date": "2024-05-28",
+  "positions": [{"ticker": "NVDA", "entry_date": "2024-04-01"}],
+  "watchlist": ["MSFT", "AAPL"],
+  "exclude_binary_biotech": true
+}
+```
+
+- `session_date` is optional (defaults to the latest verified saved session in the bundle).
+- Out-of-universe symbols explicitly return `status: "out_of_universe"` and `combined_signal_action: "UNAVAILABLE"`.
+- Clients never send raw prices, headlines, or feature values (`extra="forbid"`, max `100` unique symbols across `positions` + `watchlist`).
+
 ---
 
 ## Legacy Six-Specification Return Endpoints

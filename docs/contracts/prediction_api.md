@@ -20,7 +20,8 @@ instructions, and a consumer must never treat them as trading authority.
 - `GET /v1/operations/health`: operational readiness and dependency summary (`operations.read`).
 - `GET /v1/metrics`: Prometheus-style runtime and inference metrics (`metrics.read`).
 - Research-only `/v1/research/*` endpoints (`GET /v1/research/cohorts`,
-  `POST /v1/research/cohorts/predict`, `GET /v1/research/models`,
+  `POST /v1/research/cohorts/predict`, `GET /v1/research/cohorts/latest-shadow`,
+  `POST /v1/research/cohorts/monitor`, `GET /v1/research/models`,
   `POST /v1/research/predict`, `POST /v1/research/forecast`) are documented in
   [docs/research_api.md](../research_api.md) and always carry `research_only = true`
   and `actionable = false`.
