@@ -1494,6 +1494,11 @@ def run_shadow_smoke_check_from_bundle(
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point to record and verify an immutable three-cohort shadow snapshot."""
+    from market_predictor.research_lane.run_config import (
+        ShadowDailyRunConfig,
+        load_run_config,
+    )
+
     parser = argparse.ArgumentParser(
         description=(
             "Record and verify an immutable pre-entry three-cohort shadow snapshot "
@@ -1501,15 +1506,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
     parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional TOML run configuration file (e.g. configs/runs/shadow_daily.toml).",
+    )
+    parser.add_argument(
         "--bundle-dir",
         type=Path,
-        default=DEFAULT_BUNDLE_DIR,
+        default=None,
         help="Path to the verified three-cohort model bundle directory.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=DEFAULT_SHADOW_DIR,
+        default=None,
         help="Output directory where the immutable shadow snapshot will be written.",
     )
     parser.add_argument(
@@ -1521,23 +1532,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--top-k",
         type=int,
-        default=15,
+        default=None,
         help="Maximum number of ranked shadow candidates to record per cohort (default: 15).",
     )
     parser.add_argument(
         "--notional-per-order-usd",
         type=float,
-        default=2_000.0,
+        default=None,
         help="Proposed notional per candidate order for the shadow-mode fillability guard (default: 2000.0).",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
+    cfg = load_run_config(args.config, ShadowDailyRunConfig) if args.config is not None else ShadowDailyRunConfig()
 
     result = run_shadow_smoke_check_from_bundle(
-        bundle_dir=args.bundle_dir,
-        output_dir=args.output_dir,
-        decision_date=args.decision_date,
-        top_k=args.top_k,
-        notional_per_order_usd=args.notional_per_order_usd,
+        bundle_dir=args.bundle_dir if args.bundle_dir is not None else cfg.bundle_dir,
+        output_dir=args.output_dir if args.output_dir is not None else cfg.output_dir,
+        decision_date=args.decision_date if args.decision_date is not None else cfg.decision_date,
+        top_k=args.top_k if args.top_k is not None else cfg.top_k,
+        notional_per_order_usd=(
+            args.notional_per_order_usd
+            if args.notional_per_order_usd is not None
+            else cfg.notional_per_order_usd
+        ),
     )
     verified = verify_shadow_snapshot(
         Path(result["snapshot_dir"]),
@@ -1545,6 +1561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     summary = {
         "schema": SHADOW_SNAPSHOT_SCHEMA,
+        "run_config_sha256": cfg.config_sha256(),
         "research_only": True,
         "actionable": False,
         "observation_mode": SHADOW_OBSERVATION_MODE,

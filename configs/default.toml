@@ -7,57 +7,16 @@ status = "active"
 exchanges = ["NYSE", "NASDAQ", "AMEX"]
 tradable_only = true
 price_min = 5.0
-avg_dollar_volume_min = 10000000
+avg_dollar_volume_min = 15000000
 
 [model]
-default_horizon_days = 1
-next_week_horizon_days = 5
+default_horizon_days = 10
+next_week_horizon_days = 21
 
 [performance]
 max_workers = 6
 finbert_batch_size = 32
 torch_num_threads = 0
-
-[swing_universe]
-seed_tickers = ["RGTI", "POET", "NVTS", "MXL", "RDW", "LASE", "MRVL"]
-candidates = [
-  "SPY", "QQQ", "XLK", "SMH", "XBI", "IBB",
-  "XAR", "ITA", "ARKF", "BITO", "IWM", "ARKK",
-  "DIA", "RSP", "TLT", "HYG", "LQD", "UUP",
-  "GLD", "USO", "KWEB",
-  "AAPL", "MSFT", "AMZN", "GOOGL", "META", "NFLX",
-  "ORCL", "CRM", "NOW", "ADBE",
-  "BABA",
-  "NVDA", "AMD", "AVGO", "MRVL", "INTC", "MU",
-  "QCOM", "SMCI", "CRDO", "ALAB", "ANET", "VRT",
-  "DELL", "HPE", "CLS", "SMTC", "ON", "TXN",
-  "MCHP", "MPWR", "KLAC", "LRCX", "AMAT", "TER",
-  "SNPS", "CDNS", "LSCC", "AMKR", "AEHR", "AMBA",
-  "FORM", "COHR", "KEYS", "MXL", "NVTS", "INDI",
-  "WOLF", "ENVX", "SKYT", "ASML", "TSM",
-  "RGTI", "IONQ", "QBTS", "QUBT", "ARQQ", "RDW",
-  "LUNR", "RKLB", "ASTS", "ACHR", "JOBY", "IRDM",
-  "GSAT", "SPCE", "OUST", "KTOS", "AVAV", "LMT",
-  "NOC", "RTX", "BA", "VSAT", "SATS", "SERV",
-  "SYM", "FJET",
-  "BDTX", "CRSP", "EDIT", "NTLA", "BEAM", "RXRX",
-  "DNA", "SANA", "IBRX", "VKTX", "TERN", "ALT",
-  "MDGL", "CYTK", "BBIO", "SRPT", "ARWR", "RNA",
-  "TGTX", "IOVA", "KURA", "IMNM", "APLS", "ACAD",
-  "FOLD", "PTCT", "RCKT", "AXSM", "KRYS", "DNLI",
-  "HALO", "CPRX", "CYCN", "TARS", "JANX", "CRNX",
-  "MSTR", "COIN", "MARA", "RIOT", "CLSK", "CIFR",
-  "WULF", "CORZ", "HOOD", "SOFI", "AFRM", "UPST",
-  "APP",
-  "GME", "AMC", "PLUG", "CVNA", "RIVN", "LCID",
-  "NIO",
-  "OPEN", "CHPT", "BLNK", "QS", "LASE", "ONDS",
-  "BMNR", "PPCB", "RKDA", "WTO", "MTEN", "ELAB",
-  "ADIL", "QH", "MNTS", "AMPG", "INHD", "SUNE",
-  "AZI", "ASTC", "DSY", "VSME", "STI", "HUBC",
-  "MASK", "ATER", "IMPP", "APLD", "BBAI", "SOUN",
-  "PL", "SATL", "QMCO"
-]
 
 [market_benchmarks]
 market = "SPY"
@@ -69,51 +28,6 @@ space_quantum_defense = "XAR"
 biotech_catalyst = "XBI"
 crypto_fintech = "ARKF"
 smallcap_momentum = "IWM"
-
-[sector_tickers]
-mega_cap_tech = [
-  "AAPL", "MSFT", "AMZN", "GOOGL", "META", "NFLX",
-  "ORCL", "CRM", "NOW", "ADBE", "BABA", "QQQ", "XLK", "KWEB"
-]
-ai_semis_infra = [
-  "NVDA", "AMD", "AVGO", "MRVL", "INTC", "MU",
-  "QCOM", "SMCI", "CRDO", "ALAB", "ANET", "VRT",
-  "DELL", "HPE", "CLS", "SMTC", "ON", "TXN",
-  "MCHP", "MPWR", "KLAC", "LRCX", "AMAT", "TER",
-  "SNPS", "CDNS", "LSCC", "AMKR", "AEHR", "AMBA",
-  "FORM", "COHR", "KEYS", "MXL", "NVTS", "INDI",
-  "WOLF", "ENVX", "SKYT", "ASML", "TSM", "SMH"
-]
-space_quantum_defense = [
-  "RGTI", "IONQ", "QBTS", "QUBT", "ARQQ", "RDW",
-  "LUNR", "RKLB", "ASTS", "ACHR", "JOBY", "IRDM",
-  "GSAT", "SPCE", "OUST", "KTOS", "AVAV", "LMT",
-  "NOC", "RTX", "BA", "VSAT", "SATS", "SERV",
-  "SYM", "FJET", "XAR", "ITA"
-]
-biotech_catalyst = [
-  "BDTX", "CRSP", "EDIT", "NTLA", "BEAM", "RXRX",
-  "DNA", "SANA", "IBRX", "VKTX", "TERN", "ALT",
-  "MDGL", "CYTK", "BBIO", "SRPT", "ARWR", "RNA",
-  "TGTX", "IOVA", "KURA", "IMNM", "APLS", "ACAD",
-  "FOLD", "PTCT", "RCKT", "AXSM", "KRYS", "DNLI",
-  "HALO", "CPRX", "CYCN", "TARS", "JANX", "CRNX",
-  "XBI", "IBB"
-]
-crypto_fintech = [
-  "MSTR", "COIN", "MARA", "RIOT", "CLSK", "CIFR",
-  "WULF", "CORZ", "HOOD", "SOFI", "AFRM", "UPST",
-  "APP", "ARKF", "BITO"
-]
-smallcap_momentum = [
-  "GME", "AMC", "PLUG", "CVNA", "RIVN", "LCID",
-  "NIO", "OPEN", "CHPT", "BLNK", "QS", "LASE", "ONDS",
-  "BMNR", "PPCB", "RKDA", "WTO", "MTEN", "ELAB",
-  "ADIL", "QH", "MNTS", "AMPG", "INHD", "SUNE",
-  "AZI", "ASTC", "DSY", "VSME", "STI", "HUBC",
-  "MASK", "ATER", "IMPP", "APLD", "BBAI", "SOUN",
-  "PL", "SATL", "QMCO", "IWM", "ARKK"
-]
 
 [prediction_serving]
 attestation_trust_store = "configs/attestation_trust_store.json"

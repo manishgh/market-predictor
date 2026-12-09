@@ -1,0 +1,14 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "shadow_daily"
+description = "Immutable pre-entry daily three-cohort shadow snapshot and fillability guard check (research_only, actionable=false)."
+
+bundle_dir = "data/research/research_lane/models/three_cohort_v1"
+output_dir = "data/research/research_lane/three_cohort_shadow"
+top_k = 15
+notional_per_order_usd = 2000.0
+min_deployment_ratio = 0.90
+max_weight_distortion_pp = 2.0
+max_opening_bar_share = 0.05
+max_adv_share = 0.0025
+exclude_binary_biotech = true
+actionable = false

@@ -1,0 +1,12 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "three_cohort_training"
+description = "Canonical three-cohort development training, purged K-fold CV, and bundle export (2019-07-09..2024-05-28)."
+
+root = "."
+bundle_dir = "data/research/research_lane/models/three_cohort_v1"
+report_dir = "data/reports/phase_c_three_cohort_evaluation"
+decision_start = 2019-07-09
+development_end = 2024-05-28
+include_post_may2024_earnings_extension = true
+use_heavy_job_lease = true
+max_system_memory_pct = 90.0

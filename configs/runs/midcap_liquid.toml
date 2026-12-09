@@ -1,0 +1,17 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "midcap_liquid"
+description = "Liquid US operating mid-caps outside S&P 500: factor-neutral Stage-2 SEC Ridge with hysteresis buffering and VIX shield."
+
+cohort = "midcap_liquid"
+model_name = "stage2_bn_sec_ridge"
+min_market_cap_usd = 2000000000.0
+min_adv_20d_usd = 15000000.0
+min_close_price_usd = 5.0
+min_realized_vol_20d = 0.006
+exclude_binary_biotech = true
+top_k = 20
+hold_rank_buffer = 50
+core_spy_weight = 0.70
+sleeve_weight = 0.30
+enable_vix_panic_shield = true
+cost_bps_per_side = 25.0

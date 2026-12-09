@@ -1,0 +1,12 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "api_server"
+description = "Local V1 FastAPI server configuration for Market Predictor research and prediction routes."
+
+host = "127.0.0.1"
+port = 8000
+api_environment = "development"
+api_auth_mode = "development"
+bundle_dir = "data/research/research_lane/models/three_cohort_v1"
+runtime_memory_budget_gib = 4.0
+prediction_requests_per_minute = 60
+max_tickers_per_request = 100
