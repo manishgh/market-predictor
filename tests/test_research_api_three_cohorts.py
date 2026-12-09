@@ -424,13 +424,24 @@ def test_predict_all_three_cohorts_ranking_missingness_and_filters(
     assert [c["rank"] for c in ranked] == [1, 2, 3, 4]
     assert all(c["actionable"] is False for c in ranked)
 
-    # BIOX flags and unavailable feature
+    # BIOX flags, unavailable feature, and separated two-signal fields
     assert ranked[0]["risk_flags"] == {
         "binary_biotech": True,
         "dilutive_offering": True,
         "accounting_distress": False,
     }
     assert ranked[0]["unavailable_features"] == ["sec_8k_202_reaction_21d"]
+    assert ranked[0]["technical_signal"]["action"] == "BUY"
+    assert ranked[0]["technical_signal"]["momentum_rank_pct"] == pytest.approx(1.0)
+    assert ranked[0]["technical_signal"]["above_sma50"] is None
+    assert ranked[0]["technical_signal"]["above_sma200"] is None
+    assert ranked[0]["catalyst_news_signal"]["state"] == "NEGATIVE_SELL"
+    assert ranked[0]["catalyst_news_signal"]["negative_news_or_filing_trigger"] is True
+    assert ranked[0]["catalyst_news_signal"]["negative_shock_trigger"] is None
+    assert ranked[0]["catalyst_news_signal"]["macro_vix_panic_trigger"] is None
+    assert ranked[0]["catalyst_news_signal"]["positive_catalyst_score"] is None
+    assert ranked[0]["catalyst_news_signal"]["binary_biotech"] is True
+    assert ranked[0]["combined_signal_action"] == "SELL_NEGATIVE_NEWS"
 
     # TIEA precedes TIEB because cik:0000000001 < cik:0000000003 on identical 0.30 score.
     # Missing sector stays "Unknown" (never "Industrials"), missing flags stay None (never False).
@@ -447,10 +458,27 @@ def test_predict_all_three_cohorts_ranking_missingness_and_filters(
         "accounting_distress_flag_60d",
         "sec_8k_202_reaction_21d",
     ]
+    assert ranked[1]["technical_signal"]["momentum_rank_pct"] is None
+    assert ranked[1]["technical_signal"]["action"] == "BUY"
+    assert ranked[1]["catalyst_news_signal"]["state"] == "UNAVAILABLE"
+    assert ranked[1]["catalyst_news_signal"]["positive_catalyst_score"] is None
+    assert ranked[1]["catalyst_news_signal"]["negative_news_or_filing_trigger"] is None
+    assert ranked[1]["catalyst_news_signal"]["negative_shock_trigger"] is None
+    assert ranked[1]["catalyst_news_signal"]["macro_vix_panic_trigger"] is None
+    assert ranked[1]["combined_signal_action"] == "BUY"
+
+    # TIEB has accounting distress -> NEGATIVE_SELL overrides technical HOLD
+    assert ranked[2]["technical_signal"]["action"] == "HOLD"
+    assert ranked[2]["catalyst_news_signal"]["state"] == "NEGATIVE_SELL"
+    assert ranked[2]["combined_signal_action"] == "SELL_NEGATIVE_NEWS"
 
     # NANS keeps explicit score=None (never 0.0) and blank sector -> "Unknown"
     assert ranked[3]["score"] is None
     assert ranked[3]["sector"] == "Unknown"
+    assert ranked[3]["technical_signal"]["score"] is None
+    assert ranked[3]["technical_signal"]["action"] == "SELL"
+    assert ranked[3]["catalyst_news_signal"]["state"] == "POSITIVE"
+    assert ranked[3]["combined_signal_action"] == "SELL_TECHNICAL"
     assert body["rejected"] == []
 
     # 2. exclude_binary_biotech=True + top_k slicing
@@ -508,6 +536,13 @@ def test_predict_all_three_cohorts_ranking_missingness_and_filters(
     assert earn_body["horizon_sessions"] == 10
     assert earn_body["model_name"] == "pooled_sp500_midcap_earnings"
     assert [c["ticker"] for c in earn_body["ranked_candidates"]] == ["EARN"]
+    earn_cand = earn_body["ranked_candidates"][0]
+    assert earn_cand["technical_signal"]["action"] == "BUY"
+    assert earn_cand["catalyst_news_signal"]["state"] == "POSITIVE"
+    assert earn_cand["catalyst_news_signal"]["negative_shock_trigger"] is None
+    assert earn_cand["catalyst_news_signal"]["macro_vix_panic_trigger"] is None
+    assert earn_cand["combined_signal_action"] == "BUY"
+    assert earn_cand["actionable"] is False
 
 
 @pytest.mark.parametrize("tampered_rel", ["sp500/model.joblib", "sp500/oos_predictions.parquet"])
@@ -659,6 +694,22 @@ def test_real_persisted_three_cohort_bundle_end_to_end() -> None:
         scores = [c["score"] for c in candidates if c["score"] is not None]
         assert scores == sorted(scores, reverse=True)
         assert all(c["actionable"] is False for c in candidates)
+        for cand in candidates:
+            tech = cand["technical_signal"]
+            cat = cand["catalyst_news_signal"]
+            assert tech["action"] in {"BUY", "HOLD", "SELL", "UNAVAILABLE"}
+            assert cat["state"] in {"POSITIVE", "NEUTRAL", "NEGATIVE_VETO", "NEGATIVE_SELL", "UNAVAILABLE"}
+            assert cat["negative_shock_trigger"] is None
+            assert cat["macro_vix_panic_trigger"] is None
+            assert cand["combined_signal_action"] in {
+                "BUY",
+                "HOLD",
+                "SELL_TECHNICAL",
+                "SELL_NEGATIVE_NEWS",
+                "SELL_MACRO_PANIC",
+                "VETO_NEGATIVE_CATALYST",
+                "UNAVAILABLE",
+            }
 
     # Verify exclude_binary_biotech on real sp500 first session
     no_bio = client.post(
@@ -672,3 +723,32 @@ def test_real_persisted_three_cohort_bundle_end_to_end() -> None:
     )
     assert no_bio.status_code == 200
     assert all(c["risk_flags"]["binary_biotech"] is False for c in no_bio.json()["ranked_candidates"])
+
+
+def test_service_two_signals_separation_and_none_preservation(
+    synthetic_three_cohort_bundle: Path,
+) -> None:
+    svc = ThreeCohortResearchService(synthetic_three_cohort_bundle)
+    result = svc.predict(cohort="sp500", session_date=date(2022, 1, 5), top_k=10)
+    assert result["actionable"] is False
+    by_ticker = {cand["ticker"]: cand for cand in result["ranked_candidates"]}
+
+    assert by_ticker["BIOX"]["technical_signal"]["action"] == "BUY"
+    assert by_ticker["BIOX"]["catalyst_news_signal"]["state"] == "NEGATIVE_SELL"
+    assert by_ticker["BIOX"]["combined_signal_action"] == "SELL_NEGATIVE_NEWS"
+    assert by_ticker["BIOX"]["actionable"] is False
+
+    assert by_ticker["TIEA"]["technical_signal"]["momentum_rank_pct"] is None
+    assert by_ticker["TIEA"]["technical_signal"]["above_sma50"] is None
+    assert by_ticker["TIEA"]["technical_signal"]["above_sma200"] is None
+    assert by_ticker["TIEA"]["catalyst_news_signal"]["state"] == "UNAVAILABLE"
+    assert by_ticker["TIEA"]["catalyst_news_signal"]["negative_shock_trigger"] is None
+    assert by_ticker["TIEA"]["catalyst_news_signal"]["macro_vix_panic_trigger"] is None
+    assert by_ticker["TIEA"]["combined_signal_action"] == "BUY"
+    assert by_ticker["TIEA"]["actionable"] is False
+
+    assert by_ticker["NANS"]["technical_signal"]["score"] is None
+    assert by_ticker["NANS"]["technical_signal"]["action"] == "SELL"
+    assert by_ticker["NANS"]["catalyst_news_signal"]["state"] == "POSITIVE"
+    assert by_ticker["NANS"]["combined_signal_action"] == "SELL_TECHNICAL"
+    assert by_ticker["NANS"]["actionable"] is False

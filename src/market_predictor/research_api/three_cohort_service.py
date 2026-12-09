@@ -33,6 +33,11 @@ from market_predictor.research_lane.train_three_cohorts import (
     THREE_COHORT_NAMES,
     verify_three_cohort_bundle,
 )
+from market_predictor.research_lane.two_signal_engine import (
+    combine_two_signals,
+    evaluate_catalyst_news_signal,
+    evaluate_technical_signal,
+)
 
 
 def _verified_contained_bytes(bundle_dir: Path, rel_path: str, expected_sha256: str) -> bytes:
@@ -106,6 +111,26 @@ def _parse_optional_flag(snapshot: Mapping[str, Any], primary_key: str, fallback
             return None
         return fv > 0.0
     return None
+
+
+def _parse_optional_float(snapshot: Mapping[str, Any], key: str) -> float | None:
+    if key not in snapshot:
+        return None
+    raw = snapshot[key]
+    if raw is None or isinstance(raw, (bool, np.bool_)) or bool(pd.isna(raw)):
+        return None
+    if isinstance(raw, (int, float, np.integer, np.floating)):
+        fv = float(raw)
+        return fv if math.isfinite(fv) else None
+    return None
+
+
+def _compute_rank_percentiles(values_by_id: Mapping[str, float]) -> dict[str, float]:
+    if not values_by_id:
+        return {}
+    series = pd.Series(values_by_id, dtype="float64")
+    ranked = series.rank(method="average", pct=True)
+    return {str(sid): float(val) for sid, val in ranked.items()}
 
 
 def _is_unavailable_feature_value(value: Any) -> bool:
@@ -434,7 +459,7 @@ class ThreeCohortResearchService:
         expected_cohort: str,
         expected_feature_names: Sequence[str],
     ) -> list[dict[str, Any]]:
-        candidates: list[dict[str, Any]] = []
+        parsed_rows: list[dict[str, Any]] = []
         seen_security_ids: set[str] = set()
         for row in session_frame.to_dict("records"):
             row_cohort = str(row.get("cohort", "")).strip()
@@ -484,26 +509,88 @@ class ThreeCohortResearchService:
                     )
                 snapshot = parsed
 
-            candidates.append(
+            score = _parse_score(row.get("score"))
+            parsed_rows.append(
                 {
                     "security_id": security_id,
                     "ticker": ticker,
                     "sector": _normalize_sector(row.get("sector")),
-                    "score": _parse_score(row.get("score")),
+                    "score": score,
+                    "binary_biotech": binary_biotech,
+                    "snapshot": snapshot,
+                    "px_mom_12_1": _parse_optional_float(snapshot, "px_mom_12_1"),
+                    "dilutive_offering": _parse_optional_flag(
+                        snapshot,
+                        "dilutive_offering_flag_60d",
+                        "dilutive_offering",
+                    ),
+                    "accounting_distress": _parse_optional_flag(
+                        snapshot,
+                        "accounting_distress_flag_60d",
+                        "accounting_distress",
+                    ),
+                }
+            )
+
+        mom_values: dict[str, float] = {
+            str(item["security_id"]): float(item["px_mom_12_1"])
+            for item in parsed_rows
+            if item["px_mom_12_1"] is not None
+        }
+        if mom_values:
+            rank_pct_by_id = _compute_rank_percentiles(mom_values)
+        else:
+            score_values: dict[str, float] = {
+                str(item["security_id"]): float(item["score"])
+                for item in parsed_rows
+                if item["score"] is not None
+            }
+            rank_pct_by_id = _compute_rank_percentiles(score_values)
+
+        candidates: list[dict[str, Any]] = []
+        for item in parsed_rows:
+            security_id = str(item["security_id"])
+            snapshot = cast(dict[str, Any], item["snapshot"])
+            score = cast(float | None, item["score"])
+            binary_biotech = bool(item["binary_biotech"])
+            dilutive_offering = cast(bool | None, item["dilutive_offering"])
+            accounting_distress = cast(bool | None, item["accounting_distress"])
+
+            dist_sma50 = _parse_optional_float(snapshot, "ind_dist_sma_50")
+            above_sma50 = (dist_sma50 > 0.0) if dist_sma50 is not None else None
+            dist_sma200 = _parse_optional_float(snapshot, "ind_dist_sma_200")
+            above_sma200 = (dist_sma200 > 0.0) if dist_sma200 is not None else None
+
+            technical_signal = evaluate_technical_signal(
+                score=score,
+                momentum_rank_pct=rank_pct_by_id.get(security_id),
+                above_sma50=above_sma50,
+                above_sma200=above_sma200,
+            )
+            catalyst_signal = evaluate_catalyst_news_signal(
+                dilutive_offering=dilutive_offering,
+                accounting_distress=accounting_distress,
+                activist_13d=_parse_optional_flag(snapshot, "activist_13d_flag_60d", "activist_13d"),
+                sec_8k_202_reaction=_parse_optional_float(snapshot, "sec_8k_202_reaction_21d"),
+                binary_biotech=binary_biotech,
+            )
+            decision = combine_two_signals(technical_signal, catalyst_signal)
+
+            candidates.append(
+                {
+                    "security_id": security_id,
+                    "ticker": str(item["ticker"]),
+                    "sector": str(item["sector"]),
+                    "score": score,
                     "risk_flags": {
                         "binary_biotech": binary_biotech,
-                        "dilutive_offering": _parse_optional_flag(
-                            snapshot,
-                            "dilutive_offering_flag_60d",
-                            "dilutive_offering",
-                        ),
-                        "accounting_distress": _parse_optional_flag(
-                            snapshot,
-                            "accounting_distress_flag_60d",
-                            "accounting_distress",
-                        ),
+                        "dilutive_offering": dilutive_offering,
+                        "accounting_distress": accounting_distress,
                     },
                     "unavailable_features": _extract_unavailable_features(snapshot, expected_feature_names),
+                    "technical_signal": technical_signal.to_dict(),
+                    "catalyst_news_signal": catalyst_signal.to_dict(),
+                    "combined_signal_action": decision.combined_action,
                     "actionable": False,
                 }
             )
