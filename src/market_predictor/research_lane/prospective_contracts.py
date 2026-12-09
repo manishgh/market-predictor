@@ -13,26 +13,34 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from functools import lru_cache
+from datetime import date
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
-import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
-from market_predictor.core.errors import ArtifactIntegrityError, DataReadinessError
+from market_predictor.core.calendar import (
+    DEFAULT_SETTLEMENT_DELAY_MINUTES,
+    XNYS_CALENDAR_NAME,
+    XnysSessionClock,
+    get_xnys_calendar,
+    latest_settled_xnys_session,
+    resolve_xnys_session_clock,
+)
+from market_predictor.core.calendar import (
+    parse_optional_utc_timestamp as parse_utc_timestamp,
+)
+from market_predictor.core.errors import ArtifactIntegrityError
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.research_lane.beta_neutral import PRECISE_STAGE2_FEATURE_NAMES
 from market_predictor.research_lane.panel import file_sha256
 
+SessionClock = XnysSessionClock
+
 RecordMode = Literal["prospective", "retrospective_replay"]
 OpraRegimeState = Literal["backwardation", "contango", "unknown"]
 OpraObservationPolicy = Literal["not_applicable", "synchronized_close_only", "allow_daily_vwap_proxy"]
-
-XNYS_CALENDAR_NAME: Final = "XNYS"
-DEFAULT_SETTLEMENT_DELAY_MINUTES: Final = 20
 
 PROSPECTIVE_CANDIDATE_SCHEMA: Final = "market_predictor.research_lane.prospective_candidate.v1"
 SNAPSHOT_MANIFEST_SCHEMA: Final = "market_predictor.research_lane.forward_snapshot.v2"
@@ -96,113 +104,6 @@ def extract_snapshot_opra_regime(manifest: Mapping[str, Any]) -> tuple[OpraRegim
         _opt_finite_float(opt_sum.get("qqq_iv_term_30_90")),
     )
     return inferred, obs_kind
-
-
-@lru_cache(maxsize=1)
-def get_xnys_calendar() -> Any:
-    """Return cached `XNYS` exchange calendar."""
-    return xcals.get_calendar(XNYS_CALENDAR_NAME)
-
-
-@dataclass(frozen=True, slots=True)
-class SessionClock:
-    """Exact `XNYS` UTC timestamps governing decision cutoff, publication deadline, and next open."""
-
-    as_of_date: date
-    session_open_utc: datetime
-    session_close_utc: datetime
-    source_cutoff_utc: datetime
-    settlement_ready_utc: datetime
-    next_tradable_session: date
-    next_tradable_open_utc: datetime
-    is_early_close: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "calendar": XNYS_CALENDAR_NAME,
-            "as_of_date": self.as_of_date.isoformat(),
-            "session_open_utc": self.session_open_utc.isoformat(),
-            "session_close_utc": self.session_close_utc.isoformat(),
-            "source_cutoff_utc": self.source_cutoff_utc.isoformat(),
-            "settlement_ready_utc": self.settlement_ready_utc.isoformat(),
-            "next_tradable_session": self.next_tradable_session.isoformat(),
-            "next_tradable_open_utc": self.next_tradable_open_utc.isoformat(),
-            "is_early_close": self.is_early_close,
-        }
-
-
-def resolve_xnys_session_clock(
-    as_of_date: date,
-    *,
-    settlement_delay_minutes: int = DEFAULT_SETTLEMENT_DELAY_MINUTES,
-) -> SessionClock:
-    """Compute exact `XNYS` close, source cutoff, settlement time, and next tradable session open."""
-    cal = get_xnys_calendar()
-    sess_ts = pd.Timestamp(as_of_date)
-    if not bool(cal.is_session(sess_ts)):
-        raise DataReadinessError(
-            f"date {as_of_date.isoformat()} is not a valid {XNYS_CALENDAR_NAME} trading session"
-        )
-    s_open = pd.Timestamp(cal.session_open(sess_ts)).tz_convert("UTC").to_pydatetime()
-    s_close = pd.Timestamp(cal.session_close(sess_ts)).tz_convert("UTC").to_pydatetime()
-    next_sess_ts = cal.next_session(sess_ts)
-    next_day = pd.Timestamp(next_sess_ts).date()
-    next_open = pd.Timestamp(cal.session_open(next_sess_ts)).tz_convert("UTC").to_pydatetime()
-    settlement = s_close + timedelta(minutes=int(settlement_delay_minutes))
-    if not (s_close < settlement < next_open):
-        raise DataReadinessError(
-            f"settlement delay {settlement_delay_minutes}m violates post-close/pre-open interval for {as_of_date.isoformat()}"
-        )
-    early_close = (s_close - s_open) < timedelta(hours=6)
-    return SessionClock(
-        as_of_date=as_of_date,
-        session_open_utc=s_open,
-        session_close_utc=s_close,
-        source_cutoff_utc=s_close,
-        settlement_ready_utc=settlement,
-        next_tradable_session=next_day,
-        next_tradable_open_utc=next_open,
-        is_early_close=early_close,
-    )
-
-
-def latest_settled_xnys_session(
-    now_utc: datetime,
-    *,
-    settlement_delay_minutes: int = DEFAULT_SETTLEMENT_DELAY_MINUTES,
-) -> SessionClock:
-    """Return the latest `XNYS` session whose post-close settlement cutoff (`close + 20m`) has passed."""
-    ts_utc = now_utc.astimezone(UTC) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
-    cal = get_xnys_calendar()
-    end_day = pd.Timestamp(ts_utc.date())
-    start_day = end_day - pd.Timedelta(days=14)
-    sessions = cal.sessions_in_range(start_day, end_day)
-    settled: list[SessionClock] = []
-    for sess_ts in sessions:
-        clk = resolve_xnys_session_clock(
-            pd.Timestamp(sess_ts).date(),
-            settlement_delay_minutes=settlement_delay_minutes,
-        )
-        if clk.settlement_ready_utc <= ts_utc:
-            settled.append(clk)
-    if not settled:
-        raise DataReadinessError(
-            f"no settled {XNYS_CALENDAR_NAME} trading session found on or before {ts_utc.isoformat()}"
-        )
-    return settled[-1]
-
-
-def parse_utc_timestamp(raw: object) -> datetime | None:
-    """Parse an ISO-8601 timestamp string into a timezone-aware UTC `datetime`."""
-    if raw is None or not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        return None
-    return parsed.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)

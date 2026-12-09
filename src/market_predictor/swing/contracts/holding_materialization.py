@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
+from market_predictor.evidence.contracts import SourcePin as SourcePin
 from market_predictor.swing.contracts.holding_accounting import (
     AccountingGap,
     CashAvailabilityEvent,
@@ -17,11 +18,6 @@ from market_predictor.swing.contracts.holding_accounting import (
     PaymentEvent,
     Sha256,
 )
-
-
-class SourcePin(HoldingContract):
-    path: Identifier
-    sha256: Sha256
 
 
 class PositionSourceBinding(HoldingContract):

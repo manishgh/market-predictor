@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from market_predictor.canonical.store import file_sha256
+from market_predictor.collection.ictax import verify_ictax_archive
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.paths import EvidencePaths
@@ -22,7 +23,6 @@ from market_predictor.investment.stock_identity import (
     StockIdentityUnavailable,
     replay_stock_identity,
 )
-from market_predictor.sources.ictax import verify_ictax_archive
 from market_predictor.swing.contracts.holding_accounting import HoldingContract, Sha256
 from market_predictor.swing.contracts.holding_materialization import SourcePin
 

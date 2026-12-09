@@ -11,11 +11,18 @@ from typing import Annotated, Any, Literal
 from pydantic import Field, model_validator
 
 from market_predictor.canonical.store import file_sha256
+from market_predictor.collection.ictax import verify_ictax_archive
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.core.json_integrity import parse_strict_json_object
 from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.evidence.io import inside, write_json_object
+from market_predictor.evidence.publication import (
+    NON_ACTIONABLE_RESEARCH_FLAGS as FLAGS,
+)
+from market_predictor.evidence.publication import (
+    publish_immutable_artifact,
+)
 from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
 from market_predictor.investment.dividend_currencies import (
     CapturedCurrencySource,
@@ -31,8 +38,6 @@ from market_predictor.investment.dividend_currencies import (
     _json,
     _workbook_rows,
 )
-from market_predictor.research.investment_features import FLAGS, _publish
-from market_predictor.sources.ictax import verify_ictax_archive
 from market_predictor.swing.contracts.holding_accounting import HoldingContract
 from market_predictor.swing.contracts.holding_materialization import SourcePin
 
@@ -131,9 +136,16 @@ def resolve_investment_dividends(*, root: Path, request: SourcePin, output: Path
     root, output = root.resolve(), inside(root.resolve(), output)
     pins: dict[str, str] = {}
     producer = Path(__file__).resolve()
-    producer_paths = (producer, producer.with_name("dividend_currencies.py"), producer.with_name("stock_identity.py"),
+    producer_paths = (
+        producer,
+        producer.with_name("dividend_currencies.py"),
+        producer.with_name("stock_identity.py"),
         producer.with_name("sec_document_evidence.py"),
-        producer.parents[1] / "universe/security_class_evidence.py", producer.parents[1] / "sources/ictax.py")
+        producer.parents[1] / "universe/security_class_evidence.py",
+        producer.parents[1] / "collection/ictax/archiver.py",
+        producer.parents[1] / "collection/ictax/capture.py",
+        producer.parents[1] / "collection/ictax/models.py",
+    )
     implementations = {str(path): file_sha256(path) for path in producer_paths}
 
     def read(pin: SourcePin, maximum: int = MAXIMUM_MANIFEST_BYTES) -> bytes:
@@ -366,4 +378,4 @@ def resolve_investment_dividends(*, root: Path, request: SourcePin, output: Path
                 write_json_object(path / "amount-corrections.json", correction_json)
             write_json_object(path / "event-coverage.json", {"events": results})
             write_json_object(path / "pending-amount-corrections.json", {"corrections": pending})
-        return _publish(output, report, pins, save)
+        return publish_immutable_artifact(output, report, pins, save, memory_guard=guard)

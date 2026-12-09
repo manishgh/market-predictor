@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import zipfile
 from collections import Counter
 from collections.abc import Callable
@@ -15,14 +13,25 @@ from typing import Any, Literal, cast
 import pyarrow.parquet as pq
 from pydantic import Field
 
-from market_predictor.canonical.store import file_sha256
 from market_predictor.catalysts.sec_filings.acceptance_clock import CONVENTIONS, corrected_acceptance
 from market_predictor.config import Settings
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.core.path_integrity import verify_no_reparse_ancestry
 from market_predictor.core.runtime_memory import guard
+from market_predictor.evidence.hashing import file_sha256
 from market_predictor.evidence.io import inside, write_json_object
 from market_predictor.evidence.paths import EvidencePaths
+from market_predictor.evidence.publication import (
+    MAX_PINNED_ARTIFACT_BYTES as MAX_BYTES,
+)
+from market_predictor.evidence.publication import (
+    NON_ACTIONABLE_RESEARCH_FLAGS as FLAGS,
+)
+from market_predictor.evidence.publication import (
+    ArtifactReference,
+    publish_immutable_artifact,
+    read_pinned_bytes,
+    read_pinned_json_object,
+)
 from market_predictor.heavy_jobs import heavy_job_lease
 from market_predictor.investment.contracts import InvestmentTargetRequest, InvestmentTargetResult
 from market_predictor.investment.evaluation import InvestmentPredictionRow, evaluate_paired_investment_predictions
@@ -35,17 +44,10 @@ from market_predictor.investment.fundamentals import (
 from market_predictor.investment.sec_facts import adapt_sec_company_facts
 from market_predictor.research.sec_acceptance_clock import load_sec_acceptance_clock
 from market_predictor.sources.sec import SecSource
-from market_predictor.swing.contracts.holding_accounting import HoldingContract, Identifier, Sha256, Timestamp
+from market_predictor.swing.contracts.holding_accounting import HoldingContract, Identifier, Timestamp
 
-MAX_BYTES = 64 * 1024**2
 MAX_ROWS = 10_000
 MAX_EXPANDED_BYTES = 128 * 1024**2
-FLAGS = {"training_ready": False, "promotion_eligible": False, "production_eligible": False}
-
-
-class ArtifactReference(HoldingContract):
-    path: Identifier
-    sha256: Sha256
 
 
 class FundamentalDecision(HoldingContract):
@@ -71,26 +73,13 @@ class InvestmentEvaluationRequest(HoldingContract):
 
 
 def _read(root: Path, reference: ArtifactReference, pins: dict[str, str], *, paths: EvidencePaths | None = None) -> bytes:
-    path = inside(root, reference.path) if paths is None else paths.read(reference.path)
-    identity = str(path if paths is None else paths.identity(reference.path))
-    if path.stat().st_size > MAX_BYTES:
-        raise DataReadinessError("investment input exceeds bounded byte budget")
-    data = path.read_bytes()
-    if len(data) > MAX_BYTES or hashlib.sha256(data).hexdigest() != reference.sha256:
-        raise DataReadinessError(f"investment input hash differs: {reference.path}")
-    if pins.get(identity, reference.sha256) != reference.sha256:
-        raise DataReadinessError(f"investment input conflicts with an earlier pin: {reference.path}")
-    pins[identity] = reference.sha256
-    return data
+    return read_pinned_bytes(root, reference, pins, paths=paths, maximum_bytes=MAX_BYTES)
 
 
 def _object(
     root: Path, reference: ArtifactReference, pins: dict[str, str], *, paths: EvidencePaths | None = None,
 ) -> dict[str, Any]:
-    result = json.loads(_read(root, reference, pins, paths=paths))
-    if not isinstance(result, dict):
-        raise DataReadinessError("investment input must be a JSON object")
-    return result
+    return read_pinned_json_object(root, reference, pins, paths=paths, maximum_bytes=MAX_BYTES)
 
 
 def _implementation() -> dict[str, str]:
@@ -104,31 +93,15 @@ def _implementation() -> dict[str, str]:
 def _publish(output: Path, report: dict[str, Any], pins: dict[str, str],
              additional: Callable[[Path], None] | None = None, *, paths: EvidencePaths | None = None,
              retained_external: frozenset[str] = frozenset()) -> dict[str, Any]:
-    guard("investment artifact publication")
-    for name, digest in pins.items():
-        source = Path(name) if paths is None or name in retained_external else paths.read(name)
-        if name in retained_external:
-            source = verify_no_reparse_ancestry(source, label="retained investment source")
-        if file_sha256(source) != digest:
-            raise DataReadinessError(f"investment source changed before publication: {name}")
-    identity = output.resolve() if paths is None else paths.identity(output)
-    output = identity if paths is None else paths.write(identity)
-    if output.exists():
-        raise FileExistsError(f"immutable investment artifact already exists: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".investment-") as temporary:
-        staged = Path(temporary) / "artifact"
-        staged.mkdir()
-        if additional is not None:
-            additional(staged)
-        report["files"] = {p.name: file_sha256(p) for p in staged.iterdir() if p.is_file()}
-        write_json_object(staged / "_manifest.json", report)
-        # Renaming a new directory publishes the complete artifact in one operation.
-        if paths is not None and paths.write(identity) != output:
-            raise DataReadinessError("investment publication destination changed")
-        os.rename(staged, output)
-    return {"status": report["status"], "manifest_sha256": file_sha256(output / "_manifest.json"),
-            "output_directory": str(identity), **FLAGS}
+    return publish_immutable_artifact(
+        output,
+        report,
+        pins,
+        additional,
+        paths=paths,
+        retained_external=retained_external,
+        memory_guard=guard,
+    )
 
 
 def collect_investment_company_facts(*, root: Path, cik: str, security_id: str,

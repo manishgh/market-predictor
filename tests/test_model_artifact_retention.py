@@ -22,15 +22,17 @@ def test_research_catalog_matches_retained_behavior_named_artifacts() -> None:
     )
 
     expected = {
-        artifact["model_id"]: artifact["path"]
+        artifact["profile_id"]: (artifact["path"], artifact["manifest_sha256"])
         for artifact in retained["artifacts"]
     }
     observed = {
-        model["id"]: model["artifact_directory"] for model in catalog["models"]
+        profile["id"]: (profile["artifact_directory"], profile["manifest_sha256"])
+        for profile in catalog["profiles"]
     }
 
     assert observed == expected
-    assert all("_v" not in path for path in observed.values())
+    assert all("_v" not in path for path, _ in observed.values())
+    assert all(artifact["promotion_permitted"] is False for artifact in retained["artifacts"])
 
 
 def test_retirement_inventory_does_not_authorize_referenced_deletion() -> None:

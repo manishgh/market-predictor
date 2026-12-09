@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -13,18 +12,19 @@ from pathlib import Path
 from typing import Any, Final, cast
 from uuid import uuid4
 
-import joblib
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import pyarrow.parquet as pq
 
-from market_predictor.research_lane.panel import file_sha256
+from market_predictor.evidence.hashing import feature_contract_sha256, file_sha256
+from market_predictor.evidence.io import write_json_atomic, write_text_atomic
 
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
 
+DEFAULT_BUNDLE_DIR: Final[Path] = Path("data/research/research_lane/models/three_cohort_v1")
 THREE_COHORT_BUNDLE_SCHEMA: Final[str] = "market_predictor.research_lane.three_cohort_bundle.v1"
 THREE_COHORT_NAMES: Final[tuple[str, str, str]] = (
     "sp500",
@@ -90,24 +90,11 @@ def _json_safe(value: Any) -> Any:
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    encoded = json.dumps(_json_safe(dict(payload)), indent=2, sort_keys=True, allow_nan=False)
-    try:
-        tmp.write_text(encoded + "\n", encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    write_json_atomic(path, _json_safe(dict(payload)))
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    write_text_atomic(path, text)
 
 
 def compute_feature_contract_sha256(
@@ -115,15 +102,7 @@ def compute_feature_contract_sha256(
     cohort_vocabulary: tuple[str, ...] | None = None,
 ) -> str:
     """Deterministic SHA-256 matching ``purged_cv.build_pooled_cohort_features`` when pooled."""
-    if cohort_vocabulary is not None:
-        body: dict[str, Any] = {
-            "ordered_feature_names": list(feature_names),
-            "cohort_vocabulary": list(cohort_vocabulary),
-        }
-    else:
-        body = {"ordered_feature_names": list(feature_names)}
-    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return feature_contract_sha256(feature_names, cohort_vocabulary=cohort_vocabulary)
 
 
 def _build_oos_predictions_frame(
@@ -217,6 +196,8 @@ def write_three_cohort_bundle(
         model_path = c_dir / "model.joblib"
         tmp_model = model_path.with_name(f".model.{uuid4().hex}.tmp")
         try:
+            import joblib
+
             joblib.dump(payload.estimator, tmp_model, compress=3)
             os.replace(tmp_model, model_path)
         finally:
@@ -626,6 +607,7 @@ def render_plain_english_summary(report: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "DEFAULT_BUNDLE_DIR",
     "CohortBundlePayload",
     "OOS_PREDICTIONS_REQUIRED_COLUMNS",
     "THREE_COHORT_BUNDLE_SCHEMA",

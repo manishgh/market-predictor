@@ -9,11 +9,12 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from market_predictor.canonical.store import file_sha256
+from market_predictor.collection import ictax
+from market_predictor.collection.ictax import archiver as ictax_archiver
 from market_predictor.core.errors import DataReadinessError, MemoryBudgetError
+from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.publication import NON_ACTIONABLE_RESEARCH_FLAGS
 from market_predictor.heavy_jobs import HeavyJobBusyError, heavy_job_lease
-from market_predictor.research import investment_features as artifacts
-from market_predictor.sources import ictax
 from market_predictor.sources.http import HttpByteResponse
 
 TOKEN = "session-secret-must-never-be-retained"
@@ -60,14 +61,16 @@ class Client:
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    monkeypatch.setattr(ictax, "guard", lambda *args: None)
-    monkeypatch.setattr(artifacts, "guard", lambda *args: None)
+    monkeypatch.setattr(ictax_archiver, "guard", lambda *args: None)
     # A synthetic authority root owns its producer files, as a real checkout does.
     implementation = tmp_path / "producer"
     implementation.mkdir()
-    for name in ("ictax.py", "http.py"):
-        (implementation / name).write_text("synthetic fixture producer\n")
-    monkeypatch.setattr(ictax, "__file__", str(implementation / "ictax.py"))
+    producer_files = []
+    for name in ("archiver.py", "capture.py", "models.py", "http.py"):
+        target = implementation / name
+        target.write_text("synthetic fixture producer\n")
+        producer_files.append(target)
+    monkeypatch.setattr(ictax_archiver, "_implementation_paths", lambda: tuple(producer_files))
 
     def prepare(years=(2019, 2020), funds=None, retained=None):
         payload = {"schema": "market_predictor.ictax_archive_request",
@@ -103,7 +106,7 @@ def test_archive_original_bodies_requests_clocks_and_lookup_once_then_verify(set
             assert body.endswith(b"\r\n") and sha256(body).hexdigest() == receipt["sha256"]
             assert receipt["request"] == row["request"] and receipt["retrieved_at"] == CAPTURE.isoformat()
             assert receipt["status_code"] == 200 and receipt["bytes"] == len(body)
-    assert all(report[key] is False for key in artifacts.FLAGS)
+    assert all(report[key] is False for key in NON_ACTIONABLE_RESEARCH_FLAGS)
     assert TOKEN not in "".join(p.read_text() for p in kwargs["output"].rglob("*") if p.is_file())
 
 
@@ -340,7 +343,7 @@ def test_shared_job_lease_refuses_before_request_read(setup):
 
 def test_memory_refusal_precedes_request_read(setup, monkeypatch):
     kwargs = setup()
-    monkeypatch.setattr(ictax, "guard", lambda *args: (_ for _ in ()).throw(MemoryBudgetError("memory refusal")))
+    monkeypatch.setattr(ictax_archiver, "guard", lambda *args: (_ for _ in ()).throw(MemoryBudgetError("memory refusal")))
     with pytest.raises(MemoryBudgetError):
         ictax.collect_ictax_archive(**kwargs, client=Client())
     assert not kwargs["output"].exists()
@@ -364,7 +367,7 @@ def test_custom_runtime_lease_refuses_before_ictax_input_reads(setup, monkeypatc
     def forbidden(*args, **options):
         pytest.fail("ICTax read inputs before obtaining the configured lease")
 
-    monkeypatch.setattr(ictax, "_read_pin", forbidden)
+    monkeypatch.setattr(ictax_archiver, "read_pinned_source", forbidden)
     with heavy_job_lease("unit custom runtime owner", runtime_dir=runtime):
         with pytest.raises(HeavyJobBusyError):
             if operation == "collect":

@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import joblib
 import pandas as pd
@@ -17,7 +17,9 @@ from market_predictor.canonical.store import file_sha256
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.core.json_integrity import parse_strict_json_object
 from market_predictor.evidence.io import inside, write_json_object
-from market_predictor.swing.training.return_estimators import FittedReturnRegressor
+
+if TYPE_CHECKING:
+    from market_predictor.swing.training.return_estimators import FittedReturnRegressor
 
 SCHEMA = "market_predictor.swing_return_research_model"
 TARGET = "spy_fixed_horizon_excess_return"
@@ -107,6 +109,8 @@ def load_return_model(directory: Path, *, manifest_sha256: str, purpose: str = "
     verified = verify_unit(directory, manifest_sha256=manifest_sha256,
         request_sha256=manifest["request_sha256"], unit=manifest["unit"])
     content = _verified_bytes(directory / "model.joblib", verified["files"]["model.joblib"])
+    from market_predictor.swing.training.return_estimators import FittedReturnRegressor
+
     model = joblib.load(io.BytesIO(content))
     if (not isinstance(model, FittedReturnRegressor) or model.family != verified["unit"]["family"]
             or list(model.feature_names) != verified["unit"]["feature_names"]

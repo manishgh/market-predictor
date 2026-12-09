@@ -26,7 +26,15 @@ from market_predictor.resources import assert_memory_budget
 from market_predictor.serving.swing_features import _expected_swing_decision_time
 from market_predictor.swing.features.observed_return_publication import verify_observed_return_publication
 from market_predictor.swing.training.return_artifacts import load_return_model
-from market_predictor.swing.training.return_estimators import predict_return
+
+
+def predict_return(model: Any, features: pd.DataFrame) -> Any:
+    """Lazy wrapper keeping heavy ML estimators out of ``api.py`` startup imports."""
+    from market_predictor.swing.training.return_estimators import (
+        predict_return as _predict_return,
+    )
+
+    return _predict_return(model, features)
 
 
 class ReturnForecastConfig(BaseModel):

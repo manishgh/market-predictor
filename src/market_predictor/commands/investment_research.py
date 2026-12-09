@@ -8,6 +8,7 @@ from typing import Any
 
 import typer
 
+from market_predictor.collection.ictax import collect_ictax_archive, verify_ictax_archive
 from market_predictor.config import get_settings
 from market_predictor.core.errors import DataReadinessError, MemoryBudgetError
 from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError
@@ -35,7 +36,6 @@ from market_predictor.research.investment_remaining_outcomes import resolve_rema
 from market_predictor.research.investment_selection_outcomes import resolve_investment_selection_outcomes
 from market_predictor.research.investment_training import train_investment_models
 from market_predictor.sources.alpaca import AlpacaSource
-from market_predictor.sources.ictax import collect_ictax_archive, verify_ictax_archive
 from market_predictor.swing.contracts.holding_materialization import SourcePin
 from market_predictor.swing.datasets.history_archive import AlpacaSwingDailyPageSource
 

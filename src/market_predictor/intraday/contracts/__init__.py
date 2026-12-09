@@ -21,7 +21,6 @@ from .configs import (
     net_return_column,
     opportunity_target_column,
 )
-from .memory import MEMORY_HARD_BUDGET_GIB, MEMORY_HEADROOM_GIB
 
 __all__ = [
     "BENCHMARK_FEATURES",
@@ -39,8 +38,6 @@ __all__ = [
     "IntradayPromotionConfig",
     "IntradayTrainingConfig",
     "MEMBERSHIP_FEATURES",
-    "MEMORY_HARD_BUDGET_GIB",
-    "MEMORY_HEADROOM_GIB",
     "ONE_MINUTE_FEATURES",
     "SECTOR_BENCHMARKS",
     "downside_target_column",

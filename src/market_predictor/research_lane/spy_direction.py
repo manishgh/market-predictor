@@ -14,7 +14,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from market_predictor.canonical.store import file_sha256
-from market_predictor.catalyst_model_lab.calendar_clock import get_xnys_calendar
+from market_predictor.core.calendar import get_xnys_calendar
 from market_predictor.core.runtime_memory import guard
 from market_predictor.heavy_jobs import heavy_job_lease
 from market_predictor.research_lane.vol_regime import CBOE_DIRECTORY

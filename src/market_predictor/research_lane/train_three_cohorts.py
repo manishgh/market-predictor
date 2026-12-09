@@ -54,6 +54,7 @@ from market_predictor.research_lane import (
     wider_universe,
 )
 from market_predictor.research_lane.cohort_bundle import (
+    DEFAULT_BUNDLE_DIR,
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
     THREE_COHORT_BUNDLE_SCHEMA,
     THREE_COHORT_NAMES,
@@ -164,7 +165,6 @@ FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
 
-DEFAULT_BUNDLE_DIR: Final[Path] = Path("data/research/research_lane/models/three_cohort_v1")
 DEFAULT_REPORT_DIR: Final[Path] = Path("data/reports/phase_c_three_cohort_evaluation")
 COMMAND_NAME: Final[str] = "train-three-cohorts-v1"
 

@@ -37,7 +37,10 @@ GOVERNANCE_FORBIDDEN_DEPENDENCIES = (
     "market_predictor.prediction_service",
 )
 INTRADAY_FORBIDDEN_DEPENDENCIES = ("market_predictor.governance",)
-SERVING_FORBIDDEN_DEPENDENCIES = ("market_predictor.edge_rebuild",)
+SERVING_FORBIDDEN_DEPENDENCIES = (
+    "market_predictor.edge_rebuild",
+    "market_predictor.research_api",
+)
 # Governance maturation calls into swing evaluation; any swing import of governance would form a cycle.
 SWING_FORBIDDEN_DEPENDENCIES = ("market_predictor.edge_rebuild", "market_predictor.governance")
 INVESTMENT_FORBIDDEN_DEPENDENCIES = (
@@ -57,6 +60,7 @@ COLLECTION_ALLOWED_DEPENDENCIES = (
     "market_predictor.collection",
     "market_predictor.core",
     "market_predictor.evidence",
+    "market_predictor.heavy_jobs",
     "market_predictor.locking",
     "market_predictor.resources",
     "market_predictor.sources",
@@ -183,6 +187,7 @@ REMOVED_PRODUCTION_MODULES = (
     "market_predictor.intraday.specialist_model",
     "market_predictor.intraday.specialist_training_data",
     "market_predictor.intraday.training",
+    "market_predictor.sources.ictax",
 )
 REMOVED_EDGE_REBUILD_FILES = (
     "benchmark_history.py",
@@ -253,6 +258,7 @@ REMOVED_MIGRATED_FILES = (
     "outcome_repository.py",
     "outcome_worker.py",
     "performance_monitoring.py",
+    "sources/ictax.py",
 )
 REMOVED_ACTIVE_SYMBOLS = (
     "GLOBAL_EVENT_QUERY_POLICY_V1",
@@ -1089,6 +1095,33 @@ def test_source_dependency_guard_recognizes_every_universe_import_form(statement
     imported_names = tuple(name for node in ast.walk(tree) for name in _imported_names(node))
     assert any(_matches_any_dependency(name, ("market_predictor.universe",)) for name in imported_names)
     assert not any(_matches_any_dependency(name, SOURCES_ALLOWED_DEPENDENCIES) for name in imported_names)
+
+
+def test_serving_package_never_imports_research_api() -> None:
+    violations: list[str] = []
+    for path in (PACKAGE_ROOT / "serving").rglob("*.py"):
+        for node, imported_name in _module_imports(path):
+            if _matches_any_dependency(imported_name, ("market_predictor.research_api",)):
+                relative_path = path.relative_to(PACKAGE_ROOT.parent)
+                violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not violations, "Serving package must never import research_api:\n" + "\n".join(sorted(violations))
+
+
+@pytest.mark.parametrize(
+    "statement",
+    (
+        "import market_predictor.research_api",
+        "import market_predictor.research_api as research_api",
+        "from market_predictor import research_api",
+        "from market_predictor.research_api import routes",
+        "from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService",
+    ),
+)
+def test_serving_research_api_guard_recognizes_every_import_form(statement: str) -> None:
+    tree = ast.parse(statement)
+    imported_names = tuple(name for node in ast.walk(tree) for name in _imported_names(node))
+    assert any(_matches_any_dependency(name, SERVING_FORBIDDEN_DEPENDENCIES) for name in imported_names)
 
 
 def _forbidden_imports(path: Path) -> list[str]:

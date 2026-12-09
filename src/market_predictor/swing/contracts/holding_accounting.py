@@ -1,24 +1,31 @@
 """Research lot accounting contracts. Provenance references do not admit source facts."""
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Annotated, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import Field, model_validator
 
+from market_predictor.evidence.contracts import (
+    Identifier as Identifier,
+)
+from market_predictor.evidence.contracts import (
+    ImmutableEvidenceContract,
+)
+from market_predictor.evidence.contracts import (
+    Sha256 as Sha256,
+)
+from market_predictor.evidence.contracts import (
+    Timestamp as Timestamp,
+)
 from market_predictor.swing.contracts import SECTOR_BENCHMARKS
 
-Identifier = Annotated[str, Field(min_length=1, pattern=r"^\S(?:.*\S)?$")]
 Positive = Annotated[float, Field(gt=0, allow_inf_nan=False)]
 Nonnegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
-Timestamp = Annotated[datetime, AwareDatetime]
-Sha256 = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Currency = Literal["USD"] | None
 PositionKind = Literal["tradable_shares", "unpaid_proceeds", "contingent_right"]
 
 
-class HoldingContract(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, allow_inf_nan=False)
+HoldingContract = ImmutableEvidenceContract
 
 
 class EvidenceReference(HoldingContract):

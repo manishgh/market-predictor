@@ -11,33 +11,62 @@
   },
   "artifact_groups": [
     {
-      "action": "retain_completed_swing_models_as_historical_evidence",
-      "paths": ["data/research/swing_technical_return_models_initial_fit"],
-      "status": "complete_research_only",
-      "manifest_sha256": "0a30ef2f8e3b95cee252f8c1d1bb5be3c6b98cddda4e47d68e835ad5c1892551",
-      "request_sha256": "ebfb9de68e24cdb8bece4b5e8581174234f6c22e0521284e5c4a3cfdf2392347",
-      "checkpoint_sha256": "fecd8733f9d812a5060ee098ab11e4e611b57d7043f66d68803e403e123ef598",
-      "final_models": 2,
-      "verified_units": 18,
-      "source_pin_mismatches": 10,
-      "historical_integrity_report": "data/reports/swing_retained_run_integrity.json",
-      "historical_integrity_report_sha256": "fd9eb78c3217b130b955544e241372b1094048014ac5ed503a5202f0c626137d",
-      "current_replay_verified": false,
-      "promotion_permitted": false,
-      "reason": "Both final estimators and 16 evaluation fits pass original artifact integrity. Ten current implementation source pins differ; preserve historical bytes but do not admit resume, replay, serving or promotion."
-    },
-    {
       "action": "retain_catalog_references_pending_swing_reverification",
       "reuse_authorized": false,
-      "reason": "Supersedes prior research reuse permission. No-candidate entries are reference-only metadata; other catalog artifacts require fresh integrity and swing-only verification before reuse. Unreadable artifacts are unverified, not presumed failed.",
+      "reason": "Supersedes prior research reuse permission. Catalog profiles match configs/research_model_catalog.toml [[profiles]] and remain non-actionable historical research evidence; fresh integrity and swing-only verification are required before any serving or promotion admission.",
+      "artifacts": [
+        {
+          "profile_id": "technical",
+          "path": "data/research/swing_technical_return_models_initial_fit",
+          "manifest_sha256": "0a30ef2f8e3b95cee252f8c1d1bb5be3c6b98cddda4e47d68e835ad5c1892551",
+          "request_sha256": "ebfb9de68e24cdb8bece4b5e8581174234f6c22e0521284e5c4a3cfdf2392347",
+          "checkpoint_sha256": "fecd8733f9d812a5060ee098ab11e4e611b57d7043f66d68803e403e123ef598",
+          "final_models": 2,
+          "verified_units": 18,
+          "source_pin_mismatches": 10,
+          "historical_integrity_report": "data/reports/swing_retained_run_integrity.json",
+          "historical_integrity_report_sha256": "fd9eb78c3217b130b955544e241372b1094048014ac5ed503a5202f0c626137d",
+          "direct_references": [
+            "configs/research_model_catalog.toml"
+          ],
+          "current_replay_verified": false,
+          "promotion_permitted": false,
+          "status": "complete_research_only"
+        },
+        {
+          "profile_id": "relationships",
+          "path": "data/research/swing_relationship_return_models_initial_fit",
+          "manifest_sha256": "7a699020920024ed29b5d8547724f5355fdc2202ca176f11d38f23418bd4666e",
+          "direct_references": [
+            "configs/research_model_catalog.toml"
+          ],
+          "current_replay_verified": false,
+          "promotion_permitted": false,
+          "status": "complete_research_only"
+        },
+        {
+          "profile_id": "news",
+          "path": "data/research/swing_news_return_models_initial_fit",
+          "manifest_sha256": "48f3ff9aff50e4eb6be6704808d8a0db5e1b42cbcb21f0cc79f0f4555ccb479b",
+          "direct_references": [
+            "configs/research_model_catalog.toml"
+          ],
+          "current_replay_verified": false,
+          "promotion_permitted": false,
+          "status": "complete_research_only"
+        }
+      ],
+      "regeneration": "Retained byte-for-byte as historical research evidence; no regeneration or repinning was performed."
+    },
+    {
+      "action": "retain_as_historical_evidence",
+      "reason": "Prior swing catalog model directories superseded when configs/research_model_catalog.toml transitioned to behavior-named [[profiles]]. Preserve original bytes and hashes; no serving or promotion is permitted.",
       "artifacts": [
         {
           "authority_sha256": "6f35f9000ec5eeb2cb1440a87c95a74b79fa082edbe8f21e5fa162eb4c539dff",
           "bytes": 3814087,
           "candidate_sha256": null,
-          "direct_references": [
-            "configs/research_model_catalog.toml"
-          ],
+          "direct_references": [],
           "legacy_path": "data/models/swing_v13_with_catalyst",
           "manifest_sha256": "b7e7bb98107a3fa5bce44bdf7b8279c56e5e29489fec767a608f52e4ec5c4225",
           "model_id": "swing_technical_with_catalyst",
@@ -49,9 +78,7 @@
           "authority_sha256": "cb986e6feb73cf3eaafff0b8a4f4e5ee94b2481ad5b64fb9d3d566b432e08373",
           "bytes": 4358991,
           "candidate_sha256": "8ccf20cffdf7de2383504e86326c4f6755d429ea70d659839a930ef04bf06244",
-          "direct_references": [
-            "configs/research_model_catalog.toml"
-          ],
+          "direct_references": [],
           "legacy_path": "data/models/swing_v13_event_driven",
           "manifest_sha256": "ddd83f6a736e6da8cc08d01e48df9d8d571d285fdf8afe3fd64885b2459301a1",
           "model_id": "swing_technical",

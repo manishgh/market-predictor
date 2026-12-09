@@ -22,6 +22,7 @@ from market_predictor.core.runtime_memory import guard
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.evidence.io import inside
 from market_predictor.evidence.paths import EvidencePaths
+from market_predictor.evidence.publication import ArtifactReference, read_pinned_json_object
 from market_predictor.investment.fundamentals import FEATURE_NAMES
 from market_predictor.swing.contracts.holding_accounting import HoldingContract, Sha256, Timestamp
 from market_predictor.swing.contracts.holding_materialization import SourcePin
@@ -96,11 +97,9 @@ def add_pins(root: Path, destination: dict[str, str], sources: dict[str, str], *
 
 
 def read_object(root: Path, pin: SourcePin, pins: dict[str, str], *, paths: EvidencePaths | None = None) -> dict[str, Any]:
-    from market_predictor.research.investment_features import ArtifactReference, _object
-
     path = str(inside(root, pin.path) if paths is None else paths.identity(pin.path))
     require(path not in pins or pins[path] == pin.sha256, "investment dataset source pin conflicts with an earlier read")
-    return _object(root, ArtifactReference(path=pin.path, sha256=pin.sha256), pins, paths=paths)
+    return read_pinned_json_object(root, ArtifactReference(path=pin.path, sha256=pin.sha256), pins, paths=paths)
 
 
 def pin_source_file(root: Path, pin: SourcePin, pins: dict[str, str], *, paths: EvidencePaths | None = None) -> None:
