@@ -69,6 +69,11 @@ from market_predictor.research_lane.prospective_contracts import (
     parse_utc_timestamp,
     resolve_xnys_session_clock,
 )
+from market_predictor.research_lane.run_config import (
+    ExclusionEntry,
+    ExclusionsRunConfig,
+    load_run_config,
+)
 from market_predictor.research_lane.sec_filings import FILINGS_DIRECTORY, FILINGS_FILE
 from market_predictor.research_lane.wider_universe import (
     TOP_LIQUID_COUNT,
@@ -110,6 +115,69 @@ SUPPLEMENTAL_OWNER_ASSETS: Final = {
 DEFAULT_SP500_BASE_MEMBERSHIP_REL: Final = Path("data/canonical/index_membership/sp500_memberships_20180529_20260815_v2")
 DEFAULT_SP500_CLOSED_ARCHIVE_REL: Final = Path("data/raw/index_membership/spglobal_official_20180414_20260815_v2")
 DEFAULT_SP500_CLOSED_EVENTS_REL: Final = Path("data/canonical/index_membership/spglobal_events_20180414_20260815_v3")
+DEFAULT_EXCLUSIONS_REL: Final = Path("configs/runs/exclusions.toml")
+
+
+def _load_exclusions(
+    root: Path,
+    exclusions_path: Path | None,
+) -> tuple[ExclusionsRunConfig | None, Path | None]:
+    """Load dated forward security exclusions; fail closed when an explicit path is provided."""
+    if exclusions_path is not None:
+        resolved = exclusions_path if exclusions_path.is_absolute() else root / exclusions_path
+        return load_run_config(resolved, ExclusionsRunConfig), resolved
+    candidate = root / DEFAULT_EXCLUSIONS_REL
+    if candidate.is_file():
+        return load_run_config(candidate, ExclusionsRunConfig), candidate
+    return None, None
+
+
+def _format_exclusion_audit_record(entry: ExclusionEntry, *, terminal_valid_to: date) -> dict[str, Any]:
+    """Build a canonical JSON-serializable audit record for an applied forward exclusion."""
+    record: dict[str, Any] = {
+        "cik": entry.cik,
+        "ticker": entry.ticker,
+        "excluded_from_date": entry.excluded_from_date.isoformat(),
+        "terminal_valid_to": terminal_valid_to.isoformat(),
+        "reason_code": entry.reason_code,
+    }
+    if entry.detail:
+        record["detail"] = entry.detail
+    return record
+
+
+def _applied_exclusions(
+    base: pd.DataFrame,
+    selected_ciks: set[str],
+    transitions: list[tuple[date, str, str]],
+    active_exclusions: dict[tuple[str, str], ExclusionEntry],
+) -> list[dict[str, Any]]:
+    """Collect audit records for active exclusions applied to terminal spans of ``base``."""
+    if not active_exclusions or base.empty:
+        return []
+    last_day: date = max(base["valid_to"])
+    selected_norm = {str(c).zfill(10) for c in selected_ciks}
+    outgoing: dict[date, dict[str, str]] = {}
+    for day, old, new in transitions:
+        if old != new:
+            outgoing.setdefault(day, {})[old] = new
+    dates = sorted(outgoing)
+    applied_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for rec in base.to_dict(orient="records"):
+        cik = str(rec["cik"]).zfill(10)
+        symbol = str(rec["ticker"]).upper().strip()
+        if rec["valid_to"] != last_day or cik not in selected_norm:
+            continue
+        for day in dates:
+            replacement = outgoing[day].get(symbol)
+            if replacement is not None:
+                symbol = replacement
+        key = (cik, symbol)
+        excl = active_exclusions.get(key)
+        if excl is not None and key not in applied_by_key:
+            cap_to = min(last_day, excl.excluded_from_date - timedelta(days=1))
+            applied_by_key[key] = _format_exclusion_audit_record(excl, terminal_valid_to=cap_to)
+    return [applied_by_key[k] for k in sorted(applied_by_key)]
 
 
 @dataclass(frozen=True)
@@ -404,6 +472,7 @@ def load_decision_date_mid_small_cohort(
     live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
     live_prospective: bool = False,
     unseal_final_test_period: bool = False,
+    exclusions_path: Path | None = None,
     settings: Settings | None = None,
 ) -> DecisionDateMidSmallCohort:
     """Build or load the verified `mid_small_ex_sp500` cohort and SEC inputs through `as_of_date`."""
@@ -513,6 +582,8 @@ def load_decision_date_mid_small_cohort(
 
     # Live post-2026-07-08 path: trailing `450` calendar days (`>= 253` trading sessions) serve solely as
     # causal warm-up history (`AGENTS.md` Â§3.10) for scoring the single post-holdout decision row `as_of_date`.
+    exclusions_cfg, _ = _load_exclusions(paths.project_root, exclusions_path)
+    active_exclusions = exclusions_cfg.active_for_date(as_of_date) if exclusions_cfg is not None else {}
     cfg = settings or get_settings()
     alpaca = AlpacaSource(cfg)
     selected_ciks = tuple(
@@ -562,6 +633,27 @@ def load_decision_date_mid_small_cohort(
         if r0 < r1:
             in_span[r0:r1, c_i] = True
             tk_ivs.setdefault(str(rec["ticker"]), []).append((r0, r1, c_i))
+
+    exclusions_applied: list[dict[str, Any]] = []
+    if active_exclusions:
+        for (ex_cik, _ex_ticker), ex_entry in sorted(active_exclusions.items()):
+            if ex_cik not in col_of_cik:
+                continue
+            c_i = col_of_cik[ex_cik]
+            r_ex = int(np.searchsorted(sessions, np.datetime64(ex_entry.excluded_from_date, "D"), side="left"))
+            if r_ex < n_sess:
+                in_span[r_ex:, c_i] = False
+            exclusions_applied.append(
+                _format_exclusion_audit_record(
+                    ex_entry,
+                    terminal_valid_to=ex_entry.excluded_from_date - timedelta(days=1),
+                )
+            )
+    auth_report = {
+        **auth_report,
+        "exclusions_config_sha256": exclusions_cfg.config_sha256() if exclusions_cfg is not None else None,
+        "exclusions_applied": exclusions_applied,
+    }
 
     matrices: dict[str, npt.NDArray[np.float32]] = {
         f: np.full((n_sess, n_sec), np.nan, dtype=np.float32) for f in PRICE_FIELDS
@@ -939,6 +1031,7 @@ def _extend_roster_spans(
     base: pd.DataFrame, selected_ciks: set[str], target: date,
     transitions: list[tuple[date, str, str]], sec_owners: dict[str, set[str]],
     delisted_valid_to_by_cik_symbol: dict[tuple[str, str], date] | None = None,
+    forward_exclusions: dict[tuple[str, str], ExclusionEntry] | None = None,
 ) -> tuple[pd.DataFrame, int]:
     """Follow dated transitions from the sealed roster and corroborate each terminal symbol with SEC."""
     last_day = max(base["valid_to"])
@@ -946,6 +1039,11 @@ def _extend_roster_spans(
     unresolved: list[str] = []
     added = 0
     delisted_caps = delisted_valid_to_by_cik_symbol or {}
+    active_exclusions: dict[tuple[str, str], ExclusionEntry] = {
+        (entry.cik, entry.ticker): entry
+        for entry in (forward_exclusions or {}).values()
+        if entry.excluded_from_date <= target
+    }
     # Apply same-day actions together. Sorting conflicting A->B and A->C rows
     # must never decide which issuer gets the symbol.
     outgoing: dict[date, dict[str, set[str]]] = {}
@@ -976,7 +1074,12 @@ def _extend_roster_spans(
             start, symbol = day, new
             added += 1
         else:
-            if sec_owners.get(symbol) == {cik}:
+            excl = active_exclusions.get((cik.zfill(10), symbol.upper().strip()))
+            if excl is not None:
+                cap_to = min(last_day, excl.excluded_from_date - timedelta(days=1))
+                if cap_to >= start:
+                    rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": cap_to})
+            elif sec_owners.get(symbol) == {cik}:
                 rows.append({**rec, "ticker": symbol, "valid_from": start, "valid_to": target})
             elif (cik, symbol) in delisted_caps:
                 cap_to = min(target, delisted_caps[(cik, symbol)])
@@ -1574,6 +1677,7 @@ def refresh_live_mid_small_authorities(
     live_auth_rel: Path = LIVE_COHORT_AUTHORITIES_REL,
     refresh_facts_max_age_days: int = 14,
     maximum_spglobal_pages: int = 10,
+    exclusions_path: Path | None = None,
     settings: Settings | None = None,
     clock_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
@@ -1599,6 +1703,8 @@ def refresh_live_mid_small_authorities(
                 f"refresh_live_mid_small_authorities only applies after {sealed_holdout.SEALED_HOLDOUT_END.isoformat()}, "
                 f"got {target_day.isoformat()}"
             )
+        exclusions_cfg, _ = _load_exclusions(root, exclusions_path)
+        active_exclusions = exclusions_cfg.active_for_date(target_day) if exclusions_cfg is not None else {}
 
         # 1. Refresh observed S&P 500 membership authority when coverage ends before `target_day`
         sp_cov_day, sp_label, sp_dir, _ = _inspect_latest_post_panel_sp500_membership(
@@ -1705,7 +1811,7 @@ def refresh_live_mid_small_authorities(
             for owner in owner_evidence:
                 ticker = str(owner["ticker"]).upper().strip()
                 cik = str(owner["cik"]).zfill(10)
-                if ticker in sec_owners:
+                if ticker in sec_owners or (cik, ticker) in active_exclusions:
                     continue
                 otc_term_records = reviewed_by_security.get((cik, ticker), [])
                 if otc_term_records:
@@ -1769,7 +1875,7 @@ def refresh_live_mid_small_authorities(
                     if sec_owners.get(symbol) != {cik}:
                         missing.add((cik, symbol))
             for cik, ticker in sorted(missing):
-                if (cik, ticker) in delisted_caps:
+                if (cik, ticker) in delisted_caps or (cik, ticker) in active_exclusions:
                     continue
                 records = reviewed_by_security.get((cik, ticker), [])
                 if len(records) != 1 or not isinstance(records[0].get("filing_path"), str):
@@ -1790,8 +1896,16 @@ def refresh_live_mid_small_authorities(
                         delisted_owners.append({**verified, "filing_path": (review_directory / record["filing_path"]).as_posix()})
 
         live_roster_df, rename_spans_added = _extend_roster_spans(
-            base_roster_df, sel_set, target_day, transitions, sec_owners, delisted_caps,
+            base_roster_df,
+            sel_set,
+            target_day,
+            transitions,
+            sec_owners,
+            delisted_caps,
+            forward_exclusions=active_exclusions,
         )
+        applied_exclusions = _applied_exclusions(base_roster_df, sel_set, transitions, active_exclusions)
+        exclusions_sha256 = exclusions_cfg.config_sha256() if exclusions_cfg is not None else None
         live_auth_dir = paths.write(live_auth_rel)
         live_auth_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1881,7 +1995,13 @@ def refresh_live_mid_small_authorities(
         if clock_fn is not None:
             observed_done_utc = now_fn().astimezone(UTC)
         # Freeze the provider inputs and roster before exposing any of them through the manifest.
-        evidence: dict[str, Any] = {"corporate_action_pages": pages, "sec_company_tickers": ct_payload, "delisted_owners": delisted_owners}
+        evidence: dict[str, Any] = {
+            "corporate_action_pages": pages,
+            "sec_company_tickers": ct_payload,
+            "delisted_owners": delisted_owners,
+            "exclusions": applied_exclusions,
+            "exclusions_config_sha256": exclusions_sha256,
+        }
         if reviewed is not None:
             evidence.update(reviewed_roster_ledger_sha256=json_sha256(review), supplemental_owners=supplemental_owners)
         evidence_name = f"roster_inputs/{json_sha256(evidence)}.json"
@@ -1920,6 +2040,8 @@ def refresh_live_mid_small_authorities(
             "sec_tickers_sha256": json_sha256(ct_payload),
             "live_roster_rows": len(live_roster_df),
             "rename_spans_added": rename_spans_added,
+            "exclusions": applied_exclusions,
+            "exclusions_config_sha256": exclusions_sha256,
             "sp500_membership_authority": sp_label,
             "sp500_covered_through": sp_cov_day.isoformat() if sp_cov_day is not None else None,
             "sp500_refreshed_in_run": sp_refreshed,
@@ -1938,6 +2060,7 @@ def refresh_live_mid_small_authorities(
 
 __all__ = [
     "CANONICAL_INDEX_MEMBERSHIP_REL",
+    "DEFAULT_EXCLUSIONS_REL",
     "DecisionDateMidSmallCohort",
     "LIVE_COHORT_AUTHORITIES_REL",
     "LIVE_ROSTER_PARQUET_NAME",

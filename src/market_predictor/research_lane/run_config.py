@@ -11,13 +11,15 @@ from __future__ import annotations
 import hashlib
 import json
 import tomllib
+from collections.abc import Set as AbstractSet
 from datetime import date
 from pathlib import Path
 from typing import Any, Final, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 RUN_CONFIG_SCHEMA: Final[Literal["market_predictor.run_config.v1"]] = "market_predictor.run_config.v1"
+MIN_FORWARD_EXCLUSION_DATE: Final[date] = date(2026, 7, 9)
 
 TConfig = TypeVar("TConfig", bound="BaseRunConfig")
 
@@ -156,10 +158,108 @@ class ApiServerRunConfig(BaseRunConfig):
     max_tickers_per_request: int = Field(default=100, ge=1, le=100)
 
 
+ExclusionReasonCode = Literal[
+    "delisted_acquired",
+    "delisted_sec_25_nse",
+    "delisted_lost_ticker",
+    "bankruptcy_or_liquidation",
+    "halted_untradable",
+    "data_integrity",
+    "operator_manual",
+]
+
+
+class ExclusionEntry(BaseModel):
+    """Single dated forward security exclusion entry with a machine-readable reason code."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cik: str
+    ticker: str
+    excluded_from_date: date
+    reason_code: ExclusionReasonCode
+    detail: str = ""
+
+    @field_validator("cik")
+    @classmethod
+    def _validate_cik(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 10 or not (cleaned.isascii() and cleaned.isdigit()):
+            raise ValueError(f"cik must contain 1..10 ASCII digits, got {value!r}.")
+        return cleaned.zfill(10)
+
+    @field_validator("ticker")
+    @classmethod
+    def _validate_ticker(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("ticker must be a non-empty string.")
+        return cleaned
+
+    @field_validator("excluded_from_date")
+    @classmethod
+    def _validate_excluded_from_date(cls, value: date) -> date:
+        if value < MIN_FORWARD_EXCLUSION_DATE:
+            raise ValueError(
+                f"excluded_from_date must be >= {MIN_FORWARD_EXCLUSION_DATE.isoformat()} "
+                "(strictly after the sealed holdout end 2026-07-08)."
+            )
+        return value
+
+    @field_validator("detail")
+    @classmethod
+    def _validate_detail(cls, value: str) -> str:
+        return value.strip()
+
+
+class ExclusionsRunConfig(BaseRunConfig):
+    """Dated, cohort-agnostic forward security exclusion list (post-holdout live runs only)."""
+
+    run_type: Literal["exclusions"] = "exclusions"
+    exclusions: tuple[ExclusionEntry, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_unique_exclusions(self) -> ExclusionsRunConfig:
+        seen: set[tuple[str, str]] = set()
+        duplicates: list[str] = []
+        for entry in self.exclusions:
+            key = (entry.cik, entry.ticker)
+            if key in seen:
+                duplicates.append(f"{entry.cik}/{entry.ticker}")
+            seen.add(key)
+        if duplicates:
+            raise ValueError(f"Duplicate (cik, ticker) exclusions: {', '.join(duplicates)}")
+        return self
+
+    def active_for_date(self, as_of_date: date) -> dict[tuple[str, str], ExclusionEntry]:
+        """Return only entries whose ``excluded_from_date <= as_of_date``."""
+        return {
+            (entry.cik, entry.ticker): entry
+            for entry in self.exclusions
+            if entry.excluded_from_date <= as_of_date
+        }
+
+    def active_by_reason(
+        self,
+        as_of_date: date,
+        reason_codes: AbstractSet[ExclusionReasonCode] | None = None,
+    ) -> dict[tuple[str, str], ExclusionEntry]:
+        """Return active entries on ``as_of_date``, optionally filtered by ``reason_codes``."""
+        active = self.active_for_date(as_of_date)
+        if reason_codes is None:
+            return active
+        return {
+            key: entry
+            for key, entry in active.items()
+            if entry.reason_code in reason_codes
+        }
+
+
 RUN_CONFIG_TYPES: dict[str, type[BaseRunConfig]] = {
     "three_cohort_training": ThreeCohortTrainingRunConfig,
     "sp500_two_signal": Sp500TwoSignalRunConfig,
     "midcap_liquid": MidcapLiquidRunConfig,
+    "exclusions": ExclusionsRunConfig,
     "shadow_daily": ShadowDailyRunConfig,
     "api_server": ApiServerRunConfig,
 }
@@ -192,6 +292,10 @@ def load_any_run_config(path: str | Path) -> BaseRunConfig:
 __all__ = [
     "ApiServerRunConfig",
     "BaseRunConfig",
+    "ExclusionEntry",
+    "ExclusionReasonCode",
+    "ExclusionsRunConfig",
+    "MIN_FORWARD_EXCLUSION_DATE",
     "MidcapLiquidRunConfig",
     "RUN_CONFIG_SCHEMA",
     "RUN_CONFIG_TYPES",

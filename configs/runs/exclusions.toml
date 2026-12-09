@@ -1,0 +1,38 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "exclusions"
+description = "Dated, cohort-agnostic forward security exclusions keyed by CIK/ticker with machine-readable reason codes. Applied strictly on dates >= excluded_from_date (>= 2026-07-09) so historical evaluation stays untouched."
+
+[[exclusions]]
+cik = "0001013462"
+ticker = "ANSS"
+excluded_from_date = 2026-12-09
+reason_code = "delisted_acquired"
+detail = "ANSYS Inc. acquired; SEC Form 15-12G filed 2025-07-29."
+
+[[exclusions]]
+cik = "0001114483"
+ticker = "ITGR"
+excluded_from_date = 2026-12-09
+reason_code = "delisted_sec_25_nse"
+detail = "SEC Form 25-NSE in local archive; excluded from forward runs."
+
+[[exclusions]]
+cik = "0001396814"
+ticker = "PCRX"
+excluded_from_date = 2026-12-09
+reason_code = "delisted_sec_25_nse"
+detail = "SEC Form 25-NSE in local archive; excluded from forward runs."
+
+[[exclusions]]
+cik = "0001232582"
+ticker = "AHT"
+excluded_from_date = 2026-12-09
+reason_code = "delisted_lost_ticker"
+detail = "Lost/delisted ticker (AHT/AHTR); excluded from forward runs."
+
+[[exclusions]]
+cik = "0001232582"
+ticker = "AHTR"
+excluded_from_date = 2026-12-09
+reason_code = "delisted_lost_ticker"
+detail = "Lost/delisted ticker (AHT/AHTR); excluded from forward runs."

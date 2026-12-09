@@ -12,6 +12,8 @@ from pydantic import ValidationError
 from market_predictor.research_lane import three_cohort_shadow, train_three_cohorts
 from market_predictor.research_lane.run_config import (
     ApiServerRunConfig,
+    ExclusionEntry,
+    ExclusionsRunConfig,
     MidcapLiquidRunConfig,
     ShadowDailyRunConfig,
     Sp500TwoSignalRunConfig,
@@ -30,6 +32,7 @@ RUNS_DIR = REPO_ROOT / "configs" / "runs"
         ("three_cohort_train.toml", ThreeCohortTrainingRunConfig),
         ("sp500_two_signal.toml", Sp500TwoSignalRunConfig),
         ("midcap_liquid.toml", MidcapLiquidRunConfig),
+        ("exclusions.toml", ExclusionsRunConfig),
         ("shadow_daily.toml", ShadowDailyRunConfig),
         ("api_server.toml", ApiServerRunConfig),
     ],
@@ -137,3 +140,99 @@ def test_shadow_cli_loads_config_and_emits_config_hash(
     out = capsys.readouterr().out
     assert "run_config_sha256" in out
     assert '"actionable": false' in out
+
+
+def test_exclusions_config_validation_and_filtering() -> None:
+    cfg = load_run_config(RUNS_DIR / "exclusions.toml", ExclusionsRunConfig)
+    assert len(cfg.exclusions) == 5
+
+    # Causality boundary: inactive strictly before excluded_from_date, active on/after it
+    assert cfg.active_for_date(date(2026, 12, 8)) == {}
+    active = cfg.active_for_date(date(2026, 12, 9))
+    assert set(active) == {
+        ("0001013462", "ANSS"),
+        ("0001114483", "ITGR"),
+        ("0001396814", "PCRX"),
+        ("0001232582", "AHT"),
+        ("0001232582", "AHTR"),
+    }
+
+    # Machine-readable reason_code filtering
+    by_25_nse = cfg.active_by_reason(date(2026, 12, 9), {"delisted_sec_25_nse"})
+    assert set(by_25_nse) == {("0001114483", "ITGR"), ("0001396814", "PCRX")}
+    assert set(cfg.active_by_reason(date(2026, 12, 9), {"delisted_acquired"})) == {("0001013462", "ANSS")}
+    assert set(cfg.active_by_reason(date(2026, 12, 9), {"delisted_lost_ticker"})) == {
+        ("0001232582", "AHT"),
+        ("0001232582", "AHTR"),
+    }
+    assert cfg.active_by_reason(date(2026, 12, 9), None) == active
+    assert cfg.active_by_reason(date(2026, 12, 9), set()) == {}
+    assert cfg.active_by_reason(date(2026, 12, 8), {"delisted_acquired"}) == {}
+
+    # CIK zero-padding and ticker normalization
+    normalized = ExclusionEntry(
+        cik="1013462",
+        ticker=" anss ",
+        excluded_from_date=date(2026, 7, 9),
+        reason_code="delisted_acquired",
+        detail="  merged  ",
+    )
+    assert normalized.cik == "0001013462"
+    assert normalized.ticker == "ANSS"
+    assert normalized.detail == "merged"
+
+    # Pre-holdout dates (<= 2026-07-08) must be rejected
+    with pytest.raises(ValidationError):
+        ExclusionEntry(
+            cik="0001013462",
+            ticker="ANSS",
+            excluded_from_date=date(2026, 7, 8),
+            reason_code="delisted_acquired",
+        )
+
+    # Freeform / unknown reason_code must be rejected
+    with pytest.raises(ValidationError):
+        ExclusionEntry.model_validate(
+            {
+                "cik": "0001013462",
+                "ticker": "ANSS",
+                "excluded_from_date": date(2026, 12, 9),
+                "reason_code": "freeform_unknown_reason",
+            }
+        )
+
+    # Non-digit/empty/overlong CIK or blank ticker must be rejected
+    for bad_cik in ("", "ABC", "00010134621", "123-456"):
+        with pytest.raises(ValidationError):
+            ExclusionEntry(
+                cik=bad_cik,
+                ticker="ANSS",
+                excluded_from_date=date(2026, 12, 9),
+                reason_code="operator_manual",
+            )
+    with pytest.raises(ValidationError):
+        ExclusionEntry(
+            cik="0001013462",
+            ticker="   ",
+            excluded_from_date=date(2026, 12, 9),
+            reason_code="operator_manual",
+        )
+
+    # Duplicate (cik, ticker) pairs must be rejected even before padding/casing
+    with pytest.raises(ValidationError, match="Duplicate"):
+        ExclusionsRunConfig(
+            exclusions=(
+                ExclusionEntry(
+                    cik="1013462",
+                    ticker="anss",
+                    excluded_from_date=date(2026, 12, 9),
+                    reason_code="delisted_acquired",
+                ),
+                ExclusionEntry(
+                    cik="0001013462",
+                    ticker="ANSS",
+                    excluded_from_date=date(2026, 12, 10),
+                    reason_code="operator_manual",
+                ),
+            )
+        )
