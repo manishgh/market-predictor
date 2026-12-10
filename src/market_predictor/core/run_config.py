@@ -49,7 +49,7 @@ class BaseRunConfig(BaseModel):
 
 
 class ThreeCohortTrainingRunConfig(BaseRunConfig):
-    """Configuration for ``python -m market_predictor.research_lane.train_three_cohorts``."""
+    """Configuration for ``python -m market_predictor.cohorts.training``."""
 
     run_type: Literal["three_cohort_training"] = "three_cohort_training"
     root: Path = Path(".")
@@ -128,7 +128,7 @@ class MidcapLiquidRunConfig(BaseRunConfig):
 
 
 class ShadowDailyRunConfig(BaseRunConfig):
-    """Configuration for ``python -m market_predictor.research_lane.three_cohort_shadow``."""
+    """Configuration for ``python -m market_predictor.cohorts.shadow``."""
 
     run_type: Literal["shadow_daily"] = "shadow_daily"
     bundle_dir: Path = Path("data/research/research_lane/models/three_cohort_v1")

@@ -10,13 +10,12 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from typer.testing import CliRunner
 
 from market_predictor.catalyst_model_lab.archive_audit import (
     discover_and_load_option_quote_archives,
     run_offline_archive_audit,
 )
-from market_predictor.catalyst_model_lab.cli import main
-from market_predictor.catalyst_model_lab.fixtures import build_codex_acceptance_cases
 from market_predictor.catalyst_model_lab.hashing import file_sha256
 from market_predictor.catalyst_model_lab.schemas import (
     EarningsEvent,
@@ -26,6 +25,8 @@ from market_predictor.catalyst_model_lab.schemas import (
     UnderlyingSpotObservation,
 )
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
+from market_predictor.research_cli import app as research_app
+from tests.support.catalyst_lab_fixtures import build_codex_acceptance_cases
 
 EXPECTED_PLAN_SHA256 = "f5f10564047690f464aaa87e6d2306c98f4a1de1d47ad2be8b38f7a62044b7d2"
 
@@ -36,21 +37,7 @@ def test_plan_md_unchanged() -> None:
     assert file_sha256(plan_path) == EXPECTED_PLAN_SHA256
 
 
-def test_cli_verify_fixtures_is_byte_deterministic(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    out1 = tmp_path / "fx1.json"
-    out2 = tmp_path / "fx2.json"
-
-    rc1 = main(["verify-fixtures", "--output", str(out1)])
-    j1 = json.loads(capsys.readouterr().out)
-    rc2 = main(["verify-fixtures", "--output", str(out2)])
-    j2 = json.loads(capsys.readouterr().out)
-
-    assert rc1 == 0 and rc2 == 0
-    assert j1["output_sha256"] == j2["output_sha256"]
-    assert out1.read_bytes() == out2.read_bytes()
-
-
-def test_cli_build_features_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_build_features_round_trip(tmp_path: Path) -> None:
     cases = build_codex_acceptance_cases()[:2]
     # Make unique tickers for the two numeric acceptance cases
     ev1 = cases[0].event.to_dict()
@@ -84,10 +71,13 @@ def test_cli_build_features_round_trip(tmp_path: Path, capsys: pytest.CaptureFix
     out1 = tmp_path / "rows1.jsonl"
     out2 = tmp_path / "rows2.jsonl"
 
-    assert main(["build-features", "--input", str(in_file), "--output", str(out1)]) == 0
-    res1 = json.loads(capsys.readouterr().out)
-    assert main(["build-features", "--input", str(in_file), "--output", str(out2)]) == 0
-    res2 = json.loads(capsys.readouterr().out)
+    runner = CliRunner()
+    r1 = runner.invoke(research_app, ["build-catalyst-lab-features", "--input", str(in_file), "--output", str(out1)])
+    assert r1.exit_code == 0, r1.output
+    res1 = json.loads(r1.stdout)
+    r2 = runner.invoke(research_app, ["build-catalyst-lab-features", "--input", str(in_file), "--output", str(out2)])
+    assert r2.exit_code == 0, r2.output
+    res2 = json.loads(r2.stdout)
 
     assert res1["row_count"] == 2
     assert res1["output_sha256"] == res2["output_sha256"]
@@ -976,9 +966,7 @@ def test_scanner_neutral_partitions_absent_metadata_wrong_source_malformed_and_e
     assert assess_c["quote_cohort_status"] == "INCOMPLETE_SURVEY_UNREADABLE_FILES_PRESENT"
 
 
-def test_external_release_confirmation_basis_requires_explicit_independent_value(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_external_release_confirmation_basis_requires_explicit_independent_value(tmp_path: Path) -> None:
     """Codex event 92 item 1 (P1): omitted, null, or unknown/typo release_confirmation_basis must fail closed."""
     pos_case = build_codex_acceptance_cases()[0]
     assert pos_case.prior_bar is not None and pos_case.entry_bar is not None and pos_case.vix_observation is not None
@@ -1044,8 +1032,11 @@ def test_external_release_confirmation_basis_requires_explicit_independent_value
     in_file = tmp_path / "conf_bundle.json"
     out_file = tmp_path / "conf_out.jsonl"
     in_file.write_text(json.dumps(bundle), encoding="utf-8")
-    assert main(["build-features", "--input", str(in_file), "--output", str(out_file)]) == 0
-    _ = capsys.readouterr()
+    res = CliRunner().invoke(
+        research_app,
+        ["build-catalyst-lab-features", "--input", str(in_file), "--output", str(out_file)],
+    )
+    assert res.exit_code == 0, res.output
     parsed = {r["event_id"]: r for r in (json.loads(line) for line in out_file.read_text(encoding="utf-8").splitlines())}
     assert parsed["ext_null"]["eligible_arm_a"] is False and parsed["ext_null"]["eligible_arm_b"] is False
     assert parsed["ext_unknown"]["eligible_arm_a"] is False and parsed["ext_unknown"]["eligible_arm_b"] is False
@@ -1702,8 +1693,9 @@ def test_explicit_put_leg_required_in_deserialization_selection_and_end_to_end(t
     }
     bad_bundle_path = tmp_path / "bad_put_bundle.json"
     bad_bundle_path.write_text(json.dumps(bad_bundle), encoding="utf-8")
-    with pytest.raises(ValueError, match="option_type"):
-        main(["build-features", "--input", str(bad_bundle_path)])
+    res_bad = CliRunner().invoke(research_app, ["build-catalyst-lab-features", "--input", str(bad_bundle_path)])
+    assert res_bad.exit_code == 2
+    assert "option_type" in res_bad.output
 
     # 2. Direct selection path: malformed-only put rejected as missing_put_leg; valid pair preserved alongside bad quote
     bad_put_in_mem = OptionQuoteSnapshot(
@@ -1973,17 +1965,3 @@ def test_duplicate_quote_archive_jsonl_row_order_selects_earliest_valid_receipt(
     q_rev, _, _, _ = discover_and_load_option_quote_archives([root_rev])
     key = ("ACME", date(2026, 6, 16))
     assert [s.to_dict() for s in q_fwd[key]] == [s.to_dict() for s in q_rev[key]]
-
-
-def test_market_predictor_research_cli_verify_and_build_features(tmp_path: Path) -> None:
-    """Verify Market Predictor's normal research_cli exposes verify-catalyst-lab-fixtures and build-catalyst-lab-features."""
-    from typer.testing import CliRunner
-
-    from market_predictor.research_cli import app as research_app
-
-    fx_out = tmp_path / "mp_fx.json"
-    res = CliRunner().invoke(research_app, ["verify-catalyst-lab-fixtures", "--output", str(fx_out)])
-    assert res.exit_code == 0, res.output
-    parsed = json.loads(res.stdout)
-    assert parsed["fixture_count"] == 21
-    assert parsed["output_sha256"] == "f0029cdf584dc09b5b5000a6b849d83a3f0c520f6f5d1414ad8bbf91f68ed3fa"

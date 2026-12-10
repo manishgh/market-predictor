@@ -97,7 +97,7 @@ def test_bar_file_breaking_the_price_contract_is_refused(tmp_path: Path) -> None
 def test_command_refuses_sealed_development_end_before_any_load(tmp_path: Path) -> None:
     result = CliRunner().invoke(
         research_app,
-        ["score-wider-beta-neutral-models", "--root", str(tmp_path), "--development-end", "2024-06-03"],
+        ["collect-research-lane-free-sp500", "--root", str(tmp_path), "--development-end", "2024-06-03"],
     )
     assert result.exit_code == 2
     assert "sealed period" in result.output + (result.stderr if result.stderr_bytes is not None else "")

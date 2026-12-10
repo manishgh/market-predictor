@@ -9,6 +9,8 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from market_predictor.cohorts.shadow import cli as shadow_cli
+from market_predictor.cohorts.training import cli as training_cli
 from market_predictor.core.run_config import (
     ApiServerRunConfig,
     ExclusionEntry,
@@ -21,7 +23,6 @@ from market_predictor.core.run_config import (
     load_any_run_config,
     load_run_config,
 )
-from market_predictor.research_lane import three_cohort_shadow, train_three_cohorts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNS_DIR = REPO_ROOT / "configs" / "runs"
@@ -88,10 +89,10 @@ def test_train_three_cohorts_cli_loads_config_and_allows_overrides(
         captured.update(kwargs)
         return {"ok": True}
 
-    monkeypatch.setattr(train_three_cohorts, "run_three_cohort_training", _fake_run)
+    monkeypatch.setattr(training_cli, "run_three_cohort_training", _fake_run)
 
     cfg_path = RUNS_DIR / "three_cohort_train.toml"
-    exit_code = train_three_cohorts.main(
+    exit_code = training_cli.main(
         [
             "--config",
             str(cfg_path),
@@ -131,11 +132,11 @@ def test_shadow_cli_loads_config_and_emits_config_hash(
             "candidate_counts": {"sp500": 5},
         }
 
-    monkeypatch.setattr(three_cohort_shadow, "run_shadow_smoke_check_from_bundle", _fake_smoke)
-    monkeypatch.setattr(three_cohort_shadow, "verify_shadow_snapshot", _fake_verify)
+    monkeypatch.setattr(shadow_cli, "run_shadow_smoke_check_from_bundle", _fake_smoke)
+    monkeypatch.setattr(shadow_cli, "verify_shadow_snapshot", _fake_verify)
 
     cfg_path = RUNS_DIR / "shadow_daily.toml"
-    exit_code = three_cohort_shadow.main(["--config", str(cfg_path), "--top-k", "5"])
+    exit_code = shadow_cli.main(["--config", str(cfg_path), "--top-k", "5"])
     assert exit_code == 0
     assert captured["top_k"] == 5
     assert captured["notional_per_order_usd"] == 2000.0

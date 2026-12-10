@@ -28,7 +28,8 @@ from market_predictor.evidence.publication import (
     publish_immutable_artifact,
     read_pinned_json_object,
 )
-from market_predictor.research_lane import cohort_bundle, prospective_contracts
+from market_predictor.modeling.bundles import compute_feature_contract_sha256
+from market_predictor.research_lane import prospective_contracts
 from market_predictor.swing.contracts.holding_accounting import HoldingContract
 from market_predictor.swing.contracts.holding_materialization import SourcePin as SwingSourcePin
 
@@ -78,8 +79,8 @@ def test_evidence_hashing_atomic_io_and_contracts_parity(tmp_path: Path) -> None
 
     features = ("ret_5d", "vol_20d")
     vocab = ("sp500", "midcap_liquid")
-    assert feature_contract_sha256(features) == cohort_bundle.compute_feature_contract_sha256(features)
-    assert feature_contract_sha256(features, cohort_vocabulary=vocab) == cohort_bundle.compute_feature_contract_sha256(
+    assert feature_contract_sha256(features) == compute_feature_contract_sha256(features)
+    assert feature_contract_sha256(features, cohort_vocabulary=vocab) == compute_feature_contract_sha256(
         features, cohort_vocabulary=vocab
     )
 

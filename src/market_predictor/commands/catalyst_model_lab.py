@@ -111,37 +111,6 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
         }
         typer.echo(json.dumps(summary, indent=2, sort_keys=True))
 
-    @app.command("verify-catalyst-lab-fixtures")
-    def verify_catalyst_lab_fixtures(
-        output: Path | None = typer.Option(None, help="Optional JSON output path."),
-    ) -> None:
-        """Run the 21 deterministic synthetic Catalyst Model Lab acceptance fixtures."""
-        from market_predictor.catalyst_model_lab.fixtures import build_codex_acceptance_cases
-        from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes
-        from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
-
-        cases = build_codex_acceptance_cases()
-        results: list[dict[str, Any]] = []
-        for case in cases:
-            row = build_event_feature_row(
-                case.event,
-                prior_bar=case.prior_bar,
-                entry_bar=case.entry_bar,
-                option_quotes=case.option_quotes,
-                spot_observations=case.spot_observations,
-                corporate_actions=case.corporate_actions,
-                vix_observation=case.vix_observation,
-                config=case.config,
-            )
-            results.append({"case_name": case.name, "description": case.description, "row": row.to_dict()})
-
-        payload = {"fixture_count": len(results), "results": results}
-        digest = bytes_sha256(canonical_json_bytes(payload))
-        if output is not None:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_bytes(json.dumps({"output_sha256": digest, **payload}, indent=2, sort_keys=True).encode("utf-8") + b"\n")
-        typer.echo(json.dumps({"fixture_count": len(results), "output_sha256": digest}, indent=2, sort_keys=True))
-
     @app.command("build-catalyst-lab-features")
     def build_catalyst_lab_features(
         input_path: Path = typer.Option(..., "--input", help="Path to offline JSON input bundle."),
@@ -242,84 +211,6 @@ def register_catalyst_model_lab_commands(app: typer.Typer) -> None:
             "clean_surviving_entry_sessions": rep["clean_survivor_summary"]["surviving_entry_sessions"],
             "episodes_jsonl_sha256": rep["episodes_jsonl_sha256"],
             "report_sha256": rep["report_sha256"],
-        }
-        typer.echo(json.dumps(summary, indent=2, sort_keys=True))
-
-    @app.command("compare-catalyst-lab-four-way")
-    def compare_catalyst_lab_four_way(
-        input_path: Path = typer.Option(..., "--input", help="Path to the local four-way evidence manifest."),
-        universe_path: Path | None = typer.Option(None, "--universe", help="Frozen historical universe manifest for archived replay."),
-        output_dir: Path = typer.Option(..., help="New directory for the four-way report and JSONL ledgers."),
-    ) -> None:
-        """Compare market, stock-options and VIX rankings on matched offline cohorts."""
-        from market_predictor.catalyst_model_lab.four_way import run_four_way_comparison
-        from market_predictor.catalyst_model_lab.four_way_inputs import load_universe_inputs
-        from market_predictor.core.errors import MarketPredictorError
-        from market_predictor.core.runtime_memory import guard
-        from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError, heavy_job_lease
-
-        try:
-            with heavy_job_lease("compare-catalyst-lab-four-way", config_path=input_path):
-                guard(stage="offline catalyst comparisons")
-                panel, sessions, metadata, universe = load_universe_inputs(input_path, universe_path)
-                report = run_four_way_comparison(panel, sessions, metadata=metadata, output_dir=output_dir, universe=universe)
-        except HeavyJobBusyError as error:
-            typer.echo(str(error), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from error
-        except (OSError, ValueError, RuntimeError, MarketPredictorError) as error:
-            typer.echo(str(error), err=True)
-            raise typer.Exit(code=2) from error
-
-        summary = {
-            "output_dir": str(output_dir),
-            "status": report["status"],
-            "input_mode": metadata["mode"],
-            "options_result_status": report["options_result_status"],
-            "options_coverage": report["universe_coverage"]["options_covered"],
-            "oof_ranked_candidate_rows": report["oof_ranked_candidate_rows"],
-            "membership_swap_rows": report["membership_swap_rows"],
-            "report_sha256": report["report_sha256"],
-        }
-        typer.echo(json.dumps(summary, indent=2, sort_keys=True))
-
-    @app.command("compare-catalyst-lab-historical-vix")
-    def compare_catalyst_lab_historical_vix(
-        root: Path | None = typer.Option(
-            None, help="Market Predictor repository root (defaults to MARKET_PREDICTOR_ROOT or checkout root)."
-        ),
-        trading_flow_root: Path | None = typer.Option(
-            None, help="Explicit path to TradingFlow repository root (defaults to ../trading_flow)."
-        ),
-        output_dir: Path = typer.Option(
-            Path("data/reports/catalyst_model_lab/historical_dev"),
-            help="Output directory for historical Arm A vs Arm C comparison artifacts.",
-        ),
-    ) -> None:
-        """Run development-only Arm A vs Arm C walk-forward comparison and moving-block bootstrap."""
-        from market_predictor.catalyst_model_lab.historical_cohort import build_reconciled_historical_cohort
-        from market_predictor.catalyst_model_lab.historical_comparison import run_historical_vix_comparison
-
-        mp_root = _resolve_mp_root(root)
-        tf_root = _resolve_tf_root(mp_root, trading_flow_root)
-        try:
-            bundle = build_reconciled_historical_cohort(mp_root=mp_root, tf_root=tf_root, output_dir=output_dir)
-            comp = run_historical_vix_comparison(
-                mp_root=mp_root,
-                tf_root=tf_root,
-                output_dir=output_dir,
-                cohort_bundle=bundle,
-            )
-        except (OSError, ValueError, RuntimeError) as error:
-            typer.echo(str(error), err=True)
-            raise typer.Exit(code=2) from error
-
-        summary = {
-            "output_dir": str(output_dir),
-            "cohort_report_sha256": comp["cohort_report_sha256"],
-            "common_cohort_episodes": comp["common_cohort_episodes"],
-            "common_cohort_active_sessions": comp["common_cohort_active_sessions"],
-            "oof_predictions_jsonl_sha256": comp["oof_predictions_jsonl_sha256"],
-            "comparison_report_sha256": comp["report_sha256"],
         }
         typer.echo(json.dumps(summary, indent=2, sort_keys=True))
 

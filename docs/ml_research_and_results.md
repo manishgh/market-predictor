@@ -70,7 +70,7 @@ Raw momentum failed on liquid mid-caps (`>= $2B` market cap, `>= $15M` 20-day me
 
 ### 2.5 Fundamentals Quality, Positive News Precursor Boost & Earnings Momentum (`2019–2026`)
 
-Additional real-data ablations across `626` point-in-time S&P 500 stocks (`98.6%` causal SEC `company_facts` coverage) and `5,590` S&P 500 earnings episodes (`3,247` dev + `2,343` held-out) established three concrete design rules now implemented in `src/market_predictor/research_lane/fundamental_quality.py`:
+Additional real-data ablations across `626` point-in-time S&P 500 stocks (`98.6%` causal SEC `company_facts` coverage) and `5,590` S&P 500 earnings episodes (`3,247` dev + `2,343` held-out) established three concrete design rules now implemented in `src/market_predictor/features/fundamentals/quality.py`:
 
 | Research Test (`2019–2024` Dev vs. `2024–2026` Held-Out) | Dev (`2019–2024`) | Held-Out (`2024–2026`) | Design Rule Adopted |
 |---|---|---|---|
@@ -84,7 +84,7 @@ Additional real-data ablations across `626` point-in-time S&P 500 stocks (`98.6%
 
 ## 3. Two-Signal Decision Architecture
 
-Signal 1 (`TechnicalSignal`) and Signal 2 (`CatalystNewsSignal`) are computed independently in `src/market_predictor/research_lane/two_signal_engine.py` and combined through a strict, deterministic safety priority order:
+Signal 1 (`TechnicalSignal`) and Signal 2 (`CatalystNewsSignal`) are computed independently in `src/market_predictor/features/signals/two_signal.py` and combined through a strict, deterministic safety priority order:
 
 ```mermaid
 flowchart TD
@@ -112,15 +112,15 @@ flowchart TD
 | **Cross-Sectional Percentile Rank** | Where a stock finishes compared to all other stocks on the *same day* (`100%` = best, `0%` = worst). | Maps raw forward returns $r_{i,t}$ within each `(decision_date, cohort)` cross-section to tie-averaged centered ranks in `[-0.5, +0.5]`, removing broad market direction so the model learns relative stock selection. |
 | **Spearman Rank IC (Information Coefficient)** | How closely the model's predicted order matches the actual future return order (`+1.0` perfect, `0.0` random). | Cross-sectional Spearman rank correlation $\rho_t = \mathrm{corr}(\mathrm{rank}(\hat{y}_{i,t}), \mathrm{rank}(y_{i,t}))$ averaged across evaluation dates. |
 | **Newey-West HAC `t`-Statistic (`NW t`)** | A reliability score that checks whether the model's average edge is real or just lucky noise, even when multi-week returns overlap. | Heteroskedasticity- and autocorrelation-consistent `t`-statistic using Bartlett-kernel lag covariance so overlapping `10`- or `21`-session horizons do not inflate statistical significance. Our acceptance bar is `NW t >= +2.0`. |
-| **Purged & Embargoed K-Fold CV** | Splitting historical dates into folds while deleting a safety buffer around every boundary so future prices can never leak into training. | Time-ordered K-fold cross-validation that purges any training row whose label window `[entry_date, exit_date]` overlaps the validation fold, plus an embargo gap after each test fold (`purged_cv.py`). |
+| **Purged & Embargoed K-Fold CV** | Splitting historical dates into folds while deleting a safety buffer around every boundary so future prices can never leak into training. | Time-ordered K-fold cross-validation that purges any training row whose label window `[entry_date, exit_date]` overlaps the validation fold, plus an embargo gap after each test fold (`modeling/purged_cv/`). |
 | **Unseen-Issuer Group CV** | Testing the model on companies it has *never seen once* during training to prove it learned general rules, not memorized ticker names. | GroupKFold partitioned strictly by permanent `security_id` / SEC CIK so every issuer appears in either train or validation, never both. |
 | **Point-in-Time (PIT) Universe & Survivorship Bias** | Using the exact list of companies that existed *on that historical date* — including companies that later went bankrupt or got bought out. | Prevents lookahead survivorship inflation by reconstructing historical S&P 500 membership and SEC CIK operating-company status causally (`<= decision_cutoff_utc`) with Form 15 / delisting checks. |
-| **Factor Neutralization** | Removing sector bets, market beta, and volatility tilt from the target so the model has to find genuine company-specific winners. | Within-date OLS orthogonalization of centered rank targets against `[GICS sector dummies, beta_252d, idio_vol_60d]`, re-ranked to `[-0.5, +0.5]` with zero cross-date leakage (`cohort_estimators.py`). |
+| **Factor Neutralization** | Removing sector bets, market beta, and volatility tilt from the target so the model has to find genuine company-specific winners. | Within-date OLS orthogonalization of centered rank targets against `[GICS sector dummies, beta_252d, idio_vol_60d]`, re-ranked to `[-0.5, +0.5]` with zero cross-date leakage (`modeling/estimators.py`). |
 | **Two-Stage Residual Ridge Regression** | Starting from a clean factor-neutral price baseline (Stage 1) and letting a regularized linear model learn only the extra return explained by SEC filings (Stage 2). | Fits an L2-regularized `Ridge` estimator (`alpha = 200.0`) on residuals $y - \hat{y}_{\text{stage1}}$ using strictly causal SEC content features (`dilutive_offering`, `accounting_distress`, `activist_13d`, `sue_eps_surprise`, `8-K 2.02` reactions). |
 | **Hysteresis Turnover Buffering** | Being strict about which new stocks you buy, but patient about selling stocks you already own — cutting pointless trading fees. | Asymmetric entry/exit thresholds: e.g., S&P 500 buys at `rank >= 85%` and holds until `rank < 65%`; Mid-Caps buy Top `20` and hold until rank falls past `#70` (`hold_rank_buffer = 50`). |
 | **`VIX > VIX3M` Panic Shield (Backwardation)** | Normally, 3-month market fear (`VIX3M`) is higher than 1-month fear (`VIX`). When 1-month fear spikes *above* 3-month fear, the market is in acute panic, so the shield parks active stock picks. | Macro term-structure inversion regime filter (`vix_close > vix3m_close` from causal prior-close CBOE data) that shifts active stock sleeves to cash/benchmark until volatility normalizes. |
 | **Daily-Close Maximum Drawdown** | The worst peak-to-valley loss an investor would have endured from a prior portfolio high. | $\min_t \left(\frac{V_t}{\max_{s \le t} V_s} - 1\right)$ computed on daily market-close mark-to-market equity curves. |
-| **Execution Fillability Guard** | Pre-trade safety check ensuring every stock in a buy basket has enough real trading volume to fill cleanly without distorting weights. | Enforces `actionable == true`, fresh roster & SEC coverage, `0%` binary biotech, order size `<= 5%` opening bar & `<= 0.25%` 20d ADV, expected deployment `>= 90%`, and max weight skew `<= 2.0 pp` (`three_cohort_shadow.py`). |
+| **Execution Fillability Guard** | Pre-trade safety check ensuring every stock in a buy basket has enough real trading volume to fill cleanly without distorting weights. | Enforces `actionable == true`, fresh roster & SEC coverage, `0%` binary biotech, order size `<= 5%` opening bar & `<= 0.25%` 20d ADV, expected deployment `>= 90%`, and max weight skew `<= 2.0 pp` (`cohorts/shadow/fillability_guard.py`). |
 
 ---
 
@@ -130,10 +130,10 @@ Every run is driven by a strictly validated TOML file under `configs/runs/`:
 
 ```powershell
 # 1. Re-run three-cohort training, purged CV, and bundle export
-.venv\Scripts\python.exe -m market_predictor.research_lane.train_three_cohorts --config configs/runs/three_cohort_train.toml
+.venv\Scripts\python.exe -m market_predictor.cohorts.training --config configs/runs/three_cohort_train.toml
 
 # 2. Record and verify an immutable shadow snapshot (actionable=false)
-.venv\Scripts\python.exe -m market_predictor.research_lane.three_cohort_shadow --config configs/runs/shadow_daily.toml
+.venv\Scripts\python.exe -m market_predictor.cohorts.shadow --config configs/runs/shadow_daily.toml
 
 # 3. Regenerate all 4 SVG charts in docs/assets/charts/
 .venv\Scripts\python.exe scripts/generate_ml_results_charts.py

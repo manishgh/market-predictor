@@ -25,7 +25,6 @@ from market_predictor.research_lane.indicators import (
 )
 from market_predictor.research_lane.labels import HORIZONS, HorizonLabels, first_decision_row, research_labels
 from market_predictor.research_lane.panel import ResearchPanel
-from market_predictor.research_lane.run import fitted_summary
 from market_predictor.research_lane.scoreboard import score_predictor
 from tests.support.research_lane_panel import synthetic_panel
 from tests.test_research_lane_predictors import _poisoned
@@ -244,14 +243,3 @@ def test_trees_recover_planted_nonlinear_signal_out_of_sample_and_noise_gives_ze
     noise_features, noise_labels, _ = _planted(signal=False, seed=4)
     noise, _ = _oos_rank_correlation(noise_features, noise_labels, sessions, "xgboost")
     assert abs(noise) < 0.03
-
-
-def test_fitted_summary_reading_rule() -> None:
-    specs = {f"s{index}": {"rank_correlation_mean": value, "positive_years": years, "learner": "ridge",
-                           "feature_set": "set_12", "horizon_sessions": 5}
-             for index, (value, years) in enumerate([(0.04, 4), (0.03, 3), (0.01, 2)])}
-    summary = fitted_summary(specs)
-    assert summary["median_mean_rank_correlation"] == pytest.approx(0.03)
-    assert summary["specifications_positive_in_at_least_3_of_4_years"] == 2
-    assert summary["rule_met"] is True
-    assert "median is at or above 0.03" in summary["reading_rule"]

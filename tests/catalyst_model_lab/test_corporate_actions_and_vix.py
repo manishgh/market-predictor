@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from datetime import UTC, date, datetime
 
-from market_predictor.catalyst_model_lab.fixtures import _std_pair
 from market_predictor.catalyst_model_lab.schemas import (
     CorporateAction,
     EarningsEvent,
@@ -14,6 +13,7 @@ from market_predictor.catalyst_model_lab.schemas import (
     VixObservation,
 )
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
+from tests.support.catalyst_lab_fixtures import _std_pair
 
 
 def _dt(s: str) -> datetime:

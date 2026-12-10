@@ -16,8 +16,8 @@ from typing import Any
 import exchange_calendars as xcals
 import pandas as pd
 import pytest
+from typer.testing import CliRunner
 
-from market_predictor.catalyst_model_lab.cli import main as cli_main
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes, json_sha256
 from market_predictor.catalyst_model_lab.prospective_collector import (
     BROKER_ENABLED,
@@ -34,6 +34,7 @@ from market_predictor.catalyst_model_lab.prospective_collector import (
     parse_occ_contract_symbol,
 )
 from market_predictor.catalyst_model_lab.prospective_manifest import build_sp500_prospective_manifest
+from market_predictor.research_cli import app as research_app
 from tests.catalyst_model_lab.prospective_test_fixtures import d3_signoff_fixture
 
 CANONICAL_BASELINE_MANIFEST_SHA256 = "e8acb23da0a17bc04c19ea9ccd0a7fe49a2d33b6354f4ce6e9399292558c9bc9"
@@ -707,22 +708,23 @@ def test_raw_archiver_opra_sip_parsers_and_20_session_synthetic_coverage_check(t
     assert aapl_row["call_receipt_utc"].startswith(prior_day_1.isoformat() + "T19:59:41")
     assert aapl_row["put_receipt_utc"].startswith(prior_day_1.isoformat() + "T19:59:41")
 
-    # Verify CLI `replay-prospective` produces byte-identical SHA-256 digests
+    # Verify CLI `replay-catalyst-lab-prospective` produces byte-identical SHA-256 digests
     bundle_path = tmp_path / "bundle.json"
     bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
     out_dir_2 = tmp_path / "cov2"
-    rc = cli_main(
+    cli_res = CliRunner().invoke(
+        research_app,
         [
-            "replay-prospective",
+            "replay-catalyst-lab-prospective",
             "--input",
             str(bundle_path),
             "--entry-session-date",
             sessions_20[-1].isoformat(),
             "--output-dir",
             str(out_dir_2),
-        ]
+        ],
     )
-    assert rc == 0
+    assert cli_res.exit_code == 0, cli_res.output
     rep2 = json.loads((out_dir_2 / "prospective_coverage_check_report.json").read_text(encoding="utf-8"))
     assert rep2["report_sha256"] == rep1["report_sha256"]
     assert rep2["feature_rows_jsonl_sha256"] == rep1["feature_rows_jsonl_sha256"]
@@ -1107,16 +1109,29 @@ def test_codex_p1_session_bound_manifests_xnys_grid_and_out_of_grid_rejection(tm
             bundle={**dec1_bundle, "decision_sessions": ["2026-06-08", "2026-07-08"], "scheduled_calendar": [], "sec_8k_filings": []}
         )
 
-    # 4. CLI `replay-prospective` defaults to 20-session XNYS grid and rejects a 1-day grid unless `--expected-sessions 1`
+    # 4. CLI `replay-catalyst-lab-prospective` defaults to 20-session XNYS grid and rejects a 1-day grid unless `--expected-sessions 1`
     one_day_bundle = _build_five_stock_single_session_bundle(date(2026, 7, 8), date(2026, 7, 7))
     one_day_path = tmp_path / "one_day.json"
     one_day_path.write_text(json.dumps(one_day_bundle), encoding="utf-8")
-    with pytest.raises(ValueError, match="Expected 20-session XNYS decision grid"):
-        cli_main(["replay-prospective", "--input", str(one_day_path), "--entry-session-date", "2026-07-08"])
-    assert (
-        cli_main(["replay-prospective", "--input", str(one_day_path), "--expected-sessions", "1", "--entry-session-date", "2026-07-08"])
-        == 0
+    res_bad = CliRunner().invoke(
+        research_app,
+        ["replay-catalyst-lab-prospective", "--input", str(one_day_path), "--entry-session-date", "2026-07-08"],
     )
+    assert res_bad.exit_code == 2
+    assert "Expected 20-session XNYS decision grid" in res_bad.output
+    res_ok = CliRunner().invoke(
+        research_app,
+        [
+            "replay-catalyst-lab-prospective",
+            "--input",
+            str(one_day_path),
+            "--expected-sessions",
+            "1",
+            "--entry-session-date",
+            "2026-07-08",
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
 
     # 5. Per-session manifest binding across a mid-window constituent change (`2026-09-18` Fri -> `2026-09-21` Mon)
     delta_path = tmp_path / "sep_delta.json"
@@ -1401,10 +1416,8 @@ def test_cli_lazy_modeling_imports_and_pyproject_declared_dependencies() -> None
                 "        return None\n"
                 "sys.meta_path.insert(0, BlockLegacyLab())\n"
                 "from market_predictor.commands.catalyst_model_lab import register_catalyst_model_lab_commands\n"
-                "import market_predictor.catalyst_model_lab.cli as cli\n"
                 "app = typer.Typer()\n"
                 "register_catalyst_model_lab_commands(app)\n"
-                "cli.build_parser()\n"
                 "loaded = [m for m in ('sklearn', 'xgboost', 'threadpoolctl') if m in sys.modules]\n"
                 "assert not loaded, f'Eager modeling imports at Catalyst Lab CLI startup: {loaded}'\n"
                 "import market_predictor.production_cli, market_predictor.collection_cli\n"

@@ -18,7 +18,6 @@ from market_predictor.research_lane.free_backfill import BACKFILL_DIRECTORY, col
 from market_predictor.research_lane.live_cohort import refresh_live_mid_small_authorities
 from market_predictor.research_lane.panel import DEFAULT_DEVELOPMENT_END, PANEL_DIRECTORY
 from market_predictor.research_lane.prospective_contracts import RecordMode
-from market_predictor.research_lane.run import score_wider_beta_neutral_models
 from market_predictor.research_lane.sealed_holdout import SEALED_EXTENSION_DIR, evaluate_sealed_holdout_2024_2026
 from market_predictor.research_lane.sec_catalyst_model import (
     DEFAULT_SEC_MODEL_BUNDLE_DIR,
@@ -27,7 +26,6 @@ from market_predictor.research_lane.sec_catalyst_model import (
 from market_predictor.research_lane.vol_regime import CBOE_DIRECTORY, collect_cboe_vol_indices
 from market_predictor.research_lane.wider_universe import (
     WIDER_UNIVERSE_DIRECTORY,
-    UniverseSubset,
     collect_wider_us_universe,
 )
 
@@ -45,13 +43,6 @@ def _invoke(function: Callable[..., dict[str, Any]], **arguments: Any) -> None:
 
 
 def register_research_lane_commands(app: typer.Typer) -> None:
-    @app.command("compare-spy-direction")
-    def compare_spy_direction(root: Path = typer.Option(...), output_dir: Path = typer.Option(...)) -> None:
-        """Evaluate price, VIX and index-options models on a frozen SPY direction holdout."""
-        from market_predictor.research_lane.spy_direction import run_spy_direction
-
-        _invoke(run_spy_direction, root=root, output_dir=output_dir)
-
     @app.command("collect-research-lane-free-sp500")
     def collect_free_sp500(
         root: Path = typer.Option(...),
@@ -244,32 +235,6 @@ def register_research_lane_commands(app: typer.Typer) -> None:
             development_end=development_end.date(),
             data_root=data_root,
             wider_dir=wider_dir,
-        )
-
-    @app.command("score-wider-beta-neutral-models")
-    def score_wider_beta_neutral(
-        root: Path = typer.Option(...),
-        data_root: Path | None = typer.Option(None, help="Directory containing the relocated data namespaces."),
-        development_end: datetime = typer.Option(DEFAULT_DEVELOPMENT_END.isoformat(), formats=["%Y-%m-%d"]),
-        subset: UniverseSubset = typer.Option("mid_small_ex_sp500", help="mid_small_ex_sp500 or all_top1200."),
-        output: Path | None = typer.Option(None),
-        panel: Path = typer.Option(PANEL_DIRECTORY),
-        sp500_backfill_dir: Path = typer.Option(BACKFILL_DIRECTORY),
-        wider_dir: Path = typer.Option(WIDER_UNIVERSE_DIRECTORY),
-        unseal_final_test_period: bool = typer.Option(False),
-    ) -> None:
-        """Score Step 5c beta/vol/sector-neutral Stage-1 + precise SEC catalyst Stage-2 models."""
-        _invoke(
-            score_wider_beta_neutral_models,
-            root=root,
-            output=output,
-            development_end=development_end.date(),
-            subset=subset,
-            data_root=data_root,
-            panel=panel,
-            sp500_backfill_dir=sp500_backfill_dir,
-            wider_dir=wider_dir,
-            unseal_final_test_period=unseal_final_test_period,
         )
 
     @app.command("collect-research-lane-cboe-term-structure")

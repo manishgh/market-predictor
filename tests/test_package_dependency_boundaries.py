@@ -589,7 +589,7 @@ def test_features_package_uses_only_approved_dependency_layers_and_zero_ml_deps(
         "import xgboost as xgb",
         "from xgboost import XGBRegressor",
         "from market_predictor.research_lane import panel",
-        "import market_predictor.catalyst_model_lab.dated_marks",
+        "import market_predictor.catalyst_model_lab.schemas",
         "from market_predictor.serving import service",
         "import market_predictor.governance",
         "from market_predictor.research import investment_features",

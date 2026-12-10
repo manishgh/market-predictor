@@ -8,7 +8,6 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from market_predictor.catalyst_model_lab.fixtures import _std_pair
 from market_predictor.catalyst_model_lab.hashing import canonical_json_bytes
 from market_predictor.catalyst_model_lab.schemas import (
     EarningsEvent,
@@ -20,6 +19,7 @@ from market_predictor.catalyst_model_lab.schemas import (
     UnderlyingSpotObservation,
 )
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
+from tests.support.catalyst_lab_fixtures import _std_pair
 
 
 def _dt(s: str) -> datetime:

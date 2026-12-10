@@ -54,22 +54,27 @@ Copy-Item .env.example .env   # Add ALPACA_API_KEY_ID, ALPACA_API_SECRET_KEY, SE
 
 ### 2. Configuration-Driven Runs (`configs/runs/*.toml`)
 
-All training, evaluation, shadow, and API runs are configured via strictly validated TOML files under `configs/runs/` (loaded by `src/market_predictor/research_lane/run_config.py`, with deterministic SHA-256 config hashing):
+All training, evaluation, shadow, free-data collection, exclusion, and API runs are configured via strictly validated TOML files under `configs/runs/` (loaded by `src/market_predictor/core/run_config.py`, with deterministic SHA-256 config hashing):
 
 | Config File | Purpose |
 |---|---|
 | `configs/runs/three_cohort_train.toml` | Three-cohort training, purged & unseen-issuer CV, and bundle export (`2019-07-09..2024-05-28`) |
 | `configs/runs/sp500_two_signal.toml` | S&P 500 continuous momentum + negative-news/shock/VIX exit settings |
 | `configs/runs/midcap_liquid.toml` | Mid-cap `$2B+` / `$15M+` ADV factor-neutral SEC Ridge + hysteresis & VIX shield settings |
+| `configs/runs/exclusions.toml` | Dated, cohort-agnostic forward security exclusion authority (`reason_code`, applied strictly `>= excluded_from_date`) |
+| `configs/runs/free_data_collectors.toml` | Free-data feed collection (FRED macro, macro ETFs, FINRA short volume/interest, Finviz screener, IBKR borrow, Alpaca OPRA snapshots) |
 | `configs/runs/shadow_daily.toml` | Immutable pre-entry shadow snapshot and fillability guard (`actionable = false`) |
 | `configs/runs/api_server.toml` | Local `/v1/` FastAPI serving parameters and memory/rate limits |
 
 ```powershell
 # Run three-cohort training & purged CV from config
-.venv\Scripts\python.exe -m market_predictor.research_lane.train_three_cohorts --config configs/runs/three_cohort_train.toml
+.venv\Scripts\python.exe -m market_predictor.cohorts.training --config configs/runs/three_cohort_train.toml
 
 # Record and SHA-256 verify a pre-entry three-cohort shadow snapshot (zero broker orders)
-.venv\Scripts\python.exe -m market_predictor.research_lane.three_cohort_shadow --config configs/runs/shadow_daily.toml
+.venv\Scripts\python.exe -m market_predictor.cohorts.shadow --config configs/runs/shadow_daily.toml
+
+# Collect free macro, short-interest/volume, screener, and OPRA feeds
+.venv\Scripts\python.exe -m market_predictor.collection.free_feeds --config configs/runs/free_data_collectors.toml
 
 # Regenerate all publication SVG charts in docs/assets/charts/
 .venv\Scripts\python.exe scripts/generate_ml_results_charts.py
@@ -96,8 +101,8 @@ Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:
 .venv\Scripts\pytest.exe tests/test_research_api_three_cohorts.py tests/test_swing_prediction_api.py -q
 
 # Lint & strict static typing
-.venv\Scripts\ruff.exe check src/market_predictor/research_lane tests/test_research_lane_run_config.py scripts/generate_ml_results_charts.py
-.venv\Scripts\mypy.exe src/market_predictor/research_lane/run_config.py src/market_predictor/research_lane/cohort_estimators.py src/market_predictor/research_lane/cohort_bundle.py src/market_predictor/research_lane/two_signal_engine.py
+.venv\Scripts\ruff.exe check src/market_predictor/core src/market_predictor/features src/market_predictor/modeling src/market_predictor/cohorts tests/test_research_lane_run_config.py scripts/generate_ml_results_charts.py
+.venv\Scripts\mypy.exe --strict src/market_predictor/core/run_config.py src/market_predictor/modeling/estimators.py src/market_predictor/modeling/bundles/contracts.py src/market_predictor/features/signals/two_signal.py
 ```
 
 ---
@@ -136,12 +141,13 @@ src/market_predictor/
   evidence/                      # Content-addressed SHA-256 hashing, atomic I/O, immutable publication
   universe/                      # S&P 500 PIT membership, generic exclusions, operating stocks, sectors, dated marks
   catalysts/                     # Causal issuer news classifier & SEC Form 4 / 8-K / 10-K / 10-Q content features
-  features/                      # Zero-ML causal panel, technical, fundamentals, intraday, Two-Signal, options/VIX
+  features/                      # Zero-ML causal panel, technical, fundamentals, intraday, Two-Signal, options/VIX, macro_regime, short_interest
   modeling/                      # Purged CV, deterministic estimators, SHA-256 bundles, single portfolio simulator
   cohorts/                       # Modular three-cohort training (`cohorts.training`) & pre-entry shadow (`cohorts.shadow`)
   research_api/                  # /v1/research/* endpoints (research_only=true, actionable=false; zero research_lane imports)
-  serving/, governance/, collection/, sources/, swing/, investment/
-  research_lane/, catalyst_model_lab/, research/  # Active Dec 14 paper/capture tasks & frozen historical replay
+  collection/                    # Resumable raw collectors including `collection.free_feeds` (FRED/FINRA/Finviz/IBKR/OPRA) & `ictax/`
+  serving/, governance/, sources/, swing/, investment/
+  research_lane/ (32 files), catalyst_model_lab/ (20 files), research/  # Active Dec 14 paper/capture tasks & frozen historical replay (Wave 4A purged 27 unused offline scripts)
 ```
 
 ---

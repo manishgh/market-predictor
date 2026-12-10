@@ -6,10 +6,10 @@ import math
 
 import pytest
 
-from market_predictor.catalyst_model_lab.fixtures import build_codex_acceptance_cases
 from market_predictor.catalyst_model_lab.hashing import bytes_sha256, canonical_json_bytes
 from market_predictor.catalyst_model_lab.schemas import EventFeatureRow
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row, build_feature_rows
+from tests.support.catalyst_lab_fixtures import build_codex_acceptance_cases
 
 
 def _run_case_map() -> dict[str, EventFeatureRow]:

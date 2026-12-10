@@ -9,7 +9,6 @@ from market_predictor.catalyst_model_lab.calendar_clock import (
     map_release_timestamp_to_entry_session,
     resolve_overnight_window,
 )
-from market_predictor.catalyst_model_lab.fixtures import _std_pair
 from market_predictor.catalyst_model_lab.schemas import (
     EarningsEvent,
     EventFeatureRow,
@@ -20,6 +19,7 @@ from market_predictor.catalyst_model_lab.schemas import (
     VixObservation,
 )
 from market_predictor.catalyst_model_lab.straddle_features import build_event_feature_row
+from tests.support.catalyst_lab_fixtures import _std_pair
 
 
 def _dt(s: str) -> datetime:

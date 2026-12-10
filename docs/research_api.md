@@ -67,7 +67,7 @@ Returns ranked out-of-sample cohort candidates for an exact saved `session_date`
 
 ### `GET /v1/research/cohorts/latest-shadow`
 
-Serves the latest SHA-256 verified pre-entry shadow shortlist written by `three_cohort_shadow.py` (enforcing `recorded_at_utc < intended_entry_open_utc`, `research_only: true`, and `actionable: false`).
+Serves the latest SHA-256 verified pre-entry shadow shortlist written by `python -m market_predictor.cohorts.shadow` (`src/market_predictor/cohorts/shadow/`, enforcing `recorded_at_utc < intended_entry_open_utc`, `research_only: true`, and `actionable: false`).
 
 - **Query parameters:** `cohort` (`sp500` | `midcap_liquid` | `catalyst_earnings`, default `sp500`), `top_k` (`1..100`, default `5`), `exclude_binary_biotech` (default `true`), optional `decision_date` (`YYYY-MM-DD`).
 - **Fail-closed responses:** `503` when no verified shadow snapshot exists on disk; `409` if any SHA-256 digest or pre-entry clock check fails.
