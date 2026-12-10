@@ -10,16 +10,10 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from market_predictor.evidence.paths import EvidencePaths
-from market_predictor.research_lane.company_facts import (
+from market_predictor.features.fundamentals.sec_company_facts_schema import (
     COMPANY_FACTS_DIRECTORY,
     COMPANY_FACTS_FILE,
     COMPANY_FACTS_SOURCES,
-)
-from market_predictor.research_lane.free_backfill import (
-    BACKFILL_DIRECTORY,
-    EXTRA_FACTS_DIR,
-    existing_company_facts_paths,
 )
 from market_predictor.universe.operating_stocks import (
     DEFAULT_MIN_ADV_USD,
@@ -412,21 +406,33 @@ def test_real_2026_11_27_spot_checks_exclude_gld_hdb_baba_epd_et() -> None:
             if c in ciks:
                 meta_by_cik[c] = rec
 
-    paths = EvidencePaths(repo_root)
-    extra_f = paths.directory(EXTRA_FACTS_DIR) if (repo_root / EXTRA_FACTS_DIR).is_dir() else None
-    facts_paths = existing_company_facts_paths(
-        ciks,
-        primary_sources=paths.directory(COMPANY_FACTS_DIRECTORY / COMPANY_FACTS_SOURCES),
-        extra_sources=extra_f,
-        backfill_sources=paths.directory(BACKFILL_DIRECTORY) / "company_facts",
-    )
-    for d in (
+    facts_paths: dict[str, Path] = {}
+    primary_sources = repo_root / COMPANY_FACTS_DIRECTORY / COMPANY_FACTS_SOURCES
+    extra_sources = repo_root / "data/raw/investment_company_facts"
+    backfill_sources = repo_root / "data/research/research_lane/sp500_free_backfill/company_facts"
+    for c in sorted(ciks):
+        p1 = primary_sources / c / COMPANY_FACTS_FILE
+        if p1.is_file():
+            facts_paths[c] = p1
+            continue
+        if (extra_sources / c).is_dir():
+            for child in sorted((extra_sources / c).iterdir()):
+                cand = child / COMPANY_FACTS_FILE
+                if cand.is_file():
+                    facts_paths[c] = cand
+                    break
+            if c in facts_paths:
+                continue
+        p3 = backfill_sources / c / COMPANY_FACTS_FILE
+        if p3.is_file():
+            facts_paths[c] = p3
+    for directory in (
         repo_root / "data/research/research_lane/wider_us_universe/company_facts",
         repo_root / "data/research/research_lane/live_cohort_authorities/company_facts",
     ):
-        if d.is_dir():
+        if directory.is_dir():
             for c in ciks:
-                p = d / c / COMPANY_FACTS_FILE
+                p = directory / c / COMPANY_FACTS_FILE
                 if p.is_file() and (c not in facts_paths or p.stat().st_mtime >= facts_paths[c].stat().st_mtime):
                     facts_paths[c] = p
 

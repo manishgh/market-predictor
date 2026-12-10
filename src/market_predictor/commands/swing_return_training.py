@@ -1,4 +1,4 @@
-"""CLI adapters for initial-fit training and read-only retained-run integrity."""
+"""CLI adapters for read-only retained-run integrity and saved-outcome diagnostics."""
 import json
 from pathlib import Path
 
@@ -6,7 +6,6 @@ import typer
 
 from market_predictor.core.errors import DataReadinessError, MemoryBudgetError
 from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError
-from market_predictor.research.swing_return_training import train_swing_returns
 from market_predictor.swing.training.outcome_diagnostics import audit_saved_outcomes
 from market_predictor.swing.training.retained_runs import verify_completed_run_integrity
 from market_predictor.swing.training.return_comparison import compare_saved_returns
@@ -38,14 +37,6 @@ def register_swing_return_training_command(app: typer.Typer) -> None:
         result = compare_saved_returns(root=root, baseline=baseline, baseline_sha256=baseline_sha256,
             candidate=candidate, candidate_sha256=candidate_sha256, output=output)
         typer.echo(f"{result['status']}: {result['report_sha256']}")
-
-    @app.command("train-swing-returns")
-    def train(root: Path = typer.Option(...), config: Path = typer.Option(...),
-        config_sha256: str = typer.Option(...), output: Path = typer.Option(...),
-        resume_checkpoint_sha256: str | None = typer.Option(None)) -> None:
-        result = train_swing_returns(root=root, config=config, config_sha256=config_sha256, output=output,
-            resume_checkpoint_sha256=resume_checkpoint_sha256)
-        typer.echo(f"{result['status']}: {result['manifest_sha256']}")
 
     @app.command("verify-retained-swing-run")
     def verify(root: Path = typer.Option(...), directory: Path = typer.Option(...),

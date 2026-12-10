@@ -5,7 +5,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from hashlib import sha256
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 from urllib.parse import urlencode
 
 from market_predictor.config import Settings
@@ -229,29 +229,6 @@ class AlpacaSourceTests(unittest.TestCase):
                     "feed": "sip", "limit": 10_000, "adjustment": adjustment, "sort": "asc", "asof": asof.isoformat(),
                 })
                 client.get_bytes_with_metadata.assert_called_once()
-
-    def test_forward_prices_request_literal_sip_symbols_across_renames(self) -> None:
-        from market_predictor.research_lane.forward_evaluate import _fetch_post_holdout_bars
-
-        cfg = Settings(ALPACA_API_KEY_ID="key", ALPACA_API_SECRET_KEY="secret")
-        source = AlpacaSource(cfg)
-        client = Mock()
-        source.client = client
-        body = json.dumps({"bars": {"BRK.B": [{"t": "2026-11-19T05:00:00Z", "o": 100, "c": 101}]}}).encode()
-
-        def response(url: str, *, params: dict[str, object], **kwargs: object) -> HttpByteResponse:
-            self.assertEqual(params["asof"], "-")
-            self.assertEqual(params["symbols"], "SPY,BRK.B")
-            return replace(_byte_response(body, f"{url}?{urlencode(params)}"), sha256=sha256(body).hexdigest())
-
-        client.get_bytes_with_metadata.side_effect = response
-        with patch("market_predictor.research_lane.forward_evaluate.AlpacaSource", return_value=source), patch(
-            "market_predictor.research_lane.forward_evaluate.guard"
-        ):
-            bars = _fetch_post_holdout_bars(("BRK-B",), date(2026, 11, 19), date(2026, 11, 20), cfg)
-        self.assertEqual(bars.to_dict("records"), [
-            {"ticker": "BRK-B", "session": "2026-11-19", "open": 100, "close": 101},
-        ])
 
     def test_bar_page_rejects_invalid_adjustment_before_http(self) -> None:
         source = AlpacaSource(Settings(ALPACA_API_KEY_ID="key", ALPACA_API_SECRET_KEY="secret"))

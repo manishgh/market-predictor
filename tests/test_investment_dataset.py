@@ -12,8 +12,8 @@ from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import json_sha256
 from market_predictor.investment import dataset as module
 from market_predictor.investment.fundamentals import FEATURE_NAMES
-from market_predictor.research.news_decision_features import NEWS_COLUMNS
 
+NEWS_COLUMNS = tuple(f"news_{number:03}" for number in range(85))
 COLUMNS = (*(f"technical_{number:03}" for number in range(124)), *NEWS_COLUMNS)
 CLOCKS = {name: f"available_at_{name}" for name in COLUMNS}
 

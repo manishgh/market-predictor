@@ -21,14 +21,26 @@ from market_predictor.investment.completed_cash_distributions import (
     new_completed_cash_ids,
 )
 from market_predictor.investment.dividend_currencies import TaxCurrencyEvent, replay_tax_currency_event
-from market_predictor.investment.sec_document_evidence import RetainedSecDocument, SecArchivedDocument, read_retained_sec_document
+from market_predictor.investment.sec_document_evidence import RetainedSecDocument, SecArchivedDocument
 from market_predictor.investment.stock_identity import SecClassAnchor, StockIdentityProof
 from market_predictor.swing.contracts.holding_materialization import SourcePin
-from tests.test_investment_dividend_currencies import POLICY, captured, pin, replace_tax
+from tests.test_investment_dividend_currencies import POLICY, captured, replace_tax
 from tests.test_investment_dividend_currencies import fixture as tax_fixture
 from tests.test_investment_label_materialization import reference
-from tests.test_investment_remaining_outcomes import SPIN
-from tests.test_investment_stock_identity import _real_class_proof
+
+SPIN = {
+    "id": "spin",
+    "source_cusip": "075887109",
+    "new_cusip": "941848103",
+    "source_symbol": "TEST",
+    "new_symbol": "DAUGHTER",
+    "source_rate": 1,
+    "new_rate": 0.25,
+    "process_date": "2024-07-25",
+    "ex_date": "2024-07-25",
+    "record_date": "2024-07-20",
+    "payable_date": "2024-07-24",
+}
 
 EX = date(2019, 9, 20)
 RECORD = date(2019, 9, 23)
@@ -257,21 +269,3 @@ def test_stock_cover_optional_incorporation_requires_one_same_issuer_context(tmp
         path.write_bytes(body)
         _, found = extract_security_class_and_jurisdiction(path, hashlib.sha256(body).hexdigest(), "0001040971", "TEST")
         assert found == expected
-
-
-def test_sec_exhibit_requires_exact_archived_index_and_keeps_primary_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    proof = _real_class_proof(tmp_path, monkeypatch)
-    folder = Path(proof.anchor.receipt_artifact.path).parent
-    receipts = [(path, row) for path in folder.glob("*.parquet") for row in pd.read_parquet(path).to_dict("records")
-        if row["sec_cik"] == proof.sec_cik and row["state"] == "archived"]
-    document_path, document = next((path, row) for path, row in receipts if row["document_type"] == "EX-99.1")
-    index_path = next(path for path, row in receipts if row["phase"] == "index" and row["body_sha256"] == document["index_body_sha256"])
-    anchor = SecArchivedDocument(collection_manifest=proof.anchor.collection_manifest,
-        receipt_artifact=SourcePin.model_validate(pin(document_path)),
-        filing_metadata=proof.anchor.filing_metadata, index_receipt_artifact=SourcePin.model_validate(pin(index_path)),
-        unit_id=document["unit_id"], body_sha256=document["body_sha256"])
-    result = read_retained_sec_document(tmp_path, anchor, proof.sec_cik, {}, {}, primary_only=False, memory_guard=lambda: None)
-    assert result.document_type == "EX-99.1" and result.body_member == document["member"]
-    assert result.accepted_at <= result.index_captured_at <= result.captured_at
-    with pytest.raises(DataReadinessError, match="document binding differs"):
-        read_retained_sec_document(tmp_path, anchor, proof.sec_cik, {}, {}, primary_only=True, memory_guard=lambda: None)

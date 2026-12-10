@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import exchange_calendars as xcals
@@ -155,51 +154,3 @@ def test_train_only_imputation_and_scaling_ignore_scoring_values() -> None:
     assert np.array_equal(model.medians, before)
     assert np.array_equal(model.scaler.mean_, scaler_before)
     assert before.tolist() == [3.0, 0.0]
-
-
-def test_custom_shared_lease_refuses_before_training_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from market_predictor.heavy_jobs import HeavyJobBusyError, heavy_job_lease
-    from market_predictor.research import investment_training as owner
-
-    runtime = tmp_path / "shared-runtime"
-    alternate = tmp_path.with_name(tmp_path.name + "-datasets")
-    alternate.mkdir()
-    monkeypatch.setenv("MARKET_PREDICTOR_RUNTIME_DIR", str(runtime))
-    with heavy_job_lease("other-job", runtime_dir=runtime), pytest.raises(HeavyJobBusyError):
-        owner.train_investment_models(root=tmp_path, request=tmp_path / "does-not-exist.json",
-            request_sha256="0" * 64, output=tmp_path / "data/research/output", data_root=alternate)
-    assert not (alternate / "research/output").exists()
-
-
-def test_actual_fit_clock_cannot_precede_label_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from market_predictor.research import investment_training as owner
-
-    monkeypatch.setattr(owner, "guard", lambda stage: None)
-    metadata = pd.DataFrame({"label_available_at_utc": [pd.Timestamp("2099-01-01T00:00:00Z")]})
-    with pytest.raises(DataReadinessError, match="actual investment fit"):
-        owner._publish_fit(tmp_path, "future", features=pd.DataFrame({"x": [1.0]}), metadata=metadata,
-            columns=("x",), family="regularized_linear_return", parameters={}, train_indices=np.array([0]),
-            score_indices=np.array([], dtype=int), prediction_indices=np.array([], dtype=int), identity={},
-            request_sha256="0" * 64, admitted_at=datetime(2026, 1, 1, tzinfo=UTC))
-    assert not (tmp_path / "future").exists()
-
-
-def test_saved_fit_preserves_actual_clock_and_missing_predictions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from market_predictor.research import investment_training as owner
-
-    monkeypatch.setattr(owner, "guard", lambda stage: None)
-    meta = predictions().iloc[:8].copy()
-    meta["label_available_at_utc"] = pd.Timestamp("2025-01-01T00:00:00Z")
-    meta["economic_maturity_at_utc"] = pd.Timestamp("2024-01-01T00:00:00Z")
-    features = pd.DataFrame({"x": np.arange(8, dtype=float)})
-    record, scored = owner._publish_fit(tmp_path, "unit", features=features, metadata=meta, columns=("x",),
-        family="regularized_linear_return", parameters={"alpha": 1.0, "fit_intercept": True, "solver": "lsqr",
-            "tol": 1e-6, "max_iter": 10000}, train_indices=np.array([0, 1, 2, 3]),
-        score_indices=np.array([4, 5, 6, 7]), prediction_indices=np.array([4, 5, 6]), identity={},
-        request_sha256="0" * 64, admitted_at=datetime(2025, 1, 1, tzinfo=UTC))
-    assert record["persistence_prediction_parity"] is True
-    assert record["serving_eligible"] is False
-    assert scored is not None and scored.predicted_excess_return.isna().sum() == 1
-    assert scored.prediction_generated_at_utc.ge(scored.actual_fitted_at_utc).all()
-    assert scored.actual_fitted_at_utc.gt(pd.to_datetime(scored.decision_session, utc=True)).all()
-    assert (tmp_path / "unit/model.joblib").is_file()

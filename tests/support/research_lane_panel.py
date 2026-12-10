@@ -11,7 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from market_predictor.research_lane.panel import ResearchPanel
+from market_predictor.features.panel import ResearchPanel
 
 POST_END_PRICE = 987654.0
 

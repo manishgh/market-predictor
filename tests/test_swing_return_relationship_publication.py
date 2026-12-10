@@ -24,9 +24,9 @@ from market_predictor.swing.datasets import return_relationship_publication as o
 from market_predictor.swing.datasets.return_relationship_parent import _historical_sources
 from market_predictor.swing.features.panel import swing_model_feature_columns
 from market_predictor.swing.training.return_validation import security_transfer_mask
+from tests.support.swing_fixture_helpers import REPO, _json
 from tests.test_fixed_horizon_readiness import inputs
 from tests.test_swing_return_feature_profiles import _bars
-from tests.test_swing_training_readiness import REPO, _json
 
 
 def _pin(root: Path, path: Path) -> dict[str, str]:
@@ -136,9 +136,12 @@ def publication_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request
     readiness_policy: dict[str, Any] = dict(schema_version="market_predictor.swing_training_readiness",
         scope="initial_fit_fixed_horizon_diagnostics", maximum_system_used_percent=90.0)
     for field, name in (("strategy_contract", "edge_rebuild_strategy_contract.toml"),
-            ("research_contract", "swing_research.toml"), ("temporal_contract", "edge_rebuild_temporal_manifest.toml")):
+            ("research_contract", "swing_research.toml")):
         shutil.copyfile(REPO / "configs" / name, config_dir / name)
         readiness_policy[field] = _pin(root, config_dir / name)
+    temporal_stub = config_dir / "temporal_manifest.toml"
+    temporal_stub.write_text('schema = "synthetic.temporal_manifest"\n', encoding="utf-8")
+    readiness_policy["temporal_contract"] = _pin(root, temporal_stub)
     shutil.copyfile(REPO / "configs/swing_corrected_outcomes.toml", config_dir / "swing_corrected_outcomes.toml")
     strategy = load_strategy_contract(root / readiness_policy["strategy_contract"]["path"])
     all_sessions = tuple(day.date() for day in xcals.get_calendar("XNYS").sessions_in_range("2018-05-29", "2024-05-28"))

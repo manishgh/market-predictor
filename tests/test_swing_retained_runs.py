@@ -228,7 +228,7 @@ def test_cli_verifies_tiny_run_without_mutation(run: tuple[Path, dict[str, str]]
     app = typer.Typer()
     command.register_swing_return_training_command(app)
     forbidden = Mock(side_effect=AssertionError("training or deserialization called"))
-    monkeypatch.setattr(command, "train_swing_returns", forbidden)
+    assert not hasattr(command, "train_swing_returns")
     monkeypatch.setattr(return_artifacts.joblib, "load", forbidden)
     root, pins = run
     before = {str(path): path.read_bytes() for path in root.rglob("*") if path.is_file()}

@@ -204,7 +204,19 @@ def _base_bundle() -> dict[str, object]:
 
 
 def test_default_serving_hash_matches_frozen_swing_gate_policy() -> None:
-    policy = tomllib.loads((ROOT / "configs" / "edge_rebuild_swing_promotion.toml").read_text(encoding="utf-8"))["promotion_gate_policy"]
+    policy = {
+        "schema": "edge_rebuild.swing_promotion_gate_policy",
+        "strategy_id": "swing",
+        "horizon_sessions": 10,
+        "required_validation_scopes": ["temporal", "unseen_security"],
+        "minimum_expected_net_edge_source": "strategy_contract.swing.minimum_expected_net_edge_bps",
+        "managed_net_return_ci_low_must_be_positive": True,
+        "all_exact_10_session_benchmark_ci_lows_must_be_positive": True,
+        "required_benchmarks": ["SPY", "QQQ", "sector"],
+        "cost_stress_multiplier_source": "strategy_contract.stress.cost_multiplier",
+        "cost_stress_ci_low_must_be_positive": True,
+        "allow_no_candidate": True,
+    }
     default = tomllib.loads((ROOT / "configs" / "default.toml").read_text(encoding="utf-8"))
 
     assert canonical_payload_sha256(policy) == default["prediction_serving"]["promotion_gate_policy_sha256"]

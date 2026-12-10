@@ -22,8 +22,8 @@ from market_predictor.swing.contracts.return_relationship_publication import (
 )
 from market_predictor.swing.contracts.return_training import ReturnTrainingPolicy
 from market_predictor.swing.datasets import return_relationship_verification as owner
-from tests.test_swing_training_readiness import REPO, _json
-from tests.test_swing_training_readiness import publication as publication
+from tests.support.swing_fixture_helpers import REPO, _json
+from tests.support.swing_fixture_helpers import publication as publication
 
 
 @pytest.fixture

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date, datetime
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import typer
@@ -23,12 +21,7 @@ from market_predictor.catalysts.issuer_events.attribution_history import (
 )
 from market_predictor.config import get_settings
 from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError, serialized_heavy_job
-from market_predictor.research.swing_accounting_control import run_swing_accounting_control_audit
-from market_predictor.research.swing_cohort import run_swing_research_cohort_audit
-from market_predictor.research.swing_holding_identity_preflight import run_swing_holding_identity_preflight
-from market_predictor.research.swing_transfer_replay import run_swing_transfer_replay
 from market_predictor.sentiment import FinbertScorer
-from market_predictor.sources.alpaca import AlpacaBarsPage, AlpacaSource
 from market_predictor.swing.catalyst_lineage import build_catalyst_lineage
 from market_predictor.swing.datasets.holding_observation_inventory import run_holding_observation_inventory
 from market_predictor.swing.datasets.initial_fit_raw_share_plan import run_initial_fit_raw_share_plan
@@ -40,33 +33,6 @@ from market_predictor.swing.sentiment_history import score_alpaca_news_history
 
 
 def register_swing_research_commands(app: typer.Typer, console: Console) -> None:
-    @app.command("publish-observed-return-features")
-    def publish_observed_return_features_command(
-        request_path: Path = typer.Option(..., "--request", help="Typed observed-input registration JSON."),
-        output_directory: Path = typer.Option(..., help="New immutable feature generation directory."),
-        root: Path = typer.Option(Path(".")),
-        maximum_source_bytes: int = typer.Option(536_870_912, min=1),
-        maximum_source_rows: int = typer.Option(2_000_000, min=1),
-        maximum_snapshot_rows: int = typer.Option(2_000, min=1),
-    ) -> None:
-        """Construct frozen-model inputs from registered observed authorities; never fit models."""
-        from market_predictor.core.json_integrity import parse_strict_json_object
-        from market_predictor.research.observed_return_publication import publish_observed_return_features
-        from market_predictor.swing.features.observed_return_publication import ObservedReturnPublicationRequest
-
-        if request_path.stat().st_size > 1024**2:
-            raise typer.BadParameter("Observed-input registration exceeds the one-MiB metadata budget.")
-        request = ObservedReturnPublicationRequest.model_validate(
-            parse_strict_json_object(request_path.read_bytes(), label="observed return publication request"))
-        try:
-            report = publish_observed_return_features(root=root, request=request, output_directory=output_directory,
-                maximum_source_bytes=maximum_source_bytes, maximum_source_rows=maximum_source_rows,
-                maximum_snapshot_rows=maximum_snapshot_rows)
-        except HeavyJobBusyError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-        typer.echo(json.dumps({key: report[key] for key in ("status", "manifest_sha256")}, sort_keys=True))
-
     @app.command("plan-swing-initial-fit-raw-prices")
     def plan_swing_initial_fit_raw_prices_command(
         root: Path = typer.Option(Path(".")),
@@ -102,103 +68,6 @@ def register_swing_research_commands(app: typer.Typer, console: Console) -> None
             "materialization_eligible", "accounting_eligible", "audit_sha256",
         )}, sort_keys=True))
         if report["status"] == "diagnostic_complete_with_source_errors":
-            raise typer.Exit(code=2)
-
-    @app.command("audit-swing-holding-identity")
-    def audit_swing_holding_identity_command(
-        root: Path = typer.Option(Path(".")),
-        config: Path = typer.Option(Path("configs/swing_holding_identity_preflight.toml")),
-        output: Path = typer.Option(..., help="Immutable membership-only holding-window report."),
-    ) -> None:
-        """Check ten-session holding ownership without inspecting returns or features."""
-        try:
-            report = run_swing_holding_identity_preflight(root, config, output)
-        except HeavyJobBusyError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-        typer.echo(json.dumps({key: report[key] for key in ("status", "all_history", "initial_fit")}, sort_keys=True))
-        if report["status"] == "uncovered_holding_identity":
-            raise typer.Exit(code=2)
-
-    @app.command("audit-swing-research-cohort")
-    def audit_swing_research_cohort_command(
-        root: Path = typer.Option(Path(".")),
-        config: Path = typer.Option(Path("configs/swing_research_cohort.toml")),
-        output: Path = typer.Option(..., help="New immutable whole-security cohort audit JSON."),
-    ) -> None:
-        """Freeze research exclusions and sector/year coverage without reading returns."""
-        try:
-            report = run_swing_research_cohort_audit(
-                root=root, config_path=config, output_path=output,
-            )
-        except HeavyJobBusyError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-        typer.echo(json.dumps(report["summary"], sort_keys=True, allow_nan=False))
-        if report["summary"]["status"] == "blocked_exclusion_cap":
-            raise typer.Exit(code=2)
-
-    @app.command("replay-swing-transfer-history")
-    def replay_swing_transfer_history_command(
-        root: Path = typer.Option(Path(".")),
-        config: Path = typer.Option(Path("configs/swing_transfer_replay.toml")),
-        output_directory: Path = typer.Option(..., help="Immutable historical source replay directory."),
-        offline: bool = typer.Option(False, help="Verify retained responses without provider access."),
-    ) -> None:
-        """Compare date-anchored SIP observations; never authorize identity or accounting."""
-        source: AlpacaSource | None = None
-
-        def fetch(unit: dict[str, Any], token: str | None) -> AlpacaBarsPage:
-            nonlocal source
-            if source is None:
-                source = AlpacaSource(get_settings())
-            params = unit["parameters"]
-            return source.fetch_bars_page(
-                (unit["ticker"],), datetime.fromisoformat(params["start"]), datetime.fromisoformat(params["end"]),
-                timeframe=params["timeframe"], page_token=token, asof=date.fromisoformat(params["asof"]),
-                limit=params["limit"], retries=1,
-            )
-
-        try:
-            report = run_swing_transfer_replay(
-                root=root, config_path=config if config.is_absolute() else root / config,
-                output_directory=output_directory if output_directory.is_absolute() else root / output_directory,
-                fetch=None if offline else fetch,
-            )
-        except HeavyJobBusyError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-        finally:
-            if source is not None:
-                source.client.session.close()
-        typer.echo(json.dumps({key: report[key] for key in (
-            "acquisition_status", "requested_units", "acquired_units", "exact_match_units",
-            "identity_admission", "accounting_eligible", "retained_observations_replaced",
-        )}, sort_keys=True, allow_nan=False))
-        if report["acquisition_status"] != "complete" or report["exact_match_units"] != report["requested_units"]:
-            raise typer.Exit(code=2)
-
-    @app.command("audit-swing-accounting-control")
-    def audit_swing_accounting_control_command(
-        root: Path = typer.Option(Path(".")),
-        policy: Path = typer.Option(Path("configs/swing_accounting_audit.toml")),
-        output_directory: Path = typer.Option(..., help="New immutable accounting audit directory."),
-    ) -> None:
-        """Replay the initial-fit momentum control without fitting or opening test outcomes."""
-        try:
-            report = run_swing_accounting_control_audit(
-                root=root,
-                policy_path=root / policy if not policy.is_absolute() else policy,
-                output_directory=root / output_directory if not output_directory.is_absolute() else output_directory,
-            )
-        except HeavyJobBusyError as exc:
-            typer.echo(str(exc), err=True)
-            raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-        typer.echo(json.dumps({
-            "status": report["status"],
-            "output_directory": str(output_directory),
-        }, sort_keys=True, allow_nan=False))
-        if report["status"] == "blocked":
             raise typer.Exit(code=2)
 
     @app.command("audit-swing-research-evidence")

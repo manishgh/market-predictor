@@ -27,21 +27,6 @@ from market_predictor.collection.prospective_broker_actions import (
 from market_predictor.collection.prospective_sip_session import collect_prospective_sip_session
 from market_predictor.config import get_settings
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.swing_history_acquisition import (
-    publish_swing_history_acquisition_plan,
-)
-from market_predictor.edge_rebuild.swing_materialization import (
-    materialize_swing_feature_panel,
-)
-from market_predictor.edge_rebuild.swing_ordering import audit_swing_ordering
-from market_predictor.edge_rebuild.swing_training import (
-    load_swing_training_config,
-    train_swing_edge_candidate,
-)
-from market_predictor.edge_rebuild.temporal_manifest import (
-    load_temporal_manifest_config,
-    publish_temporal_manifest,
-)
 from market_predictor.governance.issuer_event_precision.admission_authority import (
     finalize_issuer_event_precision_audit,
 )
@@ -49,14 +34,12 @@ from market_predictor.governance.issuer_event_precision.sample_authority import 
     publish_issuer_event_precision_sample,
 )
 from market_predictor.heavy_jobs import serialized_heavy_job
-from market_predictor.modeling.strategy_contract import load_strategy_contract
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.gdelt import (
     GdeltDocumentRequest,
     validate_gdelt_document_request,
 )
 from market_predictor.sources.sec import SecRequestGovernor, SecSource
-from market_predictor.swing.contracts.research_cohort import load_swing_research_cohort
 from market_predictor.swing.datasets.issuer_event_family_cohort import (
     publish_swing_issuer_family_cohort,
 )
@@ -673,245 +656,6 @@ def register_edge_rebuild_commands(app: typer.Typer, console: Any) -> None:
             }
         )
 
-    @app.command("plan-edge-rebuild-swing-history")
-    @serialized_heavy_job("plan-edge-rebuild-swing-history")
-    def plan_edge_rebuild_swing_history(
-        temporal_manifest_dir: Path = typer.Option(
-            ...,
-            help="Verified temporal gap authority directory.",
-        ),
-        membership_authority_dir: Path = typer.Option(
-            ...,
-            help="Verified 2018-2026 PIT membership authority directory.",
-        ),
-        raw_archive_dir: Path = typer.Option(
-            ...,
-            help="Raw S&P archive bound by the membership authority.",
-        ),
-        event_authority_dir: Path = typer.Option(
-            ...,
-            help="S&P event authority bound by the membership authority.",
-        ),
-        transition_authority_dir: Path = typer.Option(
-            ...,
-            help="S&P transition authority bound by the membership authority.",
-        ),
-        reviewed_transitions: Path = typer.Option(
-            ...,
-            help="Reviewed transition ledger bound by the authority.",
-        ),
-        anchor: Path = typer.Option(
-            ...,
-            help="Cutoff constituent anchor bound by the authority.",
-        ),
-        current_daily_collection_dir: Path = typer.Option(
-            ...,
-            help="Existing verified daily-bar collection directory.",
-        ),
-        out_dir: Path = typer.Option(
-            ...,
-            help="New immutable acquisition-plan directory.",
-        ),
-        security_exclusions: Path | None = typer.Option(
-            None,
-            help="Optional whole-security exclusion ledger used by the authority.",
-        ),
-        repository_root: Path = typer.Option(
-            Path("."),
-            help="Repository boundary for every input and output.",
-        ),
-    ) -> None:
-        """Plan missing swing history from the fully verified PIT authority."""
-
-        result = publish_swing_history_acquisition_plan(
-            repository_root=repository_root,
-            temporal_manifest_directory=temporal_manifest_dir,
-            membership_authority_directory=membership_authority_dir,
-            raw_archive_directory=raw_archive_dir,
-            event_authority_directory=event_authority_dir,
-            transition_authority_directory=transition_authority_dir,
-            reviewed_transitions_path=reviewed_transitions,
-            anchor_path=anchor,
-            current_daily_collection_directory=current_daily_collection_dir,
-            output_directory=out_dir,
-            security_exclusions_path=security_exclusions,
-        )
-        membership = result["membership"]
-        console.print(
-            {
-                "status": result["status"],
-                "missing_session_ranges": result["missing_session_ranges"],
-                "membership": {
-                    key: membership[key]
-                    for key in (
-                        "current_membership_start",
-                        "authority_cutoff",
-                        "required_start",
-                        "required_end",
-                        "security_count",
-                        "excluded_security_count",
-                        "universe_sha256",
-                    )
-                },
-                "daily_bars": result["daily_bars"],
-            }
-        )
-
-    @app.command("freeze-edge-rebuild-temporal-manifest")
-    @serialized_heavy_job("freeze-edge-rebuild-temporal-manifest")
-    def freeze_edge_rebuild_temporal_manifest(
-        panel_dir: Path = typer.Option(
-            ...,
-            help="Published swing panel used only for provenance and session coverage.",
-        ),
-        out_dir: Path = typer.Option(..., help="New immutable manifest directory."),
-        policy: Path = typer.Option(Path("configs/edge_rebuild_temporal_manifest.toml")),
-        contract: Path = typer.Option(Path("configs/edge_rebuild_strategy_contract.toml")),
-    ) -> None:
-        """Freeze train, validation, embargo, holdout, and locked-test scopes."""
-
-        result = publish_temporal_manifest(
-            panel_directory=panel_dir,
-            policy_path=policy,
-            strategy_contract=load_strategy_contract(contract),
-            output_directory=out_dir,
-            config=load_temporal_manifest_config(policy),
-        )
-        console.print(
-            {
-                "status": result["status"],
-                "target": result["target"],
-                "locked_test": result["locked_test"],
-                "coverage": result["coverage"],
-            }
-        )
-
-    @app.command("audit-edge-rebuild-swing-ordering")
-    @serialized_heavy_job("audit-edge-rebuild-swing-ordering")
-    def audit_edge_rebuild_swing_ordering(
-        panel_dir: Path = typer.Option(...),
-        out_dir: Path = typer.Option(...),
-        policy: Path = typer.Option(
-            Path("configs/edge_rebuild_swing_ordering.toml"),
-        ),
-    ) -> None:
-        """Test deterministic technical ordering before fitting a model."""
-
-        result = audit_swing_ordering(
-            panel_dir=panel_dir,
-            config_path=policy,
-            output_dir=out_dir,
-        )
-        console.print(
-            {
-                key: result[key]
-                for key in (
-                    "status",
-                    "sessions",
-                    "mean_session_spread_bps",
-                    "positive_session_share",
-                    "newey_west_t_stat",
-                    "gates",
-                )
-            }
-        )
-
-    @app.command("materialize-edge-rebuild-swing-panel")
-    @serialized_heavy_job("materialize-edge-rebuild-swing-panel")
-    def materialize_edge_rebuild_swing_panel(
-        pre_plan_dir: Path = typer.Option(
-            ...,
-            help="Verified exact pre-2019 acquisition-plan authority.",
-        ),
-        pre_collection_dir: Path = typer.Option(
-            ...,
-            help="Verified exact 2018-05-29 through 2019-07-08 collection.",
-        ),
-        post_collection_dir: Path = typer.Option(
-            ...,
-            help="Verified 2019-07-09 through 2026-07-08 collection.",
-        ),
-        membership_authority_dir: Path = typer.Option(
-            ...,
-            help="Verified 2018-2026 point-in-time membership authority.",
-        ),
-        raw_archive_dir: Path = typer.Option(
-            ...,
-            help="Raw S&P archive bound by the membership authority.",
-        ),
-        event_authority_dir: Path = typer.Option(
-            ...,
-            help="S&P event authority bound by the membership authority.",
-        ),
-        transition_authority_dir: Path = typer.Option(
-            ...,
-            help="S&P transition authority bound by the membership authority.",
-        ),
-        reviewed_transitions: Path = typer.Option(
-            ...,
-            help="Reviewed transition ledger bound by the authority.",
-        ),
-        anchor: Path = typer.Option(
-            ...,
-            help="Cutoff constituent anchor bound by the authority.",
-        ),
-        out_dir: Path = typer.Option(
-            ...,
-            help="New or matching resumable materialization directory.",
-        ),
-        contract: Path = typer.Option(
-            Path("configs/edge_rebuild_strategy_contract.toml"),
-        ),
-        securities_per_shard: int = typer.Option(32, min=1),
-        max_stage_one_shards: int | None = typer.Option(
-            None,
-            min=1,
-            help="Optional resumable operational limit; stage two waits.",
-        ),
-        security_exclusions: Path | None = typer.Option(
-            None,
-            help="Optional exclusions already bound by the membership authority.",
-        ),
-        research_cohort: Path | None = typer.Option(
-            None,
-            help="Whole-security research cohort audit; source paths resolve from the working directory.",
-        ),
-    ) -> None:
-        """Publish the complete 2018-2026 causal swing ranking panel."""
-
-        result = materialize_swing_feature_panel(
-            pre_plan_directory=pre_plan_dir,
-            pre_collection_directory=pre_collection_dir,
-            post_collection_directory=post_collection_dir,
-            membership_directory=membership_authority_dir,
-            raw_archive_directory=raw_archive_dir,
-            event_directory=event_authority_dir,
-            transition_directory=transition_authority_dir,
-            reviewed_transitions_path=reviewed_transitions,
-            anchor_path=anchor,
-            contract=load_strategy_contract(contract),
-            output_dir=out_dir,
-            security_exclusions_path=security_exclusions,
-            research_cohort=(load_swing_research_cohort(research_cohort, source_root=Path.cwd())
-                             if research_cohort is not None else None),
-            securities_per_shard=securities_per_shard,
-            maximum_stage_one_shards_this_run=max_stage_one_shards,
-        )
-        console.print(
-            {
-                key: result[key]
-                for key in (
-                    "status",
-                    "completed_stage_one_shards",
-                    "total_stage_one_shards",
-                    "rows",
-                    "securities",
-                    "sessions",
-                )
-                if key in result
-            }
-        )
-
     @app.command("publish-verified-universe")
     @serialized_heavy_job("publish-verified-universe")
     def publish_verified_universe_command(
@@ -1007,42 +751,5 @@ def register_edge_rebuild_commands(app: typer.Typer, console: Any) -> None:
                 "status": result["status"],
                 "selection_status": result["selection_status"],
                 "training_eligible": result["training_eligible"],
-            }
-        )
-
-
-
-
-
-
-
-
-
-
-
-    @app.command("train-edge-rebuild-swing-candidate")
-    @serialized_heavy_job("train-edge-rebuild-swing-candidate")
-    def train_edge_rebuild_swing_candidate(
-        panel_dir: Path = typer.Option(...),
-        out_dir: Path = typer.Option(...),
-        policy: Path = typer.Option(Path("configs/edge_rebuild_swing_training.toml")),
-        contract: Path = typer.Option(Path("configs/edge_rebuild_strategy_contract.toml")),
-        temporal_policy: Path = typer.Option(Path("configs/edge_rebuild_temporal_manifest.toml")),
-    ) -> None:
-        """Train and evaluate a non-promoted ten-session swing candidate."""
-
-        result = train_swing_edge_candidate(
-            panel_authority_directory=panel_dir,
-            output_directory=out_dir,
-            strategy_contract=load_strategy_contract(contract),
-            config=load_swing_training_config(policy),
-            temporal_policy_path=temporal_policy,
-        )
-        console.print(
-            {
-                "status": result.evaluation["status"],
-                "selected_candidate_id": result.selected_candidate_id,
-                "final_test": result.evaluation.get("final_test"),
-                "out_dir": str(result.output_directory),
             }
         )

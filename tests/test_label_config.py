@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import unittest
 
-from market_predictor.intraday.contracts import IntradayDatasetConfig
 from market_predictor.swing.contracts import SwingDatasetConfig
 
 
@@ -15,10 +14,7 @@ class LabelConfigHashTest(unittest.TestCase):
             SwingDatasetConfig().label_config_sha256(),
             SwingDatasetConfig(round_trip_cost_bps=20.0).label_config_sha256(),
         )
-        self.assertNotEqual(
-            IntradayDatasetConfig().label_config_sha256(),
-            IntradayDatasetConfig(target_atr=2.0).label_config_sha256(),
-        )
+
 
 if __name__ == "__main__":
     unittest.main()

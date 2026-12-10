@@ -85,26 +85,6 @@ def test_research_contract_rejects_duplicate_toml_fields(tmp_path: Path) -> None
         load_swing_research_contract(path)
 
 
-def test_retained_trainer_refuses_exposed_interval_before_loading_data(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from market_predictor.edge_rebuild import swing_training
-
-    def forbidden_load(*args: object, **kwargs: object) -> None:
-        pytest.fail("training must reject known exposed test dates before loading any panel")
-
-    monkeypatch.setattr(swing_training, "load_swing_panel_binding", forbidden_load)
-    monkeypatch.setattr(swing_training, "_guard", lambda *args, **kwargs: None)
-    with pytest.raises(DataReadinessError, match="already exposed"):
-        swing_training.train_swing_edge_candidate(
-            tmp_path / "not-read", tmp_path / "not-written",
-            strategy_contract=load_strategy_contract(ROOT / "configs/edge_rebuild_strategy_contract.toml"),
-            config=swing_training.load_swing_training_config(ROOT / "configs/edge_rebuild_swing_training.toml"),
-            temporal_policy_path=ROOT / "configs/edge_rebuild_temporal_manifest.toml",
-        )
-    assert not (tmp_path / "not-written").exists()
-
-
 def test_statistical_procedure_is_frozen_before_results() -> None:
     contract = load_swing_research_contract(ROOT / "configs/swing_research.toml")
     assert contract.familywise_lower_tail_probability == pytest.approx(0.05 / 12)

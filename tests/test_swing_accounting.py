@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -10,13 +11,19 @@ import pandas as pd
 import pytest
 
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.training.swing_types import SwingTrainingConfig
 from market_predictor.modeling.strategy_contract import load_strategy_contract
 from market_predictor.swing.contracts.research import load_swing_research_contract
 from market_predictor.swing.evaluation import accounting
 from market_predictor.swing.features.panel import MANAGED_PATH_NET_RETURN_COLUMNS, MANAGED_PATH_SESSION_ORDINAL_COLUMNS
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class _LedgerConfig:
+    horizon_sessions: int = 10
+    expected_round_trip_cost_bps: float = 20.0
+    maximum_trades_per_decision: int = 25
 
 
 @pytest.fixture
@@ -54,7 +61,7 @@ def inputs(monkeypatch: pytest.MonkeyPatch) -> tuple[pd.DataFrame, pd.DataFrame,
 
 def _evaluate(selected: pd.DataFrame, bars: pd.DataFrame, decisions: tuple[str, ...]) -> dict[str, Any]:
     return accounting.evaluate_funded_swing_accounting(
-        selected, bars, config=SwingTrainingConfig(),
+        selected, bars, config=_LedgerConfig(),
         strategy_contract=load_strategy_contract(ROOT / "configs/edge_rebuild_strategy_contract.toml"),
         research_contract=load_swing_research_contract(ROOT / "configs/swing_research.toml"),
         session_calendar=decisions,

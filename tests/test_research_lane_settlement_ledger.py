@@ -6,13 +6,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from market_predictor.modeling.portfolio.contracts import ContinuousWindows
 from market_predictor.modeling.portfolio.settlement_ledger import (
     DocumentarySettlement,
     apply_documentary_settlements_to_windows,
     build_alpaca_cash_merger_settlements,
     load_verified_settlement_ledger,
 )
-from market_predictor.research_lane.benchmark_tilt import ContinuousWindows
 
 VALID_SHA = "a" * 64
 

@@ -13,7 +13,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("script,helper", [
-    ("run_forward_research_scoring.ps1", "Invoke-WithMemoryGuardRetry"),
     ("run_swing_data_collection.ps1", "Invoke-WithCollectionRetry"),
 ])
 @pytest.mark.parametrize("mode,expected_calls,expected_exit,delay", [

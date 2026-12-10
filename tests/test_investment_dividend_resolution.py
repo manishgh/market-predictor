@@ -9,8 +9,8 @@ import pytest
 
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import json_sha256
+from market_predictor.evidence.publication import NON_ACTIONABLE_RESEARCH_FLAGS
 from market_predictor.investment import dividend_resolution as resolution
-from market_predictor.research import investment_features
 from market_predictor.swing.contracts.holding_materialization import SourcePin
 from tests.test_investment_dividend_currencies import correction_fixture, fixture, write_json
 
@@ -35,7 +35,6 @@ def setup_resolution(tmp_path, monkeypatch, *, bridge=False, record_updates=None
         "sources": {"structured": item["tax"]["source"], "gross_context": item["tax"]["gross_context"]}}
     monkeypatch.setattr(resolution, "verify_ictax_archive", lambda **kwargs: {"source_files": {}, "records": [unit]})
     monkeypatch.setattr(resolution, "guard", lambda *args: None)
-    monkeypatch.setattr(investment_features, "guard", lambda *args: None)
 
     @contextmanager
     def lease(*args, **kwargs):
@@ -68,7 +67,7 @@ def test_exact_and_issuer_bridge_preserve_sources_and_prior_bytes(tmp_path, monk
     assert output[0] == json.loads((tmp_path / "seed.json").read_text())["corroborations"][0]
     assert output[1]["original_record_sha256"] == json_sha256(original)
     assert output[1]["method"] == ("issuer_rate_tax_currency_bridge" if bridge else "exact_tax_event")
-    assert all(report[key] is False for key in investment_features.FLAGS)
+    assert all(report[key] is False for key in NON_ACTIONABLE_RESEARCH_FLAGS)
 
 
 def test_original_hash_poison_is_fatal_before_publication(tmp_path, monkeypatch):

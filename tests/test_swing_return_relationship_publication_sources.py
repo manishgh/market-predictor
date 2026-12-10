@@ -19,10 +19,10 @@ from market_predictor.swing.datasets.adjusted_history_bindings import AdjustedHi
 from market_predictor.swing.datasets.adjusted_history_source import AdjustedHistorySource
 from market_predictor.swing.datasets.predictor_abstention_derivation import ReviewedPredictorFailure
 from market_predictor.swing.datasets.return_relationship_rows import PHYSICAL_COLUMNS, read_stock
+from tests.support.swing_fixture_helpers import _json
 from tests.test_swing_return_feature_profiles import Inputs, _build
 from tests.test_swing_return_feature_profiles import contract as contract
 from tests.test_swing_return_feature_profiles import inputs as inputs
-from tests.test_swing_training_readiness import _json
 
 
 def _physical(inputs: Inputs, ticker: str) -> pd.DataFrame:

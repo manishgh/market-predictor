@@ -1,6 +1,6 @@
 # Market Predictor — Code Design & Architecture Map
 
-> **Purpose:** This document explains **which code does what, why it exists, who calls it, and how layers depend on one another** across `src/market_predictor/` (`652` Python files, `198,087` lines after Waves 1–3, free-data collectors `1f31300`, and Wave 4A safe-purge on `2026-12-10`). It also serves as a living **Duplication, Monolith, and Dead-Code Register** so every wave keeps the repository converged on one canonical path (`AGENTS.md §2`).
+> **Purpose:** This document explains **which code does what, why it exists, who calls it, and how layers depend on one another** across `src/market_predictor/` (`510` Python files, `136,104` lines after Waves 1–4B full legacy retirement on `2026-12-10`). It also serves as a living **Duplication, Monolith, and Dead-Code Register** so every wave keeps the repository converged on one canonical path (`AGENTS.md §2`).
 
 ---
 
@@ -29,12 +29,6 @@ flowchart LR
     MOD["modeling/ (purged_cv, estimators, bundles, portfolio)"]
     COH["cohorts/ (training & pre-entry shadow)"]
     SWG["swing/ & investment/"]
-  end
-
-  subgraph Legacy["Active Dec 14 Paper/Capture & Frozen Legacy"]
-    RL["research_lane/ (32 files: Dec 14 paper tooling)"]
-    CML["catalyst_model_lab/ (20 files: D2 capture & audit)"]
-    RES["research/ (Frozen Oct–Nov 2026 Astra replay)"]
   end
 
   subgraph Serve["Strict Governance & V1 HTTP Surfaces"]
@@ -70,11 +64,11 @@ Moving tested domain libraries out of `research_lane/`, `research/`, and `cataly
    - Package, module, and class names describe their exact domain job — no milestone prefixes (`w4_`, `d2_`, `step8_`), version suffixes (`v2`, `v3`), or vague grab-bags.
 2. **`<= 400` Lines Per File Default:**
    - Every new or refactored module targets **`<= 400` lines** unless a single cohesive contract genuinely requires more.
-- **Progress after Waves 1–4A:** All **`107` new/split canonical Python files** created across Waves 1–3 (plus `21` new free-data source/collector/feature files in `1f31300`) remain **`<= 400` lines**. Repo-wide files `> 400` lines fell from **`152` -> `130`**, files `> 1,000` lines fell from **`44` -> `35`**, `research_lane/` shrank from **`35,501` -> `17,230` lines** (`32` files remaining for Dec 14 paper/capture tasks), and `catalyst_model_lab/` shrank from **`17,417` -> `12,844` lines** (`20` files remaining; `-4,573` lines removed from `src/`).
+- **Progress after Wave 4B (Full Legacy Purge):** All **`107+` new/split canonical Python files** remain `<= 400` lines, and **all 5 legacy packages (`research_lane/`, `catalyst_model_lab/`, `research/`, `edge_rebuild/`, `intraday/`) + `4` dead root files + `6` legacy command modules + `6` retired `.ps1` scripts have been deleted** (`-104,542` lines removed across the repository; `src/` reduced to `510` files / `136,104` lines; `0` legacy imports enforced by `tests/test_package_dependency_boundaries.py`).
 
 ---
 
-## 2. Top-Level Package Directory (`src/market_predictor/`, Post-Wave-4A)
+## 2. Top-Level Package Directory (`src/market_predictor/`, Post-Wave-4B)
 
 | Package | Files | Lines | What It Does & Why It Exists | Lifecycle Status |
 |---|---:|---:|---|---|
@@ -91,30 +85,24 @@ Moving tested domain libraries out of `research_lane/`, `research/`, and `cataly
 | `research_api/` | 7 | 1,621 | Explicit V1 research HTTP routes (`/v1/research/*`), always `research_only = true` and `actionable = false`. Imports **zero** `research_lane`, **zero** `xgboost`, and **zero** `sklearn` at startup. | `canonical` *(decoupled in Waves 1–3)* |
 | `serving/` | 13 | 4,773 | Fail-closed promoted-release prediction service (`/v1/predictions`), live swing feature builder, snapshot store, investment replay. Enforced isolated from `research_api/` and `cohorts/`. | `canonical` |
 | `governance/` | 27 | 8,614 | Post-prediction outcome maturation, rolling performance monitoring, drift checks, and issuer-event/content qualification audits. | `canonical` |
-| `commands/` | 29 | 5,758 | Thin Typer CLI registration adapters backing the split `prod`, `collect`, and `research` CLIs (`5` dead commands purged in Wave 4A). | `canonical` |
+| `commands/` | 23 | 4,050 | Thin Typer CLI registration adapters backing the split `prod`, `collect`, and `research` CLIs (`6` legacy command modules & `28` legacy subcommands removed in Wave 4B). | `canonical` |
 | `swing/` | 137 | 34,664 | Canonical daily swing contracts, datasets, features, labels, selection, evaluation, and training pipelines. | `canonical` |
 | `investment/` | 25 | 6,548 | Separate `63d`/`252d` long-term investment cohort targets, SEC fundamentals, dividend currency resolution, and evaluation. | `canonical` *(research imports removed in Wave 1)* |
-| `research_lane/` | 32 | 17,230 | Active Dec 14 paper-experiment tooling (`forward_record`, `forward_evaluate`, `shortlist_*`, `paper_entry_audit`, `live_cohort`) and retained backfills. (`16` unused/facade scripts purged in Wave 4A.) | `overlap_to_unify` *(Wave 4B cutover after Dec 14)* |
-| `catalyst_model_lab/` | 20 | 12,844 | Active scheduled D2 pre-close roster & OPRA capture tasks (`preclose_*_task.py`, `prospective_collector.py`, `archive_audit.py`, `historical_cohort.py`). (`11` offline scripts deleted & `fixtures.py` relocated to `tests/support/catalyst_lab_fixtures.py` in Wave 4A.) | `overlap_to_unify` *(keep scheduled tasks until migrated)* |
-| `research/` | 60 | 19,751 | Frozen Oct–Nov 2026 Astra swing & investment replay workflows (`124` `_implementation()` source-path hash pins). Zero production packages depend on it. | `legacy_retire` *(frozen historical quarantine)* |
-| `edge_rebuild/` | 19 | 9,545 | Residual ER1–ER3 swing materialization and daily combination modules. | `legacy_retire` |
-| `intraday/` | 3 | 373 | Retired day-trading package retaining only pinned `contracts/` schemas referenced by historical evidence. | `legacy_retire` |
-| *(root loose `.py` files)* | 47 | 10,993 | Entrypoints (`api.py`, `production_cli.py`, `collection_cli.py`, `research_cli.py`, `config.py`, `heavy_jobs.py`, `sentiment.py`) plus older ungrouped release/promotion helpers. | `canonical` / cleanup candidate |
+| *(root loose `.py` files)* | 43 | 9,900 | Entrypoints (`api.py`, `production_cli.py`, `collection_cli.py`, `research_cli.py`, `config.py`, `heavy_jobs.py`, `sentiment.py`) plus active release/promotion/governance helpers (`4` dead root files deleted in Wave 4B). | `canonical` |
 
 ---
 
-## 3. Consolidation Status (Waves 1–4A Complete; Wave 4B Queued After Dec 14)
+## 3. Consolidation Status (Waves 1–4B Complete — Zero Legacy Packages Remaining)
 
-| Shared Concern / Defect | Pre-Wave-1 State | Post-Wave-4A Status |
+| Shared Concern / Defect | Pre-Wave-1 State | Post-Wave-4B Status |
 |---|---|---|
 | **XNYS Calendar & Circular Import** | `catalyst_model_lab <-> research_lane` cycle; duplicate clocks | **RESOLVED (Wave 1):** Single `core/calendar.py`; zero cycle. |
 | **Evidence Hashing, Atomic I/O & Publication** | `investment/` & `sources/ictax.py` imported `research.investment_features` | **RESOLVED (Wave 1):** Unified `evidence/{hashing,io,publication,contracts,trial_log}.py`; `ictax` migrated to `collection/ictax/`. |
-| **`xgboost`/`sklearn` in `api.py` Startup** | `test_cli_surfaces.py` failed (`xgboost` pulled via `research_api`) | **RESOLVED (Waves 1–3):** Fresh import of `api.py` + `production_cli.py` loads `0` `xgboost`, `0` `sklearn`, `0` `research_lane`. |
+| **`xgboost`/`sklearn` in `api.py` Startup** | `test_cli_surfaces.py` failed (`xgboost` pulled via `research_api`) | **RESOLVED (Waves 1–3):** Fresh import of `api.py` + `production_cli.py` loads `0` `xgboost`, `0` `sklearn`, `0` legacy modules. |
 | **Model Retention Inventory Drift** | `test_model_artifact_retention.py` failed (`KeyError: 'models'`) | **RESOLVED (Wave 1):** Synced with `configs/research_model_catalog.toml` `[[profiles]]`. |
 | **Cohort-Agnostic Exclusions, Universe & Catalysts** | Scattered across `research_lane` & `catalyst_model_lab` (`>1,100L` files) | **RESOLVED (Wave 2):** `core/run_config.py`, `universe/{exclusions,operating_stocks,sectors,dated_marks}`, `catalysts/{issuer_events/news_classifier,sec_filings/content_features}`, `features/` (`46` files, 100% `<= 400L`). |
-| **`train_three_cohorts.py` (3,969L) & `three_cohort_shadow.py` (1,603L)** | Unmaintainable monoliths + broken `__main__.Stage2ResidualEstimator` pickle | **RESOLVED (Wave 3):** Split into `modeling/{purged_cv,estimators,bundles,portfolio}` + `cohorts/{training,shadow}` (`55` files, 100% `<= 400L`) and refitted `three_cohort_v1` (`manifest.json` SHA-256 `9b5c10714dc39ecabdcaf2e141c3741238ba7e9d07de1ab9383afd20668b044c`) with 16-digit bit-for-bit metric parity and zero `__main__` pickle paths. |
-| **Unused Offline Scripts, Thin Facades & Dead CLI Commands (Wave 4A)** | `16` superseded `research_lane/` facades/scripts, `11` offline `catalyst_model_lab/` harnesses, test `fixtures.py` in `src/`, and `5` dead CLI commands | **DONE (Wave 4A):** Deleted `16` `research_lane/` files (`1,332L`) + `11` `catalyst_model_lab/` files (`3,774L`), relocated `fixtures.py` (`799L`) -> `tests/support/catalyst_lab_fixtures.py`, removed `5` dead CLI commands, deleted `6` obsolete test/support files (`1,111L`), and synced all active docs. Scheduled `.ps1` entrypoints (`32` `research_lane/` + `20` `catalyst_model_lab/` files) untouched. |
-| **Active Scheduled Task Cutover (Wave 4B)** | Dec 14 paper experiment (`forward_record`/`evaluate`, `shortlist_*`) & D2 pre-close capture tasks | **QUEUED FOR WAVE 4B (Post-Dec 14):** Migrate scheduled tasks onto `cohorts/shadow/`, `universe/`, and `governance/` once the Dec 14 rolling paper experiment completes. |
+| **`train_three_cohorts.py` (3,969L) & `three_cohort_shadow.py` (1,603L)** | Unmaintainable monoliths + broken `__main__.Stage2ResidualEstimator` pickle | **RESOLVED (Wave 3 + Dec 10 Retrain):** Split into `modeling/{purged_cv,estimators,bundles,portfolio}` + `cohorts/{training,shadow}` (100% `<= 400L`); refitted `three_cohort_v1` (`manifest.json` SHA-256 `fe32f6eca646157ca31f3fb7a72dd483fd7548a27a687e2f53ead25cf284c8bc`) with `Macro 2-of-3` + `FINRA DTC > 10d` guards. |
+| **Full Legacy Package & Dead Code Retirement (Wave 4A + 4B)** | `research_lane/`, `catalyst_model_lab/`, `research/`, `edge_rebuild/`, `intraday/`, legacy `.ps1` scripts & obsolete tests | **DONE (Wave 4B, Dec 10):** Closed `sector-five-20261127` paper basket (`data/reports/sector_five_20261127_final_exit_20261210.json`), disabled legacy scheduled tasks, and deleted all 5 legacy packages (`134` `.py` files), `4` dead root files, `6` legacy command modules, `6` legacy `.ps1` scripts, and `126` legacy test files (`-104k` lines). `data/raw/`, `data/canonical/`, `data/reports/`, and `three_cohort_v1` preserved 100% untouched. |
 
 ---
 

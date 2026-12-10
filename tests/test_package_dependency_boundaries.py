@@ -21,10 +21,17 @@ PRODUCTION_PACKAGES = (
     "cohorts",
     "swing",
     "investment",
-    "intraday",
     "governance",
     "serving",
 )
+RETIRED_LEGACY_PACKAGES = (
+    "research_lane",
+    "catalyst_model_lab",
+    "research",
+    "edge_rebuild",
+    "intraday",
+)
+RETIRED_LEGACY_MODULE_PREFIXES = tuple(f"market_predictor.{name}" for name in RETIRED_LEGACY_PACKAGES)
 FORBIDDEN_DEPENDENCIES = ("market_predictor.research", "market_predictor.commands")
 MODELING_FORBIDDEN_DEPENDENCIES = (
     "market_predictor.swing",
@@ -347,7 +354,6 @@ def test_modeling_package_is_horizon_neutral() -> None:
     ("package_name", "forbidden_dependencies"),
     (
         ("governance", GOVERNANCE_FORBIDDEN_DEPENDENCIES),
-        ("intraday", INTRADAY_FORBIDDEN_DEPENDENCIES),
         ("serving", SERVING_FORBIDDEN_DEPENDENCIES),
         ("swing", SWING_FORBIDDEN_DEPENDENCIES),
         ("investment", INVESTMENT_FORBIDDEN_DEPENDENCIES),
@@ -632,6 +638,30 @@ def test_retired_day_trading_helpers_and_research_have_no_source_files() -> None
     assert not list((PACKAGE_ROOT / "research" / "intraday_cross_sectional").glob("*.py"))
 
 
+def test_retired_legacy_packages_have_no_files_or_imports() -> None:
+    remaining_files: list[str] = []
+    for package_name in RETIRED_LEGACY_PACKAGES:
+        package_dir = PACKAGE_ROOT / package_name
+        if package_dir.exists():
+            remaining_files.extend(str(path.relative_to(REPOSITORY_ROOT)) for path in sorted(package_dir.rglob("*.py")))
+        module_file = PACKAGE_ROOT / f"{package_name}.py"
+        if module_file.exists():
+            remaining_files.append(str(module_file.relative_to(REPOSITORY_ROOT)))
+
+    violations: list[str] = []
+    for root in (PACKAGE_ROOT, TEST_ROOT, SCRIPT_ROOT):
+        if not root.exists():
+            continue
+        for path in root.rglob("*.py"):
+            for node, imported_name in _module_imports(path):
+                if _matches_any_dependency(imported_name, RETIRED_LEGACY_MODULE_PREFIXES):
+                    relative_path = path.relative_to(REPOSITORY_ROOT)
+                    violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not remaining_files, "Retired legacy package files still exist:\n" + "\n".join(remaining_files)
+    assert not violations, "Retired legacy package imports remain:\n" + "\n".join(sorted(violations))
+
+
 @pytest.mark.parametrize(
     "statement",
     (
@@ -754,16 +784,12 @@ def test_removed_issuer_family_authority_import_guard_recognizes_every_import_fo
 
 def test_swing_and_intraday_packages_do_not_import_each_other() -> None:
     violations: list[str] = []
-    boundaries = (
-        (PACKAGE_ROOT / "swing", ("market_predictor.intraday",)),
-        (PACKAGE_ROOT / "intraday", ("market_predictor.swing",)),
-    )
-    for package, forbidden_dependencies in boundaries:
-        for path in package.rglob("*.py"):
-            for node, imported_name in _module_imports(path):
-                if _matches_any_dependency(imported_name, forbidden_dependencies):
-                    relative_path = path.relative_to(REPOSITORY_ROOT)
-                    violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+    assert not (PACKAGE_ROOT / "intraday").exists()
+    for path in (PACKAGE_ROOT / "swing").rglob("*.py"):
+        for node, imported_name in _module_imports(path):
+            if _matches_any_dependency(imported_name, ("market_predictor.intraday",)):
+                relative_path = path.relative_to(REPOSITORY_ROOT)
+                violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
 
     assert not violations, "Cross-horizon dependency violations:\n" + "\n".join(sorted(violations))
 

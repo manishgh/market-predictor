@@ -77,18 +77,14 @@ class ArchitectureBoundaryTests(unittest.TestCase):
             "build-swing-dataset",
             "build-swing-strategy-labels",
             "build-swing-specialist-datasets",
+            "materialize-edge-rebuild-swing-panel",
+            "train-edge-rebuild-swing-candidate",
             "train-swing-model",
             "train-swing-specialists",
             "promote-swing-model",
             "rank-sector-themes",
         }
         self.assertTrue(retired_swing_commands.isdisjoint(research_commands))
-        self.assertTrue(
-            {
-                "materialize-edge-rebuild-swing-panel",
-                "train-edge-rebuild-swing-candidate",
-            }.issubset(research_commands)
-        )
         self.assertTrue(
             {
                 "build-intraday-dataset",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -13,7 +15,6 @@ from market_predictor.features.fundamentals import (
     evaluate_positive_precursor_boost,
     summarize_precursor_categories,
 )
-from market_predictor.research_lane.fundamentals import FundamentalResult
 
 
 def test_fundamental_signal_preserves_explicit_none_and_flags_hygiene_violations() -> None:
@@ -60,26 +61,14 @@ def test_compute_fundamental_quality_matrices_is_strictly_cross_sectional_causal
         "net_share_issuance": np.array([[0.12, 0.01, -0.02], [0.12, 0.01, -0.02], [0.0, 0.02, 0.01], [0.01, 0.0, 0.0]]),
     }
     elig = np.ones(shape, dtype=bool)
-    res_clean = FundamentalResult(
-        values=base_vals,
-        reasons={},
-        split_blanked=np.zeros(shape, dtype=bool),
-        share_tag=np.zeros(shape, dtype=np.int8),
-        reaction_source_event=np.full(shape, -1, dtype=np.int64),
-    )
+    res_clean = SimpleNamespace(values=base_vals)
     out_clean = compute_fundamental_quality_matrices(res_clean, elig)
 
     # Future poison check: overwrite row 3 dramatically; rows 0..2 must remain bit-identical
     poisoned_vals = {k: v.copy() for k, v in base_vals.items()}
     for arr in poisoned_vals.values():
         arr[3, :] = [999.0, -999.0, 500.0]
-    res_poison = FundamentalResult(
-        values=poisoned_vals,
-        reasons={},
-        split_blanked=np.zeros(shape, dtype=bool),
-        share_tag=np.zeros(shape, dtype=np.int8),
-        reaction_source_event=np.full(shape, -1, dtype=np.int64),
-    )
+    res_poison = SimpleNamespace(values=poisoned_vals)
     out_poison = compute_fundamental_quality_matrices(res_poison, elig)
 
     np.testing.assert_array_equal(out_clean.fundamental_growth_rank[:3], out_poison.fundamental_growth_rank[:3])

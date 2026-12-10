@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from types import SimpleNamespace
 
@@ -9,7 +10,6 @@ import pandas as pd
 import pytest
 
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.training.swing_types import SwingTrainingConfig
 from market_predictor.modeling.resampling import moving_block_mean_interval
 from market_predictor.swing.evaluation.ledger import (
     build_funded_swing_ledger,
@@ -20,6 +20,13 @@ from market_predictor.swing.features.panel import (
     MANAGED_PATH_SESSION_ORDINAL_COLUMNS,
 )
 from market_predictor.swing.labels.barrier_and_rank import BarrierSpec, apply_triple_barrier
+
+
+@dataclass(frozen=True)
+class SwingTrainingConfig:
+    horizon_sessions: int = 10
+    expected_round_trip_cost_bps: float = 20.0
+    maximum_trades_per_decision: int = 25
 
 
 def _fixture(

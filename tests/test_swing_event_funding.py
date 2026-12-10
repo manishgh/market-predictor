@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
@@ -9,7 +10,6 @@ import pytest
 
 from market_predictor.canonical.store import file_sha256
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.training.swing_types import SwingTrainingConfig
 from market_predictor.modeling.strategy_contract import load_strategy_contract
 from market_predictor.swing.contracts.holding_accounting import (
     CashAvailabilityEvent,
@@ -32,6 +32,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RESEARCH = load_swing_research_contract(ROOT / "configs/swing_research.toml")
 CALENDAR = xcals.get_calendar("XNYS")
 DAYS = tuple(CALENDAR.sessions_in_range("2024-01-02", "2024-03-01"))
+
+
+@dataclass(frozen=True)
+class SwingTrainingConfig:
+    horizon_sessions: int = 10
+    expected_round_trip_cost_bps: float = 20.0
+    maximum_trades_per_decision: int = 25
 
 
 def _simulation():

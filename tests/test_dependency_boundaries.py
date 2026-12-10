@@ -203,6 +203,10 @@ class DependencyBoundaryTests(unittest.TestCase):
             "xgboost",
             "yfinance",
             "market_predictor.catalyst_model_lab",
+            "market_predictor.edge_rebuild",
+            "market_predictor.intraday",
+            "market_predictor.research",
+            "market_predictor.research_lane",
             "market_predictor.collection_cli",
             "market_predictor.research_cli",
         }

@@ -35,7 +35,6 @@ from market_predictor.modeling.bundles import (
     write_three_cohort_bundle,
 )
 from market_predictor.modeling.estimators import ZeroFitBaselineEstimator
-from market_predictor.research_lane.paper_entry_audit import execution_parity_summary
 
 # ---------------------------------------------------------------------------
 # Helpers for synthetic valid 3-cohort bundles
@@ -445,15 +444,9 @@ def test_fillability_guard_blocks_nov30_like_partial_fill_and_matches_parity_def
     assert report.total_fillable_usd == pytest.approx(6_293.0)
     assert report.expected_deployment_ratio == pytest.approx(0.6293, abs=1e-6)
 
-    # Verify exact parity alignment with paper_entry_audit.execution_parity_summary.
-    parity = execution_parity_summary(
-        [{"symbol": o.ticker, "filled_usd": o.safe_fillable_usd} for o in report.orders],
-        total_budget=report.total_target_usd,
-        min_deployed_share=0.90,
-        max_weight_distortion_pp=2.0,
-    )
-    assert report.expected_deployment_ratio == pytest.approx(parity["deployed_share"])
-    assert report.max_weight_distortion_pp == pytest.approx(parity["max_weight_distortion_pp"])
+    # Verify exact deployment ratio and weight distortion arithmetic:
+    # 3 full fills ($2,000 / $6,293 = 31.7813%, +11.7813 pp) and 2 thin fills ($146.50 / $6,293 = 2.3280%, -17.6720 pp).
+    assert report.max_weight_distortion_pp == pytest.approx(abs(146.50 / 6_293.0 - 0.20) * 100.0, abs=1e-6)
     assert report.orders[0].weight_distortion_pp == pytest.approx(11.781344, abs=1e-3)
     assert any("below the required 90.00%" in r for r in report.blocking_reasons)
     assert any("weight distortion" in r for r in report.blocking_reasons)

@@ -17,8 +17,8 @@ from market_predictor.swing.contracts.research_cohort import SwingResearchCohort
 from market_predictor.swing.datasets.initial_fit_raw_share_plan import run_initial_fit_raw_share_plan
 from market_predictor.swing.datasets.symbol_corrected_sources import _segment
 from market_predictor.universe.symbol_correction_policy import load_symbol_correction_policy
+from tests.support.swing_fixture_helpers import inventory as inventory
 from tests.test_initial_fit_raw_share_plan import plan_fixture as plan_fixture
-from tests.test_swing_holding_identity_preflight import inventory as inventory
 from tests.test_swing_research_cohort import _cohort_inputs
 from tests.test_swing_symbol_corrected_sources import _bars
 

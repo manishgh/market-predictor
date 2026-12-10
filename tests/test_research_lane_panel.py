@@ -1,4 +1,4 @@
-"""Unit tests on synthetic files: sealed-period loading, identity mapping and the command surface."""
+"""Unit tests on synthetic files: sealed-period loading and identity mapping."""
 from __future__ import annotations
 
 import json
@@ -8,14 +8,12 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 import pytest
-from typer.testing import CliRunner
 
 from market_predictor.features.panel import (
     SealedPeriodError,
     check_development_end,
     load_research_panel,
 )
-from market_predictor.research_cli import app as research_app
 from tests.support.research_lane_panel import POST_END_PRICE, bar_table, write_panel_files
 
 END = date(2024, 5, 28)
@@ -92,12 +90,3 @@ def test_bar_file_breaking_the_price_contract_is_refused(tmp_path: Path) -> None
     _add_artifact(root, "ZZZ", "OTHER", layout["days"])
     with pytest.raises(ValueError, match="not alpaca SIP"):
         load_research_panel(root, development_end=END)
-
-
-def test_command_refuses_sealed_development_end_before_any_load(tmp_path: Path) -> None:
-    result = CliRunner().invoke(
-        research_app,
-        ["collect-research-lane-free-sp500", "--root", str(tmp_path), "--development-end", "2024-06-03"],
-    )
-    assert result.exit_code == 2
-    assert "sealed period" in result.output + (result.stderr if result.stderr_bytes is not None else "")

@@ -7,12 +7,6 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
-from market_predictor.intraday.contracts import (
-    downside_target_column,
-    excess_return_column,
-    net_return_column,
-    opportunity_target_column,
-)
 from market_predictor.swing.contracts import (
     swing_excess_column,
     swing_net_return_column,
@@ -48,36 +42,6 @@ def swing_label_material_columns(horizon: int) -> tuple[str, ...]:
         f"future_mae_{horizon}d",
         swing_target_column(horizon),
         "target_excess_rank",
-    )
-
-
-def intraday_label_material_columns(horizon: int) -> tuple[str, ...]:
-    return (
-        "entry_time_utc",
-        "exit_time_utc",
-        "label_available_at_utc",
-        "label_window_end_utc",
-        "entry_price",
-        "target_price",
-        "stop_price",
-        "path_outcome",
-        "path_outcome_bar",
-        "label_window_expected",
-        "label_path_exact",
-        "label_eligible",
-        opportunity_target_column(horizon),
-        downside_target_column(horizon),
-        f"path_timeout_{horizon}m",
-        f"path_realized_return_gross_{horizon}m",
-        net_return_column(horizon),
-        f"path_mfe_{horizon}m",
-        f"path_mae_{horizon}m",
-        f"path_spy_return_{horizon}m",
-        f"path_qqq_return_{horizon}m",
-        f"path_sector_return_{horizon}m",
-        excess_return_column(horizon, "SPY"),
-        excess_return_column(horizon, "QQQ"),
-        excess_return_column(horizon, "SECTOR"),
     )
 
 

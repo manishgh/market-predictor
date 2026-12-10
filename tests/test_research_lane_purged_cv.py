@@ -19,7 +19,7 @@ from market_predictor.modeling.purged_cv import (
     generate_issuer_group_splits,
     generate_purged_time_block_splits,
 )
-from market_predictor.research_lane.scoreboard import daily_rank_correlation, newey_west
+from market_predictor.modeling.purged_cv.rank_metrics import _spearman_1d, newey_west
 
 
 def _trading_days(start: date, count: int) -> list[str]:
@@ -599,13 +599,12 @@ def test_evaluate_cv_predictions_tie_breaking_and_spearman_parity_with_scoreboar
     assert sl.equal_weight_peers_return.mean == pytest.approx(float(np.mean(forward_returns)))
     assert sl.rank_lift.mean == pytest.approx(0.30 - float(np.mean(forward_returns)))
 
-    # Verify Spearman matches scoreboard.daily_rank_correlation with ties
-    sb_ic = daily_rank_correlation(
-        np.asarray([predictions], dtype=np.float64),
-        np.asarray([forward_returns], dtype=np.float64),
-        np.ones((1, 5), dtype=np.bool_),
-    )[0]
-    assert sl.rank_ic.mean == pytest.approx(float(sb_ic))
+    # Verify Spearman matches exact rank correlation with ties
+    expected_ic = _spearman_1d(
+        np.asarray(predictions, dtype=np.float64),
+        np.asarray(forward_returns, dtype=np.float64),
+    )
+    assert sl.rank_ic.mean == pytest.approx(float(expected_ic))
 
 
 def test_check_cv_acceptance_gates_pass_and_fail_plain_english() -> None:

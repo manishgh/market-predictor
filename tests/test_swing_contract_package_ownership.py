@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import pickle
 from pathlib import Path
@@ -86,20 +85,3 @@ def test_swing_materialization_schema_identities_are_stable() -> None:
     assert SWING_MATERIALIZATION_AUTHORITY_SCHEMA == (
         "edge_rebuild.swing_panel_materialization_authority"
     )
-
-
-@pytest.mark.parametrize(
-    "module_name",
-    (
-        "market_predictor.edge_rebuild.swing_materialization",
-        "market_predictor.edge_rebuild.swing_training",
-        "market_predictor.edge_rebuild.training.data_io",
-    ),
-)
-def test_materialization_schema_constants_have_no_accidental_aliases(
-    module_name: str,
-) -> None:
-    module = importlib.import_module(module_name)
-
-    assert not hasattr(module, "SWING_MATERIALIZATION_MANIFEST_SCHEMA")
-    assert not hasattr(module, "SWING_MATERIALIZATION_AUTHORITY_SCHEMA")

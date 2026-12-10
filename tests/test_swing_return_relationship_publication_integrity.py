@@ -17,7 +17,7 @@ from market_predictor.swing.datasets import return_relationship_integrity as int
 from market_predictor.swing.datasets.return_relationship_parent import _historical_sources
 from market_predictor.swing.datasets.return_relationship_rows import ADDITIONS, assert_parent_parity
 from market_predictor.swing.datasets.return_relationship_storage import stage_baseline
-from tests.test_swing_training_readiness import _json
+from tests.support.swing_fixture_helpers import _json
 
 
 def _historical(root: Path, name: str, *, declared: bool = True) -> tuple[dict[str, str], Any]:

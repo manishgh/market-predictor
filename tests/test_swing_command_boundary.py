@@ -84,7 +84,7 @@ def test_shared_subdaily_evidence_and_swing_training_remain() -> None:
     } <= command_names(collection_app)
     assert {
         "extract-sp500-official-events",
-        "train-swing-returns",
-        "audit-swing-training-readiness",
+        "audit-saved-swing-outcomes",
+        "verify-retained-swing-run",
         "replay-swing-research-predictors",
     } <= command_names(research_app)

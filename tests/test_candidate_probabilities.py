@@ -6,7 +6,6 @@ import pandas as pd
 import pytest
 
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.edge_rebuild.training.lgbm_models import _predict_probability
 from market_predictor.governance.promotion.bundle_contracts import validate_promoted_bundle
 from market_predictor.modeling.candidate_probabilities import candidate_calibrated_probabilities
 from market_predictor.modeling.feature_reference import feature_reference_names_sha256, feature_reference_profile_sha256
@@ -83,10 +82,8 @@ def test_training_and_serving_keep_identical_raw_score_calibration_and_feature_o
     expected = 1 / (1 + np.exp(-estimator.scores))
     matrix = frame.loc[:, list(columns)].to_numpy(dtype="float32")
     direct = candidate_calibrated_probabilities(estimator, calibrator, matrix)
-    training = _predict_probability(fitted, frame, columns)
     serving = _engine(fitted, model_name=model_name).predict(frame)[model_name]
     np.testing.assert_array_equal(direct, expected)
-    np.testing.assert_array_equal(training, expected)
     np.testing.assert_array_equal(serving, expected)
     np.testing.assert_array_equal(estimator.seen, matrix)
     np.testing.assert_array_equal(calibrator.seen, estimator.scores.reshape(-1, 1))

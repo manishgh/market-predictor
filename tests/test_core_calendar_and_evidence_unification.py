@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from market_predictor.catalyst_model_lab import calendar_clock
 from market_predictor.core.calendar import (
     XnysSessionClock,
     is_xnys_session,
@@ -29,19 +28,19 @@ from market_predictor.evidence.publication import (
     read_pinned_json_object,
 )
 from market_predictor.modeling.bundles import compute_feature_contract_sha256
-from market_predictor.research_lane import prospective_contracts
 from market_predictor.swing.contracts.holding_accounting import HoldingContract
 from market_predictor.swing.contracts.holding_materialization import SourcePin as SwingSourcePin
 
 
 def test_xnys_calendar_single_source_of_truth_and_early_close() -> None:
-    assert prospective_contracts.SessionClock is XnysSessionClock
-    assert calendar_clock.resolve_overnight_window is resolve_overnight_window
     assert not is_xnys_session(date(2026, 11, 26))
     clk = resolve_xnys_session_clock(date(2026, 11, 27))
+    assert isinstance(clk, XnysSessionClock)
     assert clk.is_early_close is True
     assert clk.session_close_utc == datetime(2026, 11, 27, 18, 0, tzinfo=UTC)
     assert clk.next_tradable_session == date(2026, 11, 30)
+    window = resolve_overnight_window(date(2026, 11, 27))
+    assert window.option_window_start_utc < window.option_window_end_utc
 
     settled = latest_settled_xnys_session(datetime(2026, 11, 27, 18, 25, tzinfo=UTC))
     assert settled.as_of_date == date(2026, 11, 27)

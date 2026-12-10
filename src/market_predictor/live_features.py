@@ -7,11 +7,6 @@ import pandas as pd
 
 from market_predictor.canonical.audits import CanonicalAuditCheck, CanonicalAuditReport
 from market_predictor.canonical.cutoffs import SWING_NIGHTLY_CUTOFF
-from market_predictor.intraday.contracts import (
-    CATALYST_AUDIT_FEATURES,
-    INTRADAY_FEATURE_SCHEMA_VERSION,
-    INTRADAY_MODEL_FEATURES,
-)
 from market_predictor.swing.contracts import (
     CATALYST_FEATURES,
     SWING_FEATURE_SCHEMA_VERSION,
@@ -19,15 +14,13 @@ from market_predictor.swing.contracts import (
     swing_features_for_profile,
 )
 
-LiveMode = Literal["swing", "intraday"]
+LiveMode = Literal["swing"]
 
 LIVE_ARTIFACT_TYPES: dict[LiveMode, str] = {
     "swing": "swing_inference_features",
-    "intraday": "intraday_inference_features",
 }
 LIVE_SCHEMA_VERSIONS: dict[LiveMode, str] = {
     "swing": SWING_FEATURE_SCHEMA_VERSION,
-    "intraday": INTRADAY_FEATURE_SCHEMA_VERSION,
 }
 _FORBIDDEN_PREFIXES = (
     "concurrent_label_",
@@ -56,7 +49,6 @@ def select_and_audit_live_features(
     required_price_feed: str,
     required_adjustment: str,
     minimum_bar_count: int,
-    minimum_one_minute_bar_count: int | None = None,
     minimum_cross_section: int,
     source_coverage_max_age_minutes: int,
     required_global_sources: Sequence[str],
@@ -65,20 +57,10 @@ def select_and_audit_live_features(
     """Select one complete latest decision group and audit it for live scoring."""
 
     swing_profile = feature_profile or "catalyst_full"
-    model_features = (
-        swing_features_for_profile(swing_profile)
-        if mode == "swing"
-        else INTRADAY_MODEL_FEATURES
-    )
-    catalyst_features = (
-        CATALYST_FEATURES
-        if mode == "swing" and swing_profile == "catalyst_full"
-        else CATALYST_AUDIT_FEATURES
-        if mode == "intraday"
-        else ()
-    )
-    schema_column = "swing_feature_schema_version" if mode == "swing" else "intraday_feature_schema_version"
-    bar_count_column = "daily_bar_count" if mode == "swing" else "five_minute_bar_count"
+    model_features = swing_features_for_profile(swing_profile)
+    catalyst_features = CATALYST_FEATURES if swing_profile == "catalyst_full" else ()
+    schema_column = "swing_feature_schema_version"
+    bar_count_column = "daily_bar_count"
     required = {
         "ticker",
         "decision_group_id",
@@ -90,29 +72,13 @@ def select_and_audit_live_features(
         "adjustment",
         bar_count_column,
         schema_column,
+        "session_date_et",
+        "bar_available_at_utc",
+        "prediction_cutoff_policy_id",
+        "feature_profile",
         *model_features,
         *catalyst_features,
     }
-    if mode == "intraday":
-        required.update(
-            {
-                "bar_start_utc",
-                "one_minute_available_at_utc",
-                "one_minute_bar_count",
-                "five_minute_history_exact",
-                "one_minute_history_exact",
-                "catalyst_eligible",
-            }
-        )
-    else:
-        required.update(
-            {
-                "session_date_et",
-                "bar_available_at_utc",
-                "prediction_cutoff_policy_id",
-                "feature_profile",
-            }
-        )
     missing = sorted(required.difference(frame.columns))
     if missing:
         report = CanonicalAuditReport(
@@ -153,46 +119,33 @@ def select_and_audit_live_features(
         selected_cutoff,
         source_coverage_max_age_minutes=source_coverage_max_age_minutes,
         required_global_sources=required_global_sources,
-        require_ticker_sources=mode == "intraday" or swing_profile == "catalyst_full",
+        require_ticker_sources=swing_profile == "catalyst_full",
     )
     identity_failures = int(selected.duplicated(["ticker", "decision_time_utc"]).sum())
     decision_group_failures = max(0, selected["decision_group_id"].nunique() - 1)
     feed_failures = int(selected["price_feed"].astype(str).str.lower().ne(required_price_feed.lower()).sum())
     adjustment_failures = int(selected["adjustment"].astype(str).str.lower().ne(required_adjustment.lower()).sum())
     warm_failures = int(pd.to_numeric(selected[bar_count_column], errors="coerce").lt(minimum_bar_count).sum())
-    if mode == "intraday":
-        one_minute_minimum = minimum_one_minute_bar_count or minimum_bar_count
-        warm_failures += int(pd.to_numeric(selected["one_minute_bar_count"], errors="coerce").lt(one_minute_minimum).sum())
-        warm_failures += int(
-            (~selected["five_minute_history_exact"].fillna(False).astype(bool)).sum()
-            + (~selected["one_minute_history_exact"].fillna(False).astype(bool)).sum()
-        )
     cross_section_failures = int(len(selected) < minimum_cross_section) + int(
         (~selected["cross_section_eligible"].fillna(False).astype(bool)).sum()
     )
-    catalyst_failures = int((~selected["catalyst_eligible"].fillna(False).astype(bool)).sum()) if mode == "intraday" else 0
+    catalyst_failures = 0
     schema_failures = int(selected[schema_column].astype(str).ne(LIVE_SCHEMA_VERSIONS[mode]).sum())
-    profile_failures = (
-        int(
-            selected["feature_profile"]
-            .astype(str)
-            .str.lower()
-            .str.strip()
-            .ne(swing_profile)
-            .sum()
-        )
-        if mode == "swing"
-        else 0
+    profile_failures = int(
+        selected["feature_profile"]
+        .astype(str)
+        .str.lower()
+        .str.strip()
+        .ne(swing_profile)
+        .sum()
     )
     timestamp_failures = int(selected_cutoff.isna().sum() + selected_feature.isna().sum())
-    cutoff_contract_failures = 0
-    if mode == "swing":
-        bar_available = _utc(selected["bar_available_at_utc"])
-        cutoff_contract_failures = int(
-            bar_available.isna().sum()
-            + bar_available.gt(selected_cutoff).sum()
-            + selected["prediction_cutoff_policy_id"].astype(str).ne(SWING_NIGHTLY_CUTOFF.policy_id).sum()
-        )
+    bar_available = _utc(selected["bar_available_at_utc"])
+    cutoff_contract_failures = int(
+        bar_available.isna().sum()
+        + bar_available.gt(selected_cutoff).sum()
+        + selected["prediction_cutoff_policy_id"].astype(str).ne(SWING_NIGHTLY_CUTOFF.policy_id).sum()
+    )
     checks = (
         _check(f"{mode}_live_schema", 0, len(selected), "frozen live feature columns are present"),
         _check(
@@ -231,10 +184,7 @@ def select_and_audit_live_features(
         _check(f"{mode}_live_catalyst", catalyst_failures, len(selected), "required catalyst sources are current"),
         _check(f"{mode}_live_schema_version", schema_failures, len(selected), "feature schema matches the frozen contract"),
     )
-    if mode == "swing":
-        selected["date"] = selected["session_date_et"]
-    else:
-        selected["date"] = selected["bar_start_utc"]
+    selected["date"] = selected["session_date_et"]
     return selected.sort_values("ticker", kind="stable").reset_index(drop=True), CanonicalAuditReport(checks=checks)
 
 
@@ -243,19 +193,10 @@ def live_feature_columns(
     *,
     feature_profile: SwingFeatureProfile | None = None,
 ) -> tuple[str, ...]:
+    del mode
     swing_profile = feature_profile or "catalyst_full"
-    model_features = (
-        swing_features_for_profile(swing_profile)
-        if mode == "swing"
-        else INTRADAY_MODEL_FEATURES
-    )
-    catalyst_features = (
-        CATALYST_FEATURES
-        if mode == "swing" and swing_profile == "catalyst_full"
-        else CATALYST_AUDIT_FEATURES
-        if mode == "intraday"
-        else ()
-    )
+    model_features = swing_features_for_profile(swing_profile)
+    catalyst_features = CATALYST_FEATURES if swing_profile == "catalyst_full" else ()
     return tuple(dict.fromkeys((*model_features, *catalyst_features)))
 
 
