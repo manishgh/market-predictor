@@ -12,6 +12,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from market_predictor.cohorts.shadow.contracts import (
+    LIVE_SCORES_FILENAME,
     SHADOW_LOG_NAME,
     SHADOW_OBSERVATION_MODE,
     SHADOW_SNAPSHOT_SCHEMA,
@@ -44,6 +45,9 @@ def record_three_cohort_shadow_snapshot(
     midcap_macro_shield_mode: MacroStressShieldMode | None = None,
     sp500_defensive_asset: DefensiveAsset | None = None,
     midcap_max_finra_days_to_cover: float | None = None,
+    live_scores_parquet_bytes: bytes | None = None,
+    macro_regime_summary: Mapping[str, Any] | None = None,
+    fillability_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable, SHA-256-verified pre-entry three-cohort shadow snapshot."""
     policy_provenance = _normalize_policy_provenance(
@@ -163,6 +167,16 @@ def record_three_cohort_shadow_snapshot(
                 "candidate_count": len(payload.candidates),
             }
 
+        if live_scores_parquet_bytes is not None:
+            ls_path = staging_dir / LIVE_SCORES_FILENAME
+            ls_tmp = ls_path.with_name(f".{ls_path.name}.{uuid4().hex}.tmp")
+            try:
+                ls_tmp.write_bytes(live_scores_parquet_bytes)
+                os.replace(ls_tmp, ls_path)
+            finally:
+                ls_tmp.unlink(missing_ok=True)
+            files_sha256[LIVE_SCORES_FILENAME] = file_sha256(ls_path)
+
         manifest: dict[str, Any] = {
             "schema": SHADOW_SNAPSHOT_SCHEMA,
             "decision_date": decision_day.isoformat(),
@@ -179,6 +193,10 @@ def record_three_cohort_shadow_snapshot(
         }
         if policy_provenance:
             manifest["policy_provenance"] = policy_provenance
+        if macro_regime_summary is not None:
+            manifest["macro_regime_summary"] = _json_safe(dict(macro_regime_summary))
+        if fillability_guard is not None:
+            manifest["fillability_guard"] = _json_safe(dict(fillability_guard))
         staging_manifest_path = staging_dir / "_manifest.json"
         _write_json_atomic(staging_manifest_path, manifest)
         manifest_sha256 = file_sha256(staging_manifest_path)

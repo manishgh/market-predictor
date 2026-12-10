@@ -21,6 +21,14 @@ DEFAULT_SHADOW_DIR: Final[Path] = Path("data/research/research_lane/three_cohort
 DEFAULT_SHADOW_OUTPUT_DIR: Final[Path] = DEFAULT_SHADOW_DIR
 SHADOW_LOG_NAME: Final[str] = "shadow_log.jsonl"
 SHADOW_OBSERVATION_MODE: Final[str] = "prospective_shadow_only"
+LIVE_SCORES_FILENAME: Final[str] = "live_scores.parquet"
+DEFAULT_MAX_UNFAVORABLE_GAP_PCT: Final[float] = -0.05
+DEFAULT_MAX_CHASE_GAP_PCT: Final[float] = 0.04
+EXECUTION_GUARDRAIL_FIELDS: Final[tuple[str, ...]] = (
+    "ref_close_usd", "atr_14_pct", "max_unfavorable_gap_pct", "max_chase_gap_pct",
+    "macro_2of3_stress", "vix_backwardation", "finra_days_to_cover", "finra_dtc_veto",
+    "overnight_earnings_binary", "upcoming_earnings_date",
+)
 
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _COHORT_FILE_NAMES: Final[tuple[str, ...]] = tuple(f"{cohort}.json" for cohort in THREE_COHORT_NAMES)
@@ -107,9 +115,8 @@ def _resolve_contained_file(root_dir: Path, rel_path: str, *, label: str) -> Pat
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise ValueError(f"{label} must be a non-empty relative path")
     candidate = (root_dir / rel_path).resolve()
-    root_resolved = root_dir.resolve()
     try:
-        candidate.relative_to(root_resolved)
+        candidate.relative_to(root_dir.resolve())
     except ValueError as exc:
         raise ValueError(f"{label} escapes directory {root_dir}: {rel_path!r}") from exc
     if not candidate.is_file():
@@ -124,9 +131,38 @@ def _opt_positive_finite_float(raw: object) -> float | None:
         val = float(cast(Any, raw))
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(val) or val <= 0.0:
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def _parse_opt_float(raw: object, *, field: str) -> float | None:
+    if raw is None:
         return None
-    return val
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"ShadowCandidateRow {field} must be float or None, got {raw!r}")
+    return float(raw)
+
+
+def _parse_opt_bool(raw: object, *, field: str) -> bool | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise ValueError(f"ShadowCandidateRow {field} must be bool or None, got {raw!r}")
+    return raw
+
+
+def _validate_opt_float(
+    val: float | None, *, field: str, min_val: float | None = None, max_val: float | None = None, strict_gt: float | None = None
+) -> None:
+    if val is None:
+        return
+    if isinstance(val, bool) or not math.isfinite(val):
+        raise ValueError(f"{field} must be None or a finite float, got {val!r}")
+    if strict_gt is not None and val <= strict_gt:
+        raise ValueError(f"{field} must be > {strict_gt}, got {val!r}")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"{field} must be >= {min_val}, got {val!r}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{field} must be <= {max_val}, got {val!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,13 +182,20 @@ class ShadowCandidateRow:
     technical_signal: dict[str, Any] | None = None
     catalyst_news_signal: dict[str, Any] | None = None
     combined_signal_action: str | None = None
+    ref_close_usd: float | None = None
+    atr_14_pct: float | None = None
+    max_unfavorable_gap_pct: float | None = None
+    max_chase_gap_pct: float | None = None
+    macro_2of3_stress: bool | None = None
+    vix_backwardation: bool | None = None
+    finra_days_to_cover: float | None = None
+    finra_dtc_veto: bool | None = None
+    overnight_earnings_binary: bool | None = None
+    upcoming_earnings_date: str | None = None
 
     def __post_init__(self) -> None:
         if self.actionable is not False:
-            raise ValueError(
-                f"ShadowCandidateRow for {self.ticker!r} ({self.security_id!r}) must have actionable=False; "
-                "shadow snapshots are observational only and cannot authorize execution."
-            )
+            raise ValueError(f"ShadowCandidateRow for {self.ticker!r} ({self.security_id!r}) must have actionable=False")
         if isinstance(self.rank, bool) or self.rank < 1:
             raise ValueError(f"rank must be an integer >= 1, got {self.rank!r}")
         if not isinstance(self.security_id, str) or not self.security_id.strip():
@@ -167,67 +210,58 @@ class ShadowCandidateRow:
             raise ValueError(f"score must be a finite float, got {self.score!r}")
         if not isinstance(self.binary_biotech, bool):
             raise ValueError(f"binary_biotech must be a bool, got {self.binary_biotech!r}")
-        if self.median_dollar_volume_20d is not None:
-            if (
-                isinstance(self.median_dollar_volume_20d, bool)
-                or not math.isfinite(self.median_dollar_volume_20d)
-                or self.median_dollar_volume_20d <= 0.0
-            ):
-                raise ValueError(
-                    "median_dollar_volume_20d must be None or a positive finite float; "
-                    f"unavailable liquidity must remain None rather than {self.median_dollar_volume_20d!r}"
-                )
+        _validate_opt_float(self.median_dollar_volume_20d, field="median_dollar_volume_20d", strict_gt=0.0)
         if isinstance(self.target_weight, bool) or not math.isfinite(self.target_weight) or not (0.0 <= self.target_weight <= 1.0):
             raise ValueError(f"target_weight must be a finite float in [0.0, 1.0], got {self.target_weight!r}")
         if self.technical_signal is not None and not isinstance(self.technical_signal, dict):
-            raise ValueError(
-                f"technical_signal must be a dict or None, got {type(self.technical_signal).__name__}"
-            )
+            raise ValueError(f"technical_signal must be a dict or None, got {type(self.technical_signal).__name__}")
         if self.catalyst_news_signal is not None and not isinstance(self.catalyst_news_signal, dict):
-            raise ValueError(
-                f"catalyst_news_signal must be a dict or None, got {type(self.catalyst_news_signal).__name__}"
-            )
+            raise ValueError(f"catalyst_news_signal must be a dict or None, got {type(self.catalyst_news_signal).__name__}")
         if self.combined_signal_action is not None and (
             not isinstance(self.combined_signal_action, str) or not self.combined_signal_action.strip()
         ):
-            raise ValueError(
-                f"combined_signal_action must be a non-empty string or None, got {self.combined_signal_action!r}"
-            )
+            raise ValueError(f"combined_signal_action must be a non-empty string or None, got {self.combined_signal_action!r}")
+        _validate_opt_float(self.ref_close_usd, field="ref_close_usd", strict_gt=0.0)
+        _validate_opt_float(self.atr_14_pct, field="atr_14_pct", min_val=0.0)
+        _validate_opt_float(self.max_unfavorable_gap_pct, field="max_unfavorable_gap_pct", min_val=-1.0, max_val=0.0)
+        _validate_opt_float(self.max_chase_gap_pct, field="max_chase_gap_pct", min_val=0.0, max_val=1.0)
+        _validate_opt_float(self.finra_days_to_cover, field="finra_days_to_cover", min_val=0.0)
+        for name, val in (
+            ("macro_2of3_stress", self.macro_2of3_stress),
+            ("vix_backwardation", self.vix_backwardation),
+            ("finra_dtc_veto", self.finra_dtc_veto),
+            ("overnight_earnings_binary", self.overnight_earnings_binary),
+        ):
+            if val is not None and not isinstance(val, bool):
+                raise ValueError(f"{name} must be bool or None, got {val!r}")
+        if self.upcoming_earnings_date is not None:
+            _require_iso_date(self.upcoming_earnings_date, field_name="upcoming_earnings_date")
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "rank": int(self.rank),
-            "security_id": self.security_id,
-            "ticker": self.ticker,
-            "cohort": self.cohort,
-            "sector": self.sector,
-            "score": float(self.score),
+            "rank": int(self.rank), "security_id": self.security_id, "ticker": self.ticker,
+            "cohort": self.cohort, "sector": self.sector, "score": float(self.score),
             "binary_biotech": bool(self.binary_biotech),
-            "median_dollar_volume_20d": (
-                None if self.median_dollar_volume_20d is None else float(self.median_dollar_volume_20d)
-            ),
-            "target_weight": float(self.target_weight),
-            "actionable": False,
+            "median_dollar_volume_20d": None if self.median_dollar_volume_20d is None else float(self.median_dollar_volume_20d),
+            "target_weight": float(self.target_weight), "actionable": False,
             "technical_signal": None if self.technical_signal is None else _json_safe(self.technical_signal),
-            "catalyst_news_signal": (
-                None if self.catalyst_news_signal is None else _json_safe(self.catalyst_news_signal)
-            ),
+            "catalyst_news_signal": None if self.catalyst_news_signal is None else _json_safe(self.catalyst_news_signal),
             "combined_signal_action": self.combined_signal_action,
+            "ref_close_usd": None if self.ref_close_usd is None else float(self.ref_close_usd),
+            "atr_14_pct": None if self.atr_14_pct is None else float(self.atr_14_pct),
+            "max_unfavorable_gap_pct": None if self.max_unfavorable_gap_pct is None else float(self.max_unfavorable_gap_pct),
+            "max_chase_gap_pct": None if self.max_chase_gap_pct is None else float(self.max_chase_gap_pct),
+            "macro_2of3_stress": self.macro_2of3_stress, "vix_backwardation": self.vix_backwardation,
+            "finra_days_to_cover": None if self.finra_days_to_cover is None else float(self.finra_days_to_cover),
+            "finra_dtc_veto": self.finra_dtc_veto, "overnight_earnings_binary": self.overnight_earnings_binary,
+            "upcoming_earnings_date": self.upcoming_earnings_date,
         }
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> ShadowCandidateRow:
         required = {
-            "rank",
-            "security_id",
-            "ticker",
-            "cohort",
-            "sector",
-            "score",
-            "binary_biotech",
-            "median_dollar_volume_20d",
-            "target_weight",
-            "actionable",
+            "rank", "security_id", "ticker", "cohort", "sector", "score",
+            "binary_biotech", "median_dollar_volume_20d", "target_weight", "actionable",
         }
         missing = sorted(required - set(raw.keys()))
         if missing:
@@ -239,60 +273,39 @@ class ShadowCandidateRow:
         raw_rank = raw["rank"]
         if isinstance(raw_rank, bool) or not isinstance(raw_rank, int):
             raise ValueError(f"ShadowCandidateRow rank must be int, got {raw_rank!r}")
-        raw_score = raw["score"]
-        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-            raise ValueError(f"ShadowCandidateRow score must be float, got {raw_score!r}")
-        raw_weight = raw["target_weight"]
-        if isinstance(raw_weight, bool) or not isinstance(raw_weight, (int, float)):
-            raise ValueError(f"ShadowCandidateRow target_weight must be float, got {raw_weight!r}")
-        raw_adv = raw["median_dollar_volume_20d"]
-        adv_val: float | None
-        if raw_adv is None:
-            adv_val = None
-        elif isinstance(raw_adv, bool) or not isinstance(raw_adv, (int, float)):
-            raise ValueError(f"ShadowCandidateRow median_dollar_volume_20d must be float or None, got {raw_adv!r}")
-        else:
-            adv_val = float(raw_adv)
-        raw_tech = raw.get("technical_signal")
-        tech_val: dict[str, Any] | None
-        if raw_tech is None:
-            tech_val = None
-        elif isinstance(raw_tech, Mapping):
-            tech_val = dict(raw_tech)
-        else:
+        raw_score = _parse_opt_float(raw["score"], field="score")
+        raw_weight = _parse_opt_float(raw["target_weight"], field="target_weight")
+        if raw_score is None or raw_weight is None:
+            raise ValueError("ShadowCandidateRow score and target_weight must be numeric")
+        raw_tech, raw_cat = raw.get("technical_signal"), raw.get("catalyst_news_signal")
+        raw_comb, raw_ed = raw.get("combined_signal_action"), raw.get("upcoming_earnings_date")
+        if raw_tech is not None and not isinstance(raw_tech, Mapping):
             raise ValueError(f"ShadowCandidateRow technical_signal must be a mapping or None, got {raw_tech!r}")
-        raw_cat = raw.get("catalyst_news_signal")
-        cat_val: dict[str, Any] | None
-        if raw_cat is None:
-            cat_val = None
-        elif isinstance(raw_cat, Mapping):
-            cat_val = dict(raw_cat)
-        else:
+        if raw_cat is not None and not isinstance(raw_cat, Mapping):
             raise ValueError(f"ShadowCandidateRow catalyst_news_signal must be a mapping or None, got {raw_cat!r}")
-        raw_comb = raw.get("combined_signal_action")
-        comb_val: str | None
-        if raw_comb is None:
-            comb_val = None
-        elif isinstance(raw_comb, str) and raw_comb.strip():
-            comb_val = raw_comb.strip()
-        else:
-            raise ValueError(
-                f"ShadowCandidateRow combined_signal_action must be a non-empty string or None, got {raw_comb!r}"
-            )
+        if raw_comb is not None and (not isinstance(raw_comb, str) or not raw_comb.strip()):
+            raise ValueError(f"ShadowCandidateRow combined_signal_action must be a non-empty string or None, got {raw_comb!r}")
+        if raw_ed is not None and not isinstance(raw_ed, str):
+            raise ValueError(f"ShadowCandidateRow upcoming_earnings_date must be str or None, got {raw_ed!r}")
         return cls(
-            rank=raw_rank,
-            security_id=str(raw["security_id"]),
-            ticker=str(raw["ticker"]),
-            cohort=str(raw["cohort"]),
-            sector=str(raw["sector"]),
-            score=float(raw_score),
+            rank=raw_rank, security_id=str(raw["security_id"]), ticker=str(raw["ticker"]),
+            cohort=str(raw["cohort"]), sector=str(raw["sector"]), score=raw_score,
             binary_biotech=raw["binary_biotech"],
-            median_dollar_volume_20d=adv_val,
-            target_weight=float(raw_weight),
-            actionable=raw["actionable"],
-            technical_signal=tech_val,
-            catalyst_news_signal=cat_val,
-            combined_signal_action=comb_val,
+            median_dollar_volume_20d=_parse_opt_float(raw["median_dollar_volume_20d"], field="median_dollar_volume_20d"),
+            target_weight=raw_weight, actionable=raw["actionable"],
+            technical_signal=dict(raw_tech) if raw_tech is not None else None,
+            catalyst_news_signal=dict(raw_cat) if raw_cat is not None else None,
+            combined_signal_action=raw_comb.strip() if raw_comb is not None else None,
+            ref_close_usd=_parse_opt_float(raw.get("ref_close_usd"), field="ref_close_usd"),
+            atr_14_pct=_parse_opt_float(raw.get("atr_14_pct"), field="atr_14_pct"),
+            max_unfavorable_gap_pct=_parse_opt_float(raw.get("max_unfavorable_gap_pct"), field="max_unfavorable_gap_pct"),
+            max_chase_gap_pct=_parse_opt_float(raw.get("max_chase_gap_pct"), field="max_chase_gap_pct"),
+            macro_2of3_stress=_parse_opt_bool(raw.get("macro_2of3_stress"), field="macro_2of3_stress"),
+            vix_backwardation=_parse_opt_bool(raw.get("vix_backwardation"), field="vix_backwardation"),
+            finra_days_to_cover=_parse_opt_float(raw.get("finra_days_to_cover"), field="finra_days_to_cover"),
+            finra_dtc_veto=_parse_opt_bool(raw.get("finra_dtc_veto"), field="finra_dtc_veto"),
+            overnight_earnings_binary=_parse_opt_bool(raw.get("overnight_earnings_binary"), field="overnight_earnings_binary"),
+            upcoming_earnings_date=raw_ed.strip() if raw_ed is not None and raw_ed.strip() else None,
         )
 
 
@@ -318,9 +331,7 @@ class CohortShadowPayload:
         decision_day = _require_iso_date(self.decision_date, field_name="decision_date")
         entry_day = _require_iso_date(self.intended_entry_date, field_name="intended_entry_date")
         if entry_day < decision_day:
-            raise ValueError(
-                f"intended_entry_date ({self.intended_entry_date}) cannot precede decision_date ({self.decision_date})"
-            )
+            raise ValueError(f"intended_entry_date ({self.intended_entry_date}) cannot precede decision_date ({self.decision_date})")
         if isinstance(self.horizon_sessions, bool) or self.horizon_sessions < 1:
             raise ValueError(f"horizon_sessions must be >= 1, got {self.horizon_sessions!r}")
         if not isinstance(self.model_name, str) or not self.model_name.strip():
@@ -335,65 +346,36 @@ class CohortShadowPayload:
         if not isinstance(self.acceptance_passed, bool):
             raise ValueError(f"acceptance_passed must be a bool, got {self.acceptance_passed!r}")
         if self.actionable is not False:
-            raise ValueError(
-                f"CohortShadowPayload for {self.cohort!r} must have actionable=False; "
-                "shadow snapshots are observational only."
-            )
+            raise ValueError(f"CohortShadowPayload for {self.cohort!r} must have actionable=False")
         seen_sids: set[str] = set()
         seen_ranks: set[int] = set()
         for row in self.candidates:
             if not isinstance(row, ShadowCandidateRow):
                 raise ValueError(f"all candidates must be ShadowCandidateRow instances, got {type(row).__name__}")
-            if row.cohort != self.cohort:
-                raise ValueError(
-                    f"candidate {row.ticker!r} ({row.security_id!r}) has cohort={row.cohort!r}, "
-                    f"expected {self.cohort!r}"
-                )
-            if row.actionable is not False:
-                raise ValueError(f"candidate {row.ticker!r} must have actionable=False")
-            if row.security_id in seen_sids:
-                raise ValueError(f"duplicate security_id {row.security_id!r} in cohort {self.cohort!r}")
-            if row.rank in seen_ranks:
-                raise ValueError(f"duplicate rank {row.rank} in cohort {self.cohort!r}")
+            if row.cohort != self.cohort or row.actionable is not False:
+                raise ValueError(f"candidate {row.ticker!r} invalid cohort/actionable for {self.cohort!r}")
+            if row.security_id in seen_sids or row.rank in seen_ranks:
+                raise ValueError(f"duplicate security_id or rank for {row.ticker!r} in cohort {self.cohort!r}")
             seen_sids.add(row.security_id)
             seen_ranks.add(row.rank)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema": SHADOW_SNAPSHOT_SCHEMA,
-            "research_only": True,
-            "observation_mode": SHADOW_OBSERVATION_MODE,
-            "cohort": self.cohort,
-            "decision_date": self.decision_date,
-            "intended_entry_date": self.intended_entry_date,
-            "horizon_sessions": int(self.horizon_sessions),
-            "model_name": self.model_name,
+            "schema": SHADOW_SNAPSHOT_SCHEMA, "research_only": True, "observation_mode": SHADOW_OBSERVATION_MODE,
+            "cohort": self.cohort, "decision_date": self.decision_date, "intended_entry_date": self.intended_entry_date,
+            "horizon_sessions": int(self.horizon_sessions), "model_name": self.model_name,
             "bundle_manifest_sha256": self.bundle_manifest_sha256,
-            "feature_contract_sha256": self.feature_contract_sha256,
-            "model_sha256": self.model_sha256,
-            "acceptance_passed": bool(self.acceptance_passed),
-            "actionable": False,
-            "candidate_count": len(self.candidates),
-            "candidates": [row.to_dict() for row in self.candidates],
+            "feature_contract_sha256": self.feature_contract_sha256, "model_sha256": self.model_sha256,
+            "acceptance_passed": bool(self.acceptance_passed), "actionable": False,
+            "candidate_count": len(self.candidates), "candidates": [row.to_dict() for row in self.candidates],
         }
 
 
 __all__ = [
-    "DEFAULT_SHADOW_DIR",
-    "DEFAULT_SHADOW_OUTPUT_DIR",
-    "FILLABILITY_GUARD_SCHEMA",
-    "SHADOW_LOG_NAME",
-    "SHADOW_OBSERVATION_MODE",
-    "SHADOW_SNAPSHOT_SCHEMA",
-    "CohortShadowPayload",
-    "ShadowCandidateRow",
-    "_COHORT_FILE_NAMES",
-    "_is_sha256_hex",
-    "_json_safe",
-    "_normalize_policy_provenance",
-    "_opt_positive_finite_float",
-    "_require_aware_utc",
-    "_require_iso_date",
-    "_resolve_contained_file",
-    "_write_json_atomic",
+    "DEFAULT_MAX_CHASE_GAP_PCT", "DEFAULT_MAX_UNFAVORABLE_GAP_PCT", "DEFAULT_SHADOW_DIR",
+    "DEFAULT_SHADOW_OUTPUT_DIR", "EXECUTION_GUARDRAIL_FIELDS", "FILLABILITY_GUARD_SCHEMA",
+    "LIVE_SCORES_FILENAME", "SHADOW_LOG_NAME", "SHADOW_OBSERVATION_MODE", "SHADOW_SNAPSHOT_SCHEMA",
+    "CohortShadowPayload", "ShadowCandidateRow", "_COHORT_FILE_NAMES", "_is_sha256_hex", "_json_safe",
+    "_normalize_policy_provenance", "_opt_positive_finite_float", "_require_aware_utc",
+    "_require_iso_date", "_resolve_contained_file", "_write_json_atomic",
 ]

@@ -38,6 +38,10 @@ from market_predictor.modeling.bundles import (
     THREE_COHORT_NAMES,
     verify_three_cohort_bundle,
 )
+from market_predictor.research_api.live_shadow_service import (
+    enrich_latest_shadow_candidate,
+    maybe_monitor_from_live_shadow,
+)
 from market_predictor.research_api.service import (
     ResearchFeatureUnavailableError,
     ResearchModelUnavailableError,
@@ -688,14 +692,13 @@ class ThreeCohortResearchService:
                     clean_rec[str(k)] = fv if math.isfinite(fv) else None
                 else:
                     clean_rec[str(k)] = v
-            clean_rec["actionable"] = False
-            rows.append(clean_rec)
+            rows.append(enrich_latest_shadow_candidate(clean_rec))
 
         rows = rows[:top_k]
         for idx, item in enumerate(rows, start=1):
             item["rank"] = idx
 
-        return {
+        response_payload: dict[str, Any] = {
             "cohort": cohort,
             "decision_date": str(manifest["decision_date"]),
             "intended_entry_date": str(manifest["intended_entry_date"]),
@@ -708,6 +711,11 @@ class ThreeCohortResearchService:
             "snapshot_manifest_sha256": str(verified["snapshot_manifest_sha256"]),
             "ranked_candidates": rows,
         }
+        if "macro_regime_summary" in verified:
+            response_payload["macro_regime_summary"] = verified["macro_regime_summary"]
+        if "policy_provenance" in verified:
+            response_payload["policy_provenance"] = verified["policy_provenance"]
+        return response_payload
 
     def monitor(
         self,
@@ -721,6 +729,17 @@ class ThreeCohortResearchService:
         """Evaluate held positions (currently_held=True, hold>=65%) and watchlist (buy>=85%) with fundamentals."""
         if cohort not in THREE_COHORT_NAMES:
             raise KeyError(f"Unknown research cohort: {cohort!r}")
+
+        live_mon = maybe_monitor_from_live_shadow(
+            shadow_dir=self.shadow_dir,
+            cohort=cohort,
+            positions=positions,
+            watchlist=watchlist,
+            session_date=session_date,
+            exclude_binary_biotech=exclude_binary_biotech,
+        )
+        if live_mon is not None:
+            return live_mon
 
         try:
             verified = verify_three_cohort_bundle(self.bundle_dir)

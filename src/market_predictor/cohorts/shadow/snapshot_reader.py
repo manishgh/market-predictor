@@ -15,6 +15,7 @@ from market_predictor.cohorts.shadow.contracts import (
     _COHORT_FILE_NAMES,
     DEFAULT_SHADOW_DIR,
     DEFAULT_SHADOW_OUTPUT_DIR,
+    LIVE_SCORES_FILENAME,
     SHADOW_OBSERVATION_MODE,
     SHADOW_SNAPSHOT_SCHEMA,
     CohortShadowPayload,
@@ -102,12 +103,18 @@ def verify_shadow_snapshot(
     raw_files = manifest.get("files")
     if not isinstance(raw_files, dict):
         raise ValueError("Shadow snapshot _manifest.json missing files mapping")
-    expected_file_set = set(_COHORT_FILE_NAMES)
+    required_file_set = set(_COHORT_FILE_NAMES)
+    allowed_file_set = required_file_set | {LIVE_SCORES_FILENAME}
     actual_file_set = set(raw_files.keys())
-    if actual_file_set != expected_file_set:
+    missing_files = sorted(required_file_set - actual_file_set)
+    unexpected_files = sorted(actual_file_set - allowed_file_set)
+    if missing_files or unexpected_files:
         raise ValueError(
-            f"Shadow snapshot files mapping must contain exactly {sorted(expected_file_set)}, "
-            f"got {sorted(actual_file_set)}"
+            f"Shadow snapshot files mapping invalid: missing={missing_files}, unexpected={unexpected_files}"
+        )
+    if LIVE_SCORES_FILENAME not in actual_file_set and (snapshot_dir / LIVE_SCORES_FILENAME).exists():
+        raise ValueError(
+            f"Shadow snapshot contains unmanifested {LIVE_SCORES_FILENAME} in {snapshot_dir}"
         )
 
     raw_cohorts_meta = manifest.get("cohorts")
@@ -213,6 +220,23 @@ def verify_shadow_snapshot(
 
         candidate_counts[cohort_name] = len(validated_payload.candidates)
 
+    if LIVE_SCORES_FILENAME in raw_files:
+        expected_ls_sha = raw_files.get(LIVE_SCORES_FILENAME)
+        if not _is_sha256_hex(expected_ls_sha):
+            raise ValueError(
+                f"Shadow snapshot declares invalid SHA-256 for {LIVE_SCORES_FILENAME}: {expected_ls_sha!r}"
+            )
+        ls_path = _resolve_contained_file(
+            snapshot_dir, LIVE_SCORES_FILENAME, label=f"shadow_snapshot.{LIVE_SCORES_FILENAME}"
+        )
+        actual_ls_sha = file_sha256(ls_path)
+        if actual_ls_sha.lower() != str(expected_ls_sha).strip().lower():
+            raise ValueError(
+                f"SHA-256 tamper detected on {ls_path}: expected {str(expected_ls_sha).strip().lower()!r}, "
+                f"observed {actual_ls_sha!r}"
+            )
+        verified_files[LIVE_SCORES_FILENAME] = actual_ls_sha
+
     verified_policy: dict[str, str | float] | None = None
     if "policy_provenance" in manifest:
         raw_policy = manifest["policy_provenance"]
@@ -248,15 +272,19 @@ def verify_shadow_snapshot(
         "bundle_manifest_sha256": bundle_sha_str,
         "files": verified_files,
         "candidate_counts": candidate_counts,
+        "has_live_scores": LIVE_SCORES_FILENAME in verified_files,
     }
     if verified_policy:
         result["policy_provenance"] = verified_policy
+    if isinstance(manifest.get("macro_regime_summary"), Mapping):
+        result["macro_regime_summary"] = dict(manifest["macro_regime_summary"])
     return result
 
 
 __all__ = [
     "DEFAULT_SHADOW_DIR",
     "DEFAULT_SHADOW_OUTPUT_DIR",
+    "LIVE_SCORES_FILENAME",
     "SHADOW_OBSERVATION_MODE",
     "SHADOW_SNAPSHOT_SCHEMA",
     "verify_shadow_snapshot",
