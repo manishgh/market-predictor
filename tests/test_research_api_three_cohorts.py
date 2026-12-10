@@ -13,14 +13,14 @@ from fastapi.testclient import TestClient
 
 from market_predictor.api import create_app
 from market_predictor.api_security import ApiSecurityConfig
-from market_predictor.research_api.service import ResearchFeatureUnavailableError
-from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
-from market_predictor.research_lane.train_three_cohorts import (
+from market_predictor.modeling.bundles import (
     DEFAULT_BUNDLE_DIR,
     THREE_COHORT_BUNDLE_SCHEMA,
     THREE_COHORT_NAMES,
     compute_feature_contract_sha256,
 )
+from market_predictor.research_api.service import ResearchFeatureUnavailableError
+from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 from market_predictor.serving.prediction_service import PredictionService
 from tests.test_api import StubPredictionService
 
@@ -759,7 +759,7 @@ def test_latest_shadow_and_monitor_endpoints_contract_and_fail_closed(
 ) -> None:
     from datetime import UTC, datetime
 
-    from market_predictor.research_lane.three_cohort_shadow import (
+    from market_predictor.cohorts.shadow import (
         ShadowCandidateRow,
         record_three_cohort_shadow_snapshot,
     )

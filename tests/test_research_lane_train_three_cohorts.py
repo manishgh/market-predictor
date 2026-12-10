@@ -13,11 +13,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from market_predictor.research_lane.cohort_portfolio import CostModel, ScheduledPosition, SleeveConfig
-from market_predictor.research_lane.panel import ResearchPanel
-from market_predictor.research_lane.sec_content_features import SecFilingRecord
-from market_predictor.research_lane.sector_classification import UNKNOWN_SECTOR
-from market_predictor.research_lane.train_three_cohorts import (
+from market_predictor.catalysts.sec_filings.content_features import SecFilingRecord
+from market_predictor.cohorts.training import (
     BASE_CROSS_SECTIONAL_FEATURE_NAMES,
     EARNINGS_BASE_FEATURE_NAMES,
     EARNINGS_DAY1_SEC_FEATURE_NAMES,
@@ -41,7 +38,10 @@ from market_predictor.research_lane.train_three_cohorts import (
     verify_three_cohort_bundle,
     write_three_cohort_bundle,
 )
-from market_predictor.research_lane.two_signal_engine import ContinuousMomentumTwoSignalEstimator
+from market_predictor.features.panel import ResearchPanel
+from market_predictor.features.signals import ContinuousMomentumTwoSignalEstimator
+from market_predictor.modeling.portfolio import CostModel, ScheduledPosition, SleeveConfig
+from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
 
 def _business_dates(start: date, count: int) -> tuple[date, ...]:

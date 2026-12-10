@@ -18,6 +18,7 @@ PRODUCTION_PACKAGES = (
     "catalysts",
     "features",
     "modeling",
+    "cohorts",
     "swing",
     "investment",
     "intraday",
@@ -29,6 +30,12 @@ MODELING_FORBIDDEN_DEPENDENCIES = (
     "market_predictor.swing",
     "market_predictor.investment",
     "market_predictor.intraday",
+    "market_predictor.research",
+    "market_predictor.research_lane",
+    "market_predictor.catalyst_model_lab",
+    "market_predictor.serving",
+    "market_predictor.governance",
+    "market_predictor.cohorts",
 )
 GOVERNANCE_FORBIDDEN_DEPENDENCIES = (
     "market_predictor.serving",
@@ -41,6 +48,22 @@ INTRADAY_FORBIDDEN_DEPENDENCIES = ("market_predictor.governance",)
 SERVING_FORBIDDEN_DEPENDENCIES = (
     "market_predictor.edge_rebuild",
     "market_predictor.research_api",
+    "market_predictor.cohorts",
+)
+COHORTS_ALLOWED_DEPENDENCIES = (
+    "market_predictor.catalysts",
+    "market_predictor.cohorts",
+    "market_predictor.core",
+    "market_predictor.evidence",
+    "market_predictor.features",
+    "market_predictor.heavy_jobs",
+    "market_predictor.modeling",
+    "market_predictor.process_memory",
+    "market_predictor.resources",
+    "market_predictor.universe",
+)
+RESEARCH_API_FORBIDDEN_DEPENDENCIES = (
+    "market_predictor.research_lane",
 )
 # Governance maturation calls into swing evaluation; any swing import of governance would form a cycle.
 SWING_FORBIDDEN_DEPENDENCIES = ("market_predictor.edge_rebuild", "market_predictor.governance")
@@ -1160,11 +1183,14 @@ def test_serving_package_never_imports_research_api() -> None:
     violations: list[str] = []
     for path in (PACKAGE_ROOT / "serving").rglob("*.py"):
         for node, imported_name in _module_imports(path):
-            if _matches_any_dependency(imported_name, ("market_predictor.research_api",)):
+            if _matches_any_dependency(
+                imported_name,
+                ("market_predictor.research_api", "market_predictor.cohorts"),
+            ):
                 relative_path = path.relative_to(PACKAGE_ROOT.parent)
                 violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
 
-    assert not violations, "Serving package must never import research_api:\n" + "\n".join(sorted(violations))
+    assert not violations, "Serving package must never import research_api or cohorts:\n" + "\n".join(sorted(violations))
 
 
 @pytest.mark.parametrize(
@@ -1175,12 +1201,57 @@ def test_serving_package_never_imports_research_api() -> None:
         "from market_predictor import research_api",
         "from market_predictor.research_api import routes",
         "from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService",
+        "import market_predictor.cohorts",
+        "from market_predictor import cohorts",
+        "from market_predictor.cohorts.shadow import snapshot_reader",
     ),
 )
 def test_serving_research_api_guard_recognizes_every_import_form(statement: str) -> None:
     tree = ast.parse(statement)
     imported_names = tuple(name for node in ast.walk(tree) for name in _imported_names(node))
     assert any(_matches_any_dependency(name, SERVING_FORBIDDEN_DEPENDENCIES) for name in imported_names)
+
+
+def test_cohorts_package_uses_only_approved_dependency_layers() -> None:
+    violations: list[str] = []
+    for path in (PACKAGE_ROOT / "cohorts").rglob("*.py"):
+        for node, imported_name in _module_imports(path):
+            if not imported_name.startswith("market_predictor."):
+                continue
+            if _matches_any_dependency(imported_name, COHORTS_ALLOWED_DEPENDENCIES):
+                continue
+            relative_path = path.relative_to(PACKAGE_ROOT.parent)
+            violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not violations, "Cohorts dependency violations:\n" + "\n".join(sorted(violations))
+
+
+def test_research_api_never_imports_research_lane() -> None:
+    violations: list[str] = []
+    for path in (PACKAGE_ROOT / "research_api").rglob("*.py"):
+        for node, imported_name in _module_imports(path):
+            if _matches_any_dependency(imported_name, RESEARCH_API_FORBIDDEN_DEPENDENCIES):
+                relative_path = path.relative_to(PACKAGE_ROOT.parent)
+                violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not violations, "research_api must never import research_lane:\n" + "\n".join(sorted(violations))
+
+
+def test_modeling_bundles_and_shadow_reader_never_import_ml_libraries() -> None:
+    targets = [
+        *(PACKAGE_ROOT / "modeling" / "bundles").rglob("*.py"),
+        PACKAGE_ROOT / "cohorts" / "shadow" / "snapshot_reader.py",
+    ]
+    violations: list[str] = []
+    for path in targets:
+        for node, imported_name in _module_imports(path):
+            if _matches_any_dependency(imported_name, FEATURES_FORBIDDEN_EXTERNAL_DEPENDENCIES):
+                relative_path = path.relative_to(PACKAGE_ROOT.parent)
+                violations.append(f"{relative_path}:{node.lineno}: {imported_name}")
+
+    assert not violations, "Lightweight bundle/snapshot readers must never import ML libraries:\n" + "\n".join(
+        sorted(violations)
+    )
 
 
 def _forbidden_imports(path: Path) -> list[str]:

@@ -19,6 +19,11 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from market_predictor.cohorts.shadow.snapshot_reader import (
+    DEFAULT_SHADOW_DIR,
+    SHADOW_OBSERVATION_MODE,
+    verify_shadow_snapshot,
+)
 from market_predictor.core.calendar import MARKET_TIMEZONE, resolve_xnys_session_clock
 from market_predictor.features.fundamentals import evaluate_fundamental_signal
 from market_predictor.features.signals import (
@@ -26,21 +31,16 @@ from market_predictor.features.signals import (
     evaluate_catalyst_news_signal,
     evaluate_technical_signal,
 )
-from market_predictor.research_api.service import (
-    ResearchFeatureUnavailableError,
-    ResearchModelUnavailableError,
-)
-from market_predictor.research_lane.cohort_bundle import (
+from market_predictor.modeling.bundles import (
     DEFAULT_BUNDLE_DIR,
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
     THREE_COHORT_BUNDLE_SCHEMA,
     THREE_COHORT_NAMES,
     verify_three_cohort_bundle,
 )
-from market_predictor.research_lane.three_cohort_shadow import (
-    DEFAULT_SHADOW_DIR,
-    SHADOW_OBSERVATION_MODE,
-    verify_shadow_snapshot,
+from market_predictor.research_api.service import (
+    ResearchFeatureUnavailableError,
+    ResearchModelUnavailableError,
 )
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 

@@ -7,15 +7,15 @@ import math
 import numpy as np
 import pytest
 
-from market_predictor.research_lane.cohort_portfolio import (
+from market_predictor.modeling.portfolio import (
     CostModel,
+    DocumentarySettlement,
     ScheduledPosition,
     SleeveConfig,
     UnresolvedExitError,
     simulate_funded_portfolio,
     simulate_with_concentration_sensitivity,
 )
-from market_predictor.research_lane.settlement_ledger import DocumentarySettlement
 
 VALID_SHA256 = "a" * 64
 VALID_SHA256_B = "b" * 64

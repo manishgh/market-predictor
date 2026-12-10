@@ -11,9 +11,7 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from market_predictor.research_lane.panel import file_sha256
-from market_predictor.research_lane.paper_entry_audit import execution_parity_summary
-from market_predictor.research_lane.three_cohort_shadow import (
+from market_predictor.cohorts.shadow import (
     DEFAULT_BUNDLE_DIR,
     FILLABILITY_GUARD_SCHEMA,
     SHADOW_LOG_NAME,
@@ -28,14 +26,16 @@ from market_predictor.research_lane.three_cohort_shadow import (
     run_shadow_smoke_check_from_bundle,
     verify_shadow_snapshot,
 )
-from market_predictor.research_lane.train_three_cohorts import (
+from market_predictor.evidence.hashing import file_sha256
+from market_predictor.modeling.bundles import (
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
     THREE_COHORT_NAMES,
     CohortBundlePayload,
-    ZeroFitBaselineEstimator,
     compute_feature_contract_sha256,
     write_three_cohort_bundle,
 )
+from market_predictor.modeling.estimators import ZeroFitBaselineEstimator
+from market_predictor.research_lane.paper_entry_audit import execution_parity_summary
 
 # ---------------------------------------------------------------------------
 # Helpers for synthetic valid 3-cohort bundles

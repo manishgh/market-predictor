@@ -131,12 +131,17 @@ scripts/
   generate_ml_results_charts.py  # Rebuilds all SVG charts from saved outputs
   run_*.ps1 / install_*.ps1      # Scheduled Windows collection & forward scoring tasks
 src/market_predictor/
-  api.py                         # Canonical V1 FastAPI application & Bearer/Entra auth
-  research_api/                  # /v1/research/* endpoints & three-cohort bundle service
-  research_lane/                 # Active 3-cohort ML, Two-Signal engine, purged CV, shadow & run configs
-  catalyst_model_lab/            # Overnight earnings options & VIX ablation lab
-  investment/                    # Long-term (63d/252d) investment research cohort
-  collection/, serving/, governance/
+  api.py                         # Canonical V1 FastAPI application & Bearer/Entra auth (zero ML at startup)
+  core/                          # Unified XNYS calendar, typed TOML run configs, errors, 90% RAM guard
+  evidence/                      # Content-addressed SHA-256 hashing, atomic I/O, immutable publication
+  universe/                      # S&P 500 PIT membership, generic exclusions, operating stocks, sectors, dated marks
+  catalysts/                     # Causal issuer news classifier & SEC Form 4 / 8-K / 10-K / 10-Q content features
+  features/                      # Zero-ML causal panel, technical, fundamentals, intraday, Two-Signal, options/VIX
+  modeling/                      # Purged CV, deterministic estimators, SHA-256 bundles, single portfolio simulator
+  cohorts/                       # Modular three-cohort training (`cohorts.training`) & pre-entry shadow (`cohorts.shadow`)
+  research_api/                  # /v1/research/* endpoints (research_only=true, actionable=false; zero research_lane imports)
+  serving/, governance/, collection/, sources/, swing/, investment/
+  research_lane/, catalyst_model_lab/, research/  # Active Dec 14 paper/capture tasks & frozen historical replay
 ```
 
 ---

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from sklearn.linear_model import Ridge
 
-from market_predictor.research_lane.purged_cv import (
+from market_predictor.modeling.purged_cv import (
     DEFAULT_COHORT_VOCABULARY,
     CVEvaluationReport,
     build_pooled_cohort_features,

@@ -17,6 +17,7 @@ from market_predictor.features.technical.indicators import (
     sessions_since_extreme,
     smooth,
 )
+from market_predictor.features.technical.neutralization import cross_sectional_neutralize
 from market_predictor.features.technical.predictors import (
     COMPOSITE_GROUPS,
     EXPECTED_SIGNS,
@@ -44,6 +45,7 @@ __all__ = [
     "compute_composites",
     "compute_indicators",
     "compute_predictors",
+    "cross_sectional_neutralize",
     "daily_returns",
     "feature_set_members",
     "mean_absolute_deviation",
