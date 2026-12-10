@@ -13,9 +13,11 @@ from market_predictor.cohorts.shadow import cli as shadow_cli
 from market_predictor.cohorts.training import cli as training_cli
 from market_predictor.core.run_config import (
     ApiServerRunConfig,
+    DefensiveAsset,
     ExclusionEntry,
     ExclusionsRunConfig,
     FreeDataCollectorsRunConfig,
+    MacroStressShieldMode,
     MidcapLiquidRunConfig,
     ShadowDailyRunConfig,
     Sp500TwoSignalRunConfig,
@@ -77,6 +79,40 @@ def test_run_config_rejects_invalid_date_and_threshold_invariants() -> None:
 
     with pytest.raises(ValidationError):
         MidcapLiquidRunConfig(core_spy_weight=0.70, sleeve_weight=0.40)
+
+
+def test_macro_shield_and_defensive_asset_run_config_fields_and_validation() -> None:
+    midcap_cfg = load_run_config(RUNS_DIR / "midcap_liquid.toml", MidcapLiquidRunConfig)
+    sp500_cfg = load_run_config(RUNS_DIR / "sp500_two_signal.toml", Sp500TwoSignalRunConfig)
+
+    assert midcap_cfg.macro_stress_shield_mode == "macro_2of3"
+    assert midcap_cfg.defensive_asset == "SPY"
+    assert midcap_cfg.effective_macro_shield_mode == "macro_2of3"
+    assert sp500_cfg.defensive_asset == "SPY"
+
+    # Backward compatibility: disabling enable_vix_panic_shield forces effective mode to "none"
+    disabled_shield = MidcapLiquidRunConfig(
+        enable_vix_panic_shield=False,
+        macro_stress_shield_mode="macro_2of3",
+    )
+    assert disabled_shield.effective_macro_shield_mode == "none"
+
+    vix_1d_mode: MacroStressShieldMode = "vix_1d"
+    sgov_asset: DefensiveAsset = "SGOV"
+    midcap_vix = MidcapLiquidRunConfig(macro_stress_shield_mode=vix_1d_mode, defensive_asset=sgov_asset)
+    assert midcap_vix.effective_macro_shield_mode == "vix_1d"
+    assert midcap_vix.defensive_asset == "SGOV"
+
+    sp500_sgov = Sp500TwoSignalRunConfig(defensive_asset=sgov_asset)
+    assert sp500_sgov.defensive_asset == "SGOV"
+
+    # Invalid literal values must fail closed
+    with pytest.raises(ValidationError):
+        MidcapLiquidRunConfig.model_validate({"macro_stress_shield_mode": "vix_99d"})
+    with pytest.raises(ValidationError):
+        MidcapLiquidRunConfig.model_validate({"defensive_asset": "QQQ"})
+    with pytest.raises(ValidationError):
+        Sp500TwoSignalRunConfig.model_validate({"defensive_asset": "TLT"})
 
 
 def test_train_three_cohorts_cli_loads_config_and_allows_overrides(

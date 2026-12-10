@@ -24,6 +24,24 @@ SHADOW_OBSERVATION_MODE: Final[str] = "prospective_shadow_only"
 
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _COHORT_FILE_NAMES: Final[tuple[str, ...]] = tuple(f"{cohort}.json" for cohort in THREE_COHORT_NAMES)
+_VALID_MACRO_SHIELD_MODES: Final[frozenset[str]] = frozenset({"none", "vix_1d", "macro_2of3"})
+_VALID_DEFENSIVE_ASSETS: Final[frozenset[str]] = frozenset({"SPY", "SGOV"})
+
+
+def _normalize_policy_provenance(
+    midcap_macro_shield_mode: object = None,
+    sp500_defensive_asset: object = None,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if midcap_macro_shield_mode is not None:
+        if not isinstance(midcap_macro_shield_mode, str) or midcap_macro_shield_mode not in _VALID_MACRO_SHIELD_MODES:
+            raise ValueError(f"Invalid midcap_macro_shield_mode: {midcap_macro_shield_mode!r}")
+        out["midcap_macro_shield_mode"] = midcap_macro_shield_mode
+    if sp500_defensive_asset is not None:
+        if not isinstance(sp500_defensive_asset, str) or sp500_defensive_asset not in _VALID_DEFENSIVE_ASSETS:
+            raise ValueError(f"Invalid sp500_defensive_asset: {sp500_defensive_asset!r}")
+        out["sp500_defensive_asset"] = sp500_defensive_asset
+    return out
 
 
 def _is_sha256_hex(value: object) -> bool:
@@ -364,6 +382,7 @@ __all__ = [
     "_COHORT_FILE_NAMES",
     "_is_sha256_hex",
     "_json_safe",
+    "_normalize_policy_provenance",
     "_opt_positive_finite_float",
     "_require_aware_utc",
     "_require_iso_date",

@@ -18,12 +18,14 @@ from market_predictor.cohorts.shadow.contracts import (
     CohortShadowPayload,
     ShadowCandidateRow,
     _json_safe,
+    _normalize_policy_provenance,
     _require_aware_utc,
     _require_iso_date,
     _write_json_atomic,
 )
 from market_predictor.core.calendar import resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.core.run_config import DefensiveAsset, MacroStressShieldMode
 from market_predictor.evidence.hashing import file_sha256
 from market_predictor.modeling.bundles.contracts import THREE_COHORT_NAMES
 from market_predictor.modeling.bundles.manifest_verifier import verify_three_cohort_bundle
@@ -39,8 +41,14 @@ def record_three_cohort_shadow_snapshot(
     recorded_at_utc: datetime | None = None,
     intended_entry_open_utc: datetime | None = None,
     expected_bundle_manifest_sha256: str | None = None,
+    midcap_macro_shield_mode: MacroStressShieldMode | None = None,
+    sp500_defensive_asset: DefensiveAsset | None = None,
 ) -> dict[str, Any]:
     """Record an immutable, SHA-256-verified pre-entry three-cohort shadow snapshot."""
+    policy_provenance = _normalize_policy_provenance(
+        midcap_macro_shield_mode=midcap_macro_shield_mode,
+        sp500_defensive_asset=sp500_defensive_asset,
+    )
     verified_bundle = verify_three_cohort_bundle(bundle_dir)
     top_manifest_path = bundle_dir / "manifest.json"
     top_manifest_sha256 = file_sha256(top_manifest_path)
@@ -167,6 +175,8 @@ def record_three_cohort_shadow_snapshot(
             "cohorts": cohort_summaries,
             "files": files_sha256,
         }
+        if policy_provenance:
+            manifest["policy_provenance"] = policy_provenance
         staging_manifest_path = staging_dir / "_manifest.json"
         _write_json_atomic(staging_manifest_path, manifest)
         manifest_sha256 = file_sha256(staging_manifest_path)
@@ -204,6 +214,8 @@ def record_three_cohort_shadow_snapshot(
         "snapshot_dir": snapshot_dir.as_posix(),
         "candidate_counts": {c: len(payloads[c].candidates) for c in THREE_COHORT_NAMES},
     }
+    if policy_provenance:
+        log_entry["policy_provenance"] = policy_provenance
     encoded_line = json.dumps(_json_safe(log_entry), separators=(",", ":"), sort_keys=True, allow_nan=False)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(encoded_line + "\n")

@@ -15,7 +15,12 @@ from market_predictor.cohorts.shadow.contracts import (
 )
 from market_predictor.cohorts.shadow.snapshot_builder import run_shadow_smoke_check_from_bundle
 from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapshot
-from market_predictor.core.run_config import ShadowDailyRunConfig, load_run_config
+from market_predictor.core.run_config import (
+    MidcapLiquidRunConfig,
+    ShadowDailyRunConfig,
+    Sp500TwoSignalRunConfig,
+    load_run_config,
+)
 
 
 def main(
@@ -67,28 +72,48 @@ def main(
         default=None,
         help="Proposed notional per candidate order for the shadow-mode fillability guard (default: 2000.0).",
     )
+    parser.add_argument(
+        "--midcap-config",
+        type=Path,
+        default=None,
+        help="Optional MidcapLiquidRunConfig TOML (e.g. configs/runs/midcap_liquid.toml) for macro shield provenance.",
+    )
+    parser.add_argument(
+        "--sp500-config",
+        type=Path,
+        default=None,
+        help="Optional Sp500TwoSignalRunConfig TOML (e.g. configs/runs/sp500_two_signal.toml) for defensive asset provenance.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     cfg = load_run_config(args.config, ShadowDailyRunConfig) if args.config is not None else ShadowDailyRunConfig()
+    midcap_cfg = load_run_config(args.midcap_config, MidcapLiquidRunConfig) if args.midcap_config is not None else None
+    sp500_cfg = load_run_config(args.sp500_config, Sp500TwoSignalRunConfig) if args.sp500_config is not None else None
 
     smoke_fn = run_smoke_check or run_shadow_smoke_check_from_bundle
     verify_fn = verify_snapshot or verify_shadow_snapshot
 
-    result = smoke_fn(
-        bundle_dir=args.bundle_dir if args.bundle_dir is not None else cfg.bundle_dir,
-        output_dir=args.output_dir if args.output_dir is not None else cfg.output_dir,
-        decision_date=args.decision_date if args.decision_date is not None else cfg.decision_date,
-        top_k=args.top_k if args.top_k is not None else cfg.top_k,
-        notional_per_order_usd=(
+    smoke_kwargs: dict[str, Any] = {
+        "bundle_dir": args.bundle_dir if args.bundle_dir is not None else cfg.bundle_dir,
+        "output_dir": args.output_dir if args.output_dir is not None else cfg.output_dir,
+        "decision_date": args.decision_date if args.decision_date is not None else cfg.decision_date,
+        "top_k": args.top_k if args.top_k is not None else cfg.top_k,
+        "notional_per_order_usd": (
             args.notional_per_order_usd
             if args.notional_per_order_usd is not None
             else cfg.notional_per_order_usd
         ),
-    )
+    }
+    if midcap_cfg is not None:
+        smoke_kwargs["midcap_config"] = midcap_cfg
+    if sp500_cfg is not None:
+        smoke_kwargs["sp500_config"] = sp500_cfg
+
+    result = smoke_fn(**smoke_kwargs)
     verified = verify_fn(
         Path(result["snapshot_dir"]),
         expected_bundle_manifest_sha256=str(result["bundle_manifest_sha256"]),
     )
-    summary = {
+    summary: dict[str, Any] = {
         "schema": SHADOW_SNAPSHOT_SCHEMA,
         "run_config_sha256": cfg.config_sha256(),
         "research_only": True,
@@ -103,6 +128,8 @@ def main(
         "candidate_counts": verified["candidate_counts"],
         "fillability_guard_admitted": bool(result["fillability_guard"]["admitted"]),
     }
+    if "policy_provenance" in verified:
+        summary["policy_provenance"] = verified["policy_provenance"]
     print(json.dumps(_json_safe(summary), indent=2, sort_keys=True, allow_nan=False))
     return 0
 

@@ -21,6 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 RUN_CONFIG_SCHEMA: Final[Literal["market_predictor.run_config.v1"]] = "market_predictor.run_config.v1"
 MIN_FORWARD_EXCLUSION_DATE: Final[date] = date(2026, 7, 9)
 
+MacroStressShieldMode = Literal["none", "vix_1d", "macro_2of3"]
+DefensiveAsset = Literal["SPY", "SGOV"]
+
 TConfig = TypeVar("TConfig", bound="BaseRunConfig")
 
 
@@ -92,6 +95,7 @@ class Sp500TwoSignalRunConfig(BaseRunConfig):
     min_post_earnings_gap: float = Field(default=0.02, ge=0.0, le=0.50)
     cost_bps_per_side: float = Field(default=10.0, ge=0.0, le=200.0)
     idle_cash_benchmark: str = "SPY"
+    defensive_asset: DefensiveAsset = "SPY"
 
     @model_validator(mode="after")
     def _validate_thresholds(self) -> Sp500TwoSignalRunConfig:
@@ -118,7 +122,16 @@ class MidcapLiquidRunConfig(BaseRunConfig):
     core_spy_weight: float = Field(default=0.70, ge=0.0, le=1.0)
     sleeve_weight: float = Field(default=0.30, ge=0.0, le=1.0)
     enable_vix_panic_shield: bool = True
+    macro_stress_shield_mode: MacroStressShieldMode = "macro_2of3"
+    defensive_asset: DefensiveAsset = "SPY"
     cost_bps_per_side: float = Field(default=25.0, ge=0.0, le=200.0)
+
+    @property
+    def effective_macro_shield_mode(self) -> MacroStressShieldMode:
+        """Resolve active shield mode; ``enable_vix_panic_shield=False`` disables shielding."""
+        if not self.enable_vix_panic_shield:
+            return "none"
+        return self.macro_stress_shield_mode
 
     @model_validator(mode="after")
     def _validate_weights(self) -> MidcapLiquidRunConfig:
@@ -322,11 +335,13 @@ def load_any_run_config(path: str | Path) -> BaseRunConfig:
 __all__ = [
     "ApiServerRunConfig",
     "BaseRunConfig",
+    "DefensiveAsset",
     "ExclusionEntry",
     "ExclusionReasonCode",
     "ExclusionsRunConfig",
     "FreeDataCollectorsRunConfig",
     "MIN_FORWARD_EXCLUSION_DATE",
+    "MacroStressShieldMode",
     "MidcapLiquidRunConfig",
     "RUN_CONFIG_SCHEMA",
     "RUN_CONFIG_TYPES",

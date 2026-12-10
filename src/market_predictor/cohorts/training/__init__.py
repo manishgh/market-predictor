@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from market_predictor.cohorts.training.cli import main
+from market_predictor.cohorts.training.cohort_portfolios import evaluate_cross_sectional_portfolios
 from market_predictor.cohorts.training.contracts import (
     BASE_CROSS_SECTIONAL_FEATURE_NAMES,
     COMMAND_NAME,
@@ -22,6 +23,7 @@ from market_predictor.cohorts.training.cross_sectional_dataset import (
 from market_predictor.cohorts.training.cross_sectional_fitters import run_cross_sectional_ablation
 from market_predictor.cohorts.training.earnings_dataset import build_earnings_dataset_from_sources
 from market_predictor.cohorts.training.earnings_fitters import run_earnings_ablation
+from market_predictor.cohorts.training.macro_shield_loader import load_macro_2of3_stress_dates
 from market_predictor.cohorts.training.portfolio_evaluation import (
     evaluate_cohort_acceptance_gates,
     portfolio_audit_to_dict,
@@ -78,6 +80,8 @@ __all__ = [
     "compute_factor_neutral_rank_target",
     "compute_feature_contract_sha256",
     "evaluate_cohort_acceptance_gates",
+    "evaluate_cross_sectional_portfolios",
+    "load_macro_2of3_stress_dates",
     "load_wider_universe_data",
     "main",
     "portfolio_audit_to_dict",

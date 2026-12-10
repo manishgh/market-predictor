@@ -17,3 +17,4 @@ max_share_issuance = 0.08
 min_post_earnings_gap = 0.02
 cost_bps_per_side = 10.0
 idle_cash_benchmark = "SPY"
+defensive_asset = "SPY"

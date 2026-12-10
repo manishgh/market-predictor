@@ -41,9 +41,35 @@ def evaluate_cross_sectional_portfolios(
     mid5b_mask: BoolArray,
     settlements: Sequence[DocumentarySettlement],
     vix_backwardation_dates: frozenset[str],
+    macro_2of3_stress_dates: frozenset[str] | None = None,
 ) -> dict[str, PortfolioAuditOutcome]:
-    """Run all standalone, Core-70/30, hysteresis-buffered, and VIX-shield cross-sectional portfolios."""
+    """Run all standalone, Core-70/30, hysteresis-buffered, VIX-shield, and 2-of-3 macro-shield portfolios."""
     cost_cs = CostModel(sp500_cost_bps=10.0, midcap_cost_bps=25.0, spy_cost_bps=2.0)
+
+    def _cs_cfg(
+        *,
+        core_spy_weight: float,
+        max_single_name_weight: float,
+        max_binary_biotech_weight: float,
+        hold_rank_buffer: int | None = None,
+    ) -> SleeveConfig:
+        return SleeveConfig(
+            initial_capital_usd=10_000.0,
+            idle_mode="spy",
+            core_spy_weight=core_spy_weight,
+            max_names=15,
+            max_single_name_weight=max_single_name_weight,
+            max_binary_biotech_weight=max_binary_biotech_weight,
+            overlapping_tranches=1,
+            hold_rank_buffer=hold_rank_buffer,
+        )
+
+    midcap_core_buffered_cfg = _cs_cfg(
+        core_spy_weight=0.70,
+        max_single_name_weight=0.05,
+        max_binary_biotech_weight=0.0,
+        hold_rank_buffer=50,
+    )
 
     sp500_candidates = _build_scheduled_positions_from_arrays(
         entry_dates=cs_21_dataset.entry_dates,
@@ -98,15 +124,7 @@ def evaluate_cross_sectional_portfolios(
                 "selling each position at market close 21 trading sessions after entry."
             ),
             sp500_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.0,
-                max_names=15,
-                max_single_name_weight=0.08,
-                max_binary_biotech_weight=1.0,
-                overlapping_tranches=1,
-            ),
+            _cs_cfg(core_spy_weight=0.0, max_single_name_weight=0.08, max_binary_biotech_weight=1.0),
             frozenset(),
         ),
         (
@@ -116,15 +134,7 @@ def evaluate_cross_sectional_portfolios(
                 "excluding binary biotech and selling 21 trading sessions later."
             ),
             mid2b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.0,
-                max_names=15,
-                max_single_name_weight=0.08,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-            ),
+            _cs_cfg(core_spy_weight=0.0, max_single_name_weight=0.08, max_binary_biotech_weight=0.0),
             frozenset(),
         ),
         (
@@ -134,15 +144,7 @@ def evaluate_cross_sectional_portfolios(
                 f"({best_midcap.model_name}), excluding binary biotech and selling 21 trading sessions later."
             ),
             mid5b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.0,
-                max_names=15,
-                max_single_name_weight=0.08,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-            ),
+            _cs_cfg(core_spy_weight=0.0, max_single_name_weight=0.08, max_binary_biotech_weight=0.0),
             frozenset(),
         ),
         (
@@ -152,15 +154,7 @@ def evaluate_cross_sectional_portfolios(
                 f"({best_midcap.model_name}), selling stock holdings at market close 21 trading sessions later."
             ),
             mid2b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.70,
-                max_names=15,
-                max_single_name_weight=0.05,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-            ),
+            _cs_cfg(core_spy_weight=0.70, max_single_name_weight=0.05, max_binary_biotech_weight=0.0),
             frozenset(),
         ),
         (
@@ -170,15 +164,7 @@ def evaluate_cross_sectional_portfolios(
                 f"({best_pooled.model_name}), selling stock holdings at market close 21 trading sessions later."
             ),
             pooled_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.70,
-                max_names=15,
-                max_single_name_weight=0.05,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-            ),
+            _cs_cfg(core_spy_weight=0.70, max_single_name_weight=0.05, max_binary_biotech_weight=0.0),
             frozenset(),
         ),
         (
@@ -188,14 +174,10 @@ def evaluate_cross_sectional_portfolios(
                 f"({best_midcap.model_name}, hold_rank_buffer=50), excluding binary biotech."
             ),
             mid2b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
+            _cs_cfg(
                 core_spy_weight=0.0,
-                max_names=15,
                 max_single_name_weight=0.08,
                 max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
                 hold_rank_buffer=50,
             ),
             frozenset(),
@@ -207,16 +189,7 @@ def evaluate_cross_sectional_portfolios(
                 f"({best_midcap.model_name}, hold_rank_buffer=50), excluding binary biotech."
             ),
             mid2b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.70,
-                max_names=15,
-                max_single_name_weight=0.05,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-                hold_rank_buffer=50,
-            ),
+            midcap_core_buffered_cfg,
             frozenset(),
         ),
         (
@@ -227,16 +200,7 @@ def evaluate_cross_sectional_portfolios(
                 "parking new sleeve entries in SPY during volatility backwardation."
             ),
             mid2b_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
-                core_spy_weight=0.70,
-                max_names=15,
-                max_single_name_weight=0.05,
-                max_binary_biotech_weight=0.0,
-                overlapping_tranches=1,
-                hold_rank_buffer=50,
-            ),
+            midcap_core_buffered_cfg,
             vix_backwardation_dates,
         ),
         (
@@ -247,19 +211,29 @@ def evaluate_cross_sectional_portfolios(
                 "parking new sleeve entries in SPY during volatility backwardation."
             ),
             sp500_candidates,
-            SleeveConfig(
-                initial_capital_usd=10_000.0,
-                idle_mode="spy",
+            _cs_cfg(
                 core_spy_weight=0.70,
-                max_names=15,
                 max_single_name_weight=0.05,
                 max_binary_biotech_weight=1.0,
-                overlapping_tranches=1,
                 hold_rank_buffer=50,
             ),
             vix_backwardation_dates,
         ),
     ]
+    if macro_2of3_stress_dates is not None:
+        specs.append(
+            (
+                "core_70_spy_30_midcap_buffered_macro_2of3_shield",
+                (
+                    f"Core 70% SPY plus 30% mid-cap liquid ($2B) 21-session hysteresis-buffered sleeve "
+                    f"({best_midcap.model_name}, hold_rank_buffer=50) with causal 2-of-3 macro stress "
+                    "shield parking new sleeve entries in SPY during confirmed macro stress."
+                ),
+                mid2b_candidates,
+                midcap_core_buffered_cfg,
+                macro_2of3_stress_dates,
+            )
+        )
 
     for label, desc, cands, cfg, park_dates in specs:
         portfolios[label] = run_audited_portfolio_simulation(

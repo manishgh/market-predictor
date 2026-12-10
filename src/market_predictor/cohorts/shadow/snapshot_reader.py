@@ -20,6 +20,7 @@ from market_predictor.cohorts.shadow.contracts import (
     CohortShadowPayload,
     ShadowCandidateRow,
     _is_sha256_hex,
+    _normalize_policy_provenance,
     _require_iso_date,
     _resolve_contained_file,
 )
@@ -212,7 +213,23 @@ def verify_shadow_snapshot(
 
         candidate_counts[cohort_name] = len(validated_payload.candidates)
 
-    return {
+    verified_policy: dict[str, str] | None = None
+    if "policy_provenance" in manifest:
+        raw_policy = manifest["policy_provenance"]
+        if not isinstance(raw_policy, Mapping) or not raw_policy:
+            raise ValueError("Shadow snapshot _manifest.json policy_provenance must be a non-empty JSON object")
+        unknown_keys = sorted(set(raw_policy.keys()) - {"midcap_macro_shield_mode", "sp500_defensive_asset"})
+        if unknown_keys:
+            raise ValueError(f"Shadow snapshot policy_provenance contains unknown keys: {unknown_keys}")
+        null_keys = sorted(str(k) for k, v in raw_policy.items() if v is None)
+        if null_keys:
+            raise ValueError(f"Shadow snapshot policy_provenance contains null values for keys: {null_keys}")
+        verified_policy = _normalize_policy_provenance(
+            midcap_macro_shield_mode=raw_policy.get("midcap_macro_shield_mode"),
+            sp500_defensive_asset=raw_policy.get("sp500_defensive_asset"),
+        )
+
+    result: dict[str, Any] = {
         "schema": SHADOW_SNAPSHOT_SCHEMA,
         "verified": True,
         "snapshot_dir": snapshot_dir.as_posix(),
@@ -228,6 +245,9 @@ def verify_shadow_snapshot(
         "files": verified_files,
         "candidate_counts": candidate_counts,
     }
+    if verified_policy:
+        result["policy_provenance"] = verified_policy
+    return result
 
 
 __all__ = [

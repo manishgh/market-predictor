@@ -26,6 +26,7 @@ from market_predictor.cohorts.training.contracts import (
     PRIMARY_DECISION_START,
     PRIMARY_HORIZON_SESSIONS,
     SECONDARY_HORIZON_SESSIONS,
+    _session_date_objects,
     _session_iso_strings,
 )
 from market_predictor.cohorts.training.cross_sectional_dataset import (
@@ -37,6 +38,7 @@ from market_predictor.cohorts.training.cross_sectional_fitters import (
 )
 from market_predictor.cohorts.training.earnings_dataset import build_earnings_dataset_from_sources
 from market_predictor.cohorts.training.earnings_fitters import run_earnings_ablation
+from market_predictor.cohorts.training.macro_shield_loader import load_macro_2of3_stress_dates
 from market_predictor.cohorts.training.portfolio_evaluation import evaluate_cohort_acceptance_gates
 from market_predictor.cohorts.training.report_writer import (
     build_three_cohort_bundle_payloads,
@@ -246,6 +248,14 @@ def run_three_cohort_training(
         if vix_regime_audit.get("sha256") is not None:
             input_hashes["cboe_vol_indices_sha256"] = str(vix_regime_audit["sha256"])
 
+        macro_2of3_dates, macro_2of3_audit = load_macro_2of3_stress_dates(
+            project_root,
+            _session_date_objects(wider_data.panel.sessions),
+            vix_parquet=resolved_cboe_path,
+        )
+        input_hashes.update(macro_2of3_audit.get("input_sha256", {}))
+        macro_park_dates = macro_2of3_dates if bool(macro_2of3_audit.get("available")) else None
+
         all_sessions = _session_iso_strings(wider_data.panel.sessions)
         start_row = int(np.searchsorted(wider_data.panel.sessions, np.datetime64(decision_start, "D"), side="left"))
         sim_sessions = all_sessions[start_row:]
@@ -270,6 +280,7 @@ def run_three_cohort_training(
             mid5b_mask=mid5b_mask,
             settlements=settlements,
             vix_backwardation_dates=vix_backwardation_dates,
+            macro_2of3_stress_dates=macro_park_dates,
         )
         guard("after cross-sectional funded portfolios")
         release_unused_process_memory()
@@ -368,6 +379,7 @@ def run_three_cohort_training(
             cs_10_audit=cs_10_audit,
             earn_audit=earn_audit,
             vix_regime_audit=vix_regime_audit,
+            macro_2of3_regime_audit=macro_2of3_audit,
             cs_21_outcomes=cs_21_outcomes,
             cs_10_outcomes=cs_10_outcomes,
             earn_outcomes=earn_outcomes,

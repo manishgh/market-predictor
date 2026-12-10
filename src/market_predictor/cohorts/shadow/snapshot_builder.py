@@ -25,6 +25,12 @@ from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapsh
 from market_predictor.cohorts.shadow.snapshot_writer import record_three_cohort_shadow_snapshot
 from market_predictor.core.calendar import resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
+from market_predictor.core.run_config import (
+    DefensiveAsset,
+    MacroStressShieldMode,
+    MidcapLiquidRunConfig,
+    Sp500TwoSignalRunConfig,
+)
 from market_predictor.evidence.hashing import file_sha256
 from market_predictor.features.signals import (
     combine_two_signals,
@@ -126,12 +132,27 @@ def run_shadow_smoke_check_from_bundle(
     decision_date: str | None = None,
     top_k: int = 5,
     notional_per_order_usd: float = 2_000.0,
+    midcap_config: MidcapLiquidRunConfig | None = None,
+    sp500_config: Sp500TwoSignalRunConfig | None = None,
+    midcap_macro_shield_mode: MacroStressShieldMode | None = None,
+    sp500_defensive_asset: DefensiveAsset | None = None,
 ) -> dict[str, Any]:
     """Read-only bundle smoke check: build, record, verify a shadow snapshot and run the shadow-mode guard."""
     if isinstance(top_k, bool) or top_k < 1:
         raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
     if isinstance(notional_per_order_usd, bool) or not math.isfinite(notional_per_order_usd) or notional_per_order_usd <= 0.0:
         raise ValueError(f"notional_per_order_usd must be a positive finite float, got {notional_per_order_usd!r}")
+
+    resolved_midcap_shield: MacroStressShieldMode | None = (
+        midcap_macro_shield_mode
+        if midcap_macro_shield_mode is not None
+        else (midcap_config.effective_macro_shield_mode if midcap_config is not None else None)
+    )
+    resolved_sp500_defensive: DefensiveAsset | None = (
+        sp500_defensive_asset
+        if sp500_defensive_asset is not None
+        else (sp500_config.defensive_asset if sp500_config is not None else None)
+    )
 
     verify_three_cohort_bundle(bundle_dir)
     manifest_path = bundle_dir / "manifest.json"
@@ -287,6 +308,8 @@ def run_shadow_smoke_check_from_bundle(
         recorded_at_utc=recorded_at_utc,
         intended_entry_open_utc=intended_entry_open_utc,
         expected_bundle_manifest_sha256=bundle_manifest_sha256,
+        midcap_macro_shield_mode=resolved_midcap_shield,
+        sp500_defensive_asset=resolved_sp500_defensive,
     )
     snapshot_dir = output_dir / selected_date_str
     verified = verify_shadow_snapshot(
@@ -302,7 +325,7 @@ def run_shadow_smoke_check_from_bundle(
     if guard_report.admitted:
         raise RuntimeError("Fillability guard unexpectedly admitted orders while actionable_flag=False")
 
-    return {
+    payload: dict[str, Any] = {
         "schema": SHADOW_SNAPSHOT_SCHEMA,
         "decision_date": selected_date_str,
         "intended_entry_date": intended_entry_date,
@@ -312,6 +335,9 @@ def run_shadow_smoke_check_from_bundle(
         "verification": verified,
         "fillability_guard": guard_report.to_dict(),
     }
+    if "policy_provenance" in verified:
+        payload["policy_provenance"] = verified["policy_provenance"]
+    return payload
 
 
 __all__ = ["run_shadow_smoke_check_from_bundle"]

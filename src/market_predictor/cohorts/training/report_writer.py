@@ -197,6 +197,7 @@ def write_training_report_and_trial_log(
     cs_10_audit: dict[str, Any],
     earn_audit: dict[str, Any],
     vix_regime_audit: dict[str, Any],
+    macro_2of3_regime_audit: dict[str, Any] | None = None,
     cs_21_outcomes: Mapping[str, ModelCVOutcome],
     cs_10_outcomes: Mapping[str, ModelCVOutcome],
     earn_outcomes: Mapping[str, ModelCVOutcome],
@@ -227,6 +228,7 @@ def write_training_report_and_trial_log(
         "cross_sectional_10d_audit": cs_10_audit,
         "earnings_audit": earn_audit,
         "vix_regime_audit": vix_regime_audit,
+        "macro_2of3_regime_audit": macro_2of3_regime_audit,
         "cross_sectional_ablation_21d": {
             name: {
                 "feature_contract_sha256": out.feature_contract_sha256,
