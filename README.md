@@ -37,7 +37,7 @@ Full charts, ablations, risk-vs-return graphs, and an ML terminology glossary li
 | Cohort | Eligible Universe | Active Model / Signal | Key Empirical Finding (Research Labels, Cost-Adjusted) | Status |
 |---|---|---|---|---|
 | **`sp500`** | Point-in-time S&P 500 constituents | **Continuous Two-Signal Momentum** (Signal 1: buy `>= 85%`, hold `>= 65%`; Signal 2: negative SEC/news/`-7%` volume shock/`VIX > VIX3M` exits) | Held-out `2024-05-29..2026-07-08` (vs. SPY `+45.63%`, `-18.76%` MaxDD): **Combined `+120.57%` (`+74.94 pp`)**; **Combined + VIX Shield `+77.79%` (`+32.16 pp`) with smaller drawdown (`-16.15%`)**; survives `2x` fees. | `research_only` (`actionable = false`) |
-| **`midcap_liquid`** | US operating common stocks outside S&P 500 (`>= $2B` mcap, `>= $15M` 20d ADV, `>= $5` close, `0%` binary biotech) | **Factor-Neutral Stage-2 SEC Ridge** (`stage2_bn_sec_ridge` + hysteresis buffer `50` + `VIX > VIX3M` shield) | Dev `2019-07-09..2024-05-28`: Core `70% SPY + 30% Mid-Cap` reached **`+93.63%` vs. SPY `+92.24%` (`+1.39 pp`)**, a `+12.18 pp` lift over the unbuffered baseline (`$5B+` slice `NW t = +2.68`). | `research_only` (`actionable = false`) |
+| **`midcap_liquid`** | US operating common stocks outside S&P 500 (`>= $2B` mcap, `>= $15M` 20d ADV, `>= $5` close, `0%` binary biotech) | **Factor-Neutral Stage-2 SEC Ridge** (`stage2_bn_sec_ridge` + hysteresis buffer `50` + **`Macro 2-of-3` -> `SPY`** + **causal `FINRA DTC > 10d` veto**) | Dev `2019-07-09..2024-05-28`: Core `70% SPY + 30% Mid-Cap` reached **`+114.72%` vs. SPY `+92.24%` (`+22.49 pp`, `16.95%` ann, MaxDD `-34.42%`, `+11.32 pp` at `2x` fees, `+16.42 pp` Ex-Top-3, `4/6` positive yrs)**; unseen `2024-06..2026-05` Low-DTC IC **`+0.0354` (`NW t = +3.32`)**. | `research_only` (`actionable = false`) |
 | **`catalyst_earnings`** | Strict-overnight `8-K Item 2.02` earnings releases | **Day-1 Confirmation + SEC SUE** | Tracked separately as an observational event cohort; standalone development CV did not clear promotion gates. | Observational only (`actionable = false`) |
 
 ---
@@ -59,10 +59,10 @@ All training, evaluation, shadow, free-data collection, exclusion, and API runs 
 | Config File | Purpose |
 |---|---|
 | `configs/runs/three_cohort_train.toml` | Three-cohort training, purged & unseen-issuer CV, and bundle export (`2019-07-09..2024-05-28`) |
-| `configs/runs/sp500_two_signal.toml` | S&P 500 continuous momentum + negative-news/shock/VIX exit settings |
-| `configs/runs/midcap_liquid.toml` | Mid-cap `$2B+` / `$15M+` ADV factor-neutral SEC Ridge + hysteresis & VIX shield settings |
+| `configs/runs/sp500_two_signal.toml` | S&P 500 continuous momentum + negative-news/shock/VIX exit & configurable `defensive_asset` (`SPY` / `SGOV`) |
+| `configs/runs/midcap_liquid.toml` | Mid-cap `$2B+` / `$15M+` ADV factor-neutral SEC Ridge + hysteresis, `macro_2of3` shield, and `max_finra_days_to_cover = 10.0` |
 | `configs/runs/exclusions.toml` | Dated, cohort-agnostic forward security exclusion authority (`reason_code`, applied strictly `>= excluded_from_date`) |
-| `configs/runs/free_data_collectors.toml` | Free-data feed collection (FRED macro, macro ETFs, FINRA short volume/interest, Finviz screener, IBKR borrow, Alpaca OPRA snapshots) |
+| `configs/runs/free_data_collectors.toml` | Free-data feed collection (FRED macro, macro ETFs, CBOE VIX/VIX3M, FINRA short volume/interest, Finviz screener, IBKR borrow, Alpaca OPRA snapshots) |
 | `configs/runs/shadow_daily.toml` | Immutable pre-entry shadow snapshot and fillability guard (`actionable = false`) |
 | `configs/runs/api_server.toml` | Local `/v1/` FastAPI serving parameters and memory/rate limits |
 
@@ -70,14 +70,14 @@ All training, evaluation, shadow, free-data collection, exclusion, and API runs 
 # Run three-cohort training & purged CV from config
 .venv\Scripts\python.exe -m market_predictor.cohorts.training --config configs/runs/three_cohort_train.toml
 
-# Record and SHA-256 verify a pre-entry three-cohort shadow snapshot (zero broker orders)
-.venv\Scripts\python.exe -m market_predictor.cohorts.shadow --config configs/runs/shadow_daily.toml
-
-# Collect free macro, short-interest/volume, screener, and OPRA feeds
+# Collect free macro (FRED/ETFs/CBOE VIX), FINRA short-interest/volume, Finviz screener, and OPRA feeds
 .venv\Scripts\python.exe -m market_predictor.collection.free_feeds --config configs/runs/free_data_collectors.toml
 
-# Regenerate all publication SVG charts in docs/assets/charts/
-.venv\Scripts\python.exe scripts/generate_ml_results_charts.py
+# Score tonight's live settled session across all 3 cohorts (SHA-256 sealed, zero broker orders)
+.venv\Scripts\python.exe -m market_predictor.commands.live_shadow --mode live --midcap-config configs/runs/midcap_liquid.toml --sp500-config configs/runs/sp500_two_signal.toml --exclusions-config configs/runs/exclusions.toml --fetch-live-bars
+
+# Or run the full unattended nightly pipeline (free_feeds -> live_shadow)
+.\scripts\run_nightly_live_shadow.ps1
 ```
 
 ### 3. Run the Canonical `/v1/` API Server
@@ -134,8 +134,9 @@ docs/
   research_api.md                # V1 research & three-cohort Two-Signal API guide
 scripts/
   generate_ml_results_charts.py  # Rebuilds all SVG charts from saved outputs
-  run_*.ps1 / install_*.ps1      # Scheduled Windows collection & forward scoring tasks
-src/market_predictor/
+  run_nightly_live_shadow.ps1    # Canonical nightly free_feeds -> 3-cohort live shadow runner
+  run_swing_data_collection.ps1  # Canonical incremental Alpaca/SEC swing data collector
+src/market_predictor/            # 16 canonical packages only (zero legacy research_lane/catalyst_model_lab/research/edge_rebuild/intraday)
   api.py                         # Canonical V1 FastAPI application & Bearer/Entra auth (zero ML at startup)
   core/                          # Unified XNYS calendar, typed TOML run configs, errors, 90% RAM guard
   evidence/                      # Content-addressed SHA-256 hashing, atomic I/O, immutable publication
@@ -143,11 +144,10 @@ src/market_predictor/
   catalysts/                     # Causal issuer news classifier & SEC Form 4 / 8-K / 10-K / 10-Q content features
   features/                      # Zero-ML causal panel, technical, fundamentals, intraday, Two-Signal, options/VIX, macro_regime, short_interest
   modeling/                      # Purged CV, deterministic estimators, SHA-256 bundles, single portfolio simulator
-  cohorts/                       # Modular three-cohort training (`cohorts.training`) & pre-entry shadow (`cohorts.shadow`)
-  research_api/                  # /v1/research/* endpoints (research_only=true, actionable=false; zero research_lane imports)
-  collection/                    # Resumable raw collectors including `collection.free_feeds` (FRED/FINRA/Finviz/IBKR/OPRA) & `ictax/`
-  serving/, governance/, sources/, swing/, investment/
-  research_lane/ (32 files), catalyst_model_lab/ (20 files), research/  # Active Dec 14 paper/capture tasks & frozen historical replay (Wave 4A purged 27 unused offline scripts)
+  cohorts/                       # Modular three-cohort training (`cohorts.training`) & live/pre-entry shadow (`cohorts.shadow`)
+  research_api/                  # /v1/research/* endpoints (`live_shadow_service`, `three_cohort_service`; actionable=false, zero ML at startup)
+  collection/                    # Resumable raw collectors including `collection.free_feeds` (FRED/ETFs/CBOE VIX/FINRA/Finviz/IBKR/OPRA) & `ictax/`
+  commands/, canonical/, serving/, governance/, sources/, swing/, investment/
 ```
 
 ---

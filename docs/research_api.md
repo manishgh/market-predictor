@@ -67,26 +67,26 @@ Returns ranked out-of-sample cohort candidates for an exact saved `session_date`
 
 ### `GET /v1/research/cohorts/latest-shadow`
 
-Serves the latest SHA-256 verified pre-entry shadow shortlist written by `python -m market_predictor.cohorts.shadow` (`src/market_predictor/cohorts/shadow/`, enforcing `recorded_at_utc < intended_entry_open_utc`, `research_only: true`, and `actionable: false`).
+Serves the latest SHA-256 verified pre-entry shadow shortlist written by `python -m market_predictor.commands.live_shadow --mode live` or `python -m market_predictor.cohorts.shadow` (`src/market_predictor/cohorts/shadow/`, enforcing `recorded_at_utc < intended_entry_open_utc`, `research_only: true`, and `actionable: false`).
 
 - **Query parameters:** `cohort` (`sp500` | `midcap_liquid` | `catalyst_earnings`, default `sp500`), `top_k` (`1..100`, default `5`), `exclude_binary_biotech` (default `true`), optional `decision_date` (`YYYY-MM-DD`).
-- **Fail-closed responses:** `503` when no verified shadow snapshot exists on disk; `409` if any SHA-256 digest or pre-entry clock check fails.
+- **Live execution-guardrail & free-feed fields on each candidate (explicit `null` when unavailable — never sends fixed overnight limit prices):** `ref_close_usd`, `atr_14_pct`, `median_dollar_volume_20d`, `max_unfavorable_gap_pct` (`-0.05`), `max_chase_gap_pct` (`+0.04`), `macro_2of3_stress`, `vix_backwardation`, `finra_days_to_cover`, `finra_dtc_veto`, `overnight_earnings_binary`, and `upcoming_earnings_date`.
+- **Fail-closed responses:** `503` when no verified shadow snapshot exists on disk; `409` if any SHA-256 digest (`_manifest.json` or `live_scores.parquet`) or pre-entry clock check fails.
 
 ### `POST /v1/research/cohorts/monitor`
 
-Evaluates open positions (`currently_held=true`, `hold >= 65%`) and watchlist candidates (`currently_held=false`, `buy >= 85%`) with separate `technical_signal`, `catalyst_news_signal`, and advisory `fundamental_signal` scorecards (`actionable: false`).
+Evaluates open positions (`currently_held=true`, `hold >= 65%`) and watchlist candidates (`currently_held=false`, `buy >= 85%`) with separate `technical_signal`, `catalyst_news_signal`, and advisory `fundamental_signal` scorecards (`actionable: false`). When a verified live shadow snapshot with `live_scores.parquet` exists (and `session_date` is omitted or matches that live date), `/monitor` serves live 2026 scores and directional risk vetoes (`VETO_HIGH_DTC`, `AVOID_OVERNIGHT_BINARY`, `VETO_NEGATIVE_CATALYST`, `PARK_SPY_STRESS`, `SELL_MACRO_PANIC`); otherwise it seamlessly falls back to historical `three_cohort_v1` dates.
 
 ```json
 {
   "cohort": "sp500",
-  "session_date": "2024-05-28",
-  "positions": [{"ticker": "NVDA", "entry_date": "2024-04-01"}],
+  "positions": [{"ticker": "NVDA", "entry_date": "2026-11-15"}],
   "watchlist": ["MSFT", "AAPL"],
   "exclude_binary_biotech": true
 }
 ```
 
-- `session_date` is optional (defaults to the latest verified saved session in the bundle).
+- `session_date` is optional (defaults to the latest verified live shadow session when available, else the latest verified saved bundle session).
 - Out-of-universe symbols explicitly return `status: "out_of_universe"` and `combined_signal_action: "UNAVAILABLE"`.
 - Clients never send raw prices, headlines, or feature values (`extra="forbid"`, max `100` unique symbols across `positions` + `watchlist`).
 

@@ -106,15 +106,13 @@ Moving tested domain libraries out of `research_lane/`, `research/`, and `cataly
 
 ---
 
-## 4. Remaining Top Monoliths (`> 1,000` Lines — `35` Files Remaining, Down From `44`)
+## 4. Remaining Top Monoliths (`> 1,000` Lines — `20` Files Remaining, Down From `44`)
 
 | File | Lines | Notes / Next Refactor Window |
 |---|---:|---|
 | `collection/prospective_broker_actions.py` | 3,270 | Active collector; split transport, parser, and reconciliation when reopened. |
-| `catalyst_model_lab/archive_audit.py` | 2,682 | Offline lab audit; Wave 4B cleanup candidate. |
-| `research_lane/live_cohort.py` | 2,050 | Active live roster authority; split into `universe/live_authorities/` in Wave 4B after Dec 14 paper test. |
 | `swing/catalyst_lineage.py` | 1,934 | Frozen swing lineage; keep stable unless reopened. |
-| `catalyst_model_lab/historical_cohort.py` | 1,897 | Offline W1–W4 lab; Wave 4B cleanup candidate. |
-| `catalyst_model_lab/prospective_collector.py` | 1,658 | Active Windows scheduled capture; keep untouched until migrated in Wave 4B. |
-| `research_lane/{forward_evaluate,forward_record}.py` | 1,502 / 1,425 | Active Dec 14 paper experiment; consolidate into `cohorts/shadow/` + `governance/` in Wave 4B. |
-| `research_api/three_cohort_service.py` | 888 | Clean candidate to split into `bundle_service.py` + `monitor_service.py` (`<= 400L` each) in a follow-up pass. |
+| `swing/features/catalyst_decision_authority.py` | 1,565 | Active swing catalyst authority; split when reopened. |
+| `swing/datasets/issuer_event_family_cohort.py` | 1,528 | Active issuer-event cohort builder; split when reopened. |
+| `sources/spglobal/archive.py` | 1,440 | S&P Global archive reader; split when reopened. |
+| `research_api/three_cohort_service.py` | 907 | Live shadow logic already extracted to `live_shadow_service.py` (`339L`); split remaining bundle/monitor helpers when reopened. |
