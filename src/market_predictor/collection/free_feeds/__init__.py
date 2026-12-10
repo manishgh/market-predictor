@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from market_predictor.collection.free_feeds.cboe_vix_collector import collect_cboe_vix
 from market_predictor.collection.free_feeds.contracts import (
     FREE_FEED_MANIFEST_SCHEMA,
     FeedCollectionResult,
@@ -34,6 +35,7 @@ __all__ = [
     "FeedStatus",
     "FreeFeedsRunSummary",
     "collect_alpaca_opra_snapshots",
+    "collect_cboe_vix",
     "collect_finra_daily_short_volume",
     "collect_finra_short_interest",
     "collect_finviz_screener_snapshot",

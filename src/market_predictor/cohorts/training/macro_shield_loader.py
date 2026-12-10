@@ -19,9 +19,11 @@ from market_predictor.features.macro_regime import (
 
 FREE_FEEDS_MACRO_ETFS_DIR: Final[Path] = Path("data/raw/free_feeds/macro_regime/etfs")
 FREE_FEEDS_MACRO_FRED_DIR: Final[Path] = Path("data/raw/free_feeds/macro_regime/fred")
+FREE_FEEDS_MACRO_CBOE_PATH: Final[Path] = Path("data/raw/free_feeds/macro_regime/cboe/cboe_daily.parquet")
 COMBINED_ETF_BARS_FILENAME: Final[str] = "macro_etf_daily_bars.parquet"
 COMBINED_FRED_FILENAME: Final[str] = "fred_macro_observations.parquet"
 _ETF_DATE_COLUMNS: Final[tuple[str, ...]] = ("available_date", "session_date", "date")
+_VIX_DATE_COLUMNS: Final[tuple[str, ...]] = ("available_date", "session_date", "date")
 
 _MACRO_ETF_FILES: Final[tuple[tuple[str, str], ...]] = (
     ("HYG", "hyg_daily.parquet"),
@@ -41,6 +43,36 @@ def _read_parquet_frame(path: Path) -> pd.DataFrame | None:
 
 def _has_valid_etf_columns(df: pd.DataFrame) -> bool:
     return "close" in df.columns and any(col in df.columns for col in _ETF_DATE_COLUMNS)
+
+
+def resolve_vix_parquet_path(root: Path, vix_parquet: Path | None = None) -> Path:
+    """Resolve CBOE VIX/VIX3M parquet, preferring fresh free-feed output over legacy archive."""
+    if vix_parquet is not None:
+        return vix_parquet if vix_parquet.is_absolute() else root / vix_parquet
+    fresh = root / FREE_FEEDS_MACRO_CBOE_PATH
+    if fresh.is_file():
+        return fresh
+    return root / CBOE_VOL_INDICES_PATH
+
+
+def _normalize_vix_frame(raw_df: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Normalize free-feed (``vix_close``/``vix3m_close``) or legacy (``vix``/``vix3m``) CBOE frames."""
+    if raw_df is None or raw_df.empty:
+        return None
+    date_col = next((col for col in _VIX_DATE_COLUMNS if col in raw_df.columns), None)
+    vix_col = "vix_close" if "vix_close" in raw_df.columns else ("vix" if "vix" in raw_df.columns else None)
+    vix3m_col = (
+        "vix3m_close" if "vix3m_close" in raw_df.columns else ("vix3m" if "vix3m" in raw_df.columns else None)
+    )
+    if date_col is None or vix_col is None or vix3m_col is None:
+        return None
+    return pd.DataFrame(
+        {
+            "available_date": raw_df[date_col],
+            "vix": raw_df[vix_col],
+            "vix3m": raw_df[vix3m_col],
+        }
+    )
 
 
 def _unavailable_metadata(
@@ -188,20 +220,9 @@ def load_macro_2of3_stress_dates(
         name for name, frame in (("BAMLH0A0HYM2", fred_hy_oas), ("T10Y2Y", fred_t10y2y)) if frame is not None
     ]
 
-    resolved_vix = (
-        root / CBOE_VOL_INDICES_PATH
-        if vix_parquet is None
-        else (vix_parquet if vix_parquet.is_absolute() else root / vix_parquet)
-    )
-    raw_vix_df = _read_parquet_frame(resolved_vix)
-    vix_df: pd.DataFrame | None = None
-    if (
-        raw_vix_df is not None
-        and "vix" in raw_vix_df.columns
-        and "vix3m" in raw_vix_df.columns
-        and ("available_date" in raw_vix_df.columns or "session_date" in raw_vix_df.columns)
-    ):
-        vix_df = raw_vix_df
+    resolved_vix = resolve_vix_parquet_path(root, vix_parquet)
+    vix_df = _normalize_vix_frame(_read_parquet_frame(resolved_vix))
+    if vix_df is not None:
         input_hashes["cboe_vol_indices_sha256"] = file_sha256(resolved_vix)
 
     ordered_dates = sorted(dict.fromkeys(decision_dates))
@@ -241,7 +262,9 @@ def load_macro_2of3_stress_dates(
 __all__ = [
     "COMBINED_ETF_BARS_FILENAME",
     "COMBINED_FRED_FILENAME",
+    "FREE_FEEDS_MACRO_CBOE_PATH",
     "FREE_FEEDS_MACRO_ETFS_DIR",
     "FREE_FEEDS_MACRO_FRED_DIR",
     "load_macro_2of3_stress_dates",
+    "resolve_vix_parquet_path",
 ]

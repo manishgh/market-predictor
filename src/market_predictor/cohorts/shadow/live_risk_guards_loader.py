@@ -10,17 +10,17 @@ from pathlib import Path
 from typing import Any, Final, cast
 
 import pandas as pd
-import pyarrow.parquet as pq
 
 from market_predictor.cohorts.shadow.live_market_metrics import _clean_text, _opt_date, _opt_float
-from market_predictor.cohorts.training.contracts import CBOE_VOL_INDICES_PATH
 from market_predictor.cohorts.training.macro_shield_loader import (
     FREE_FEEDS_MACRO_ETFS_DIR,
     FREE_FEEDS_MACRO_FRED_DIR,
     _load_fred_series_frame,
     _load_macro_etf_frames,
+    _normalize_vix_frame,
     _read_parquet_frame,
     load_macro_2of3_stress_dates,
+    resolve_vix_parquet_path,
 )
 from market_predictor.cohorts.training.short_interest_guard_loader import (
     COLLECTOR_SI_GLOB,
@@ -62,25 +62,27 @@ class LiveMacroState:
 
 
 def _resolve_vix_backwardation_1d(root: Path, decision_date: date, vix_parquet: Path | None) -> bool | None:
-    resolved = (
-        root / CBOE_VOL_INDICES_PATH
-        if vix_parquet is None
-        else (vix_parquet if vix_parquet.is_absolute() else root / vix_parquet)
-    )
-    if not resolved.is_file():
+    resolved = resolve_vix_parquet_path(root, vix_parquet)
+    norm = _normalize_vix_frame(_read_parquet_frame(resolved))
+    if norm is None:
         return None
-    df = cast(Any, pq).read_table(resolved, use_threads=False).to_pandas()
-    dcol = "available_date" if "available_date" in df.columns else ("session_date" if "session_date" in df.columns else None)
-    if df.empty or dcol is None or "vix" not in df.columns or "vix3m" not in df.columns:
-        return None
-    sub = df[[dcol, "vix", "vix3m"]].copy()
-    sub["_d"] = pd.to_datetime(sub[dcol], errors="coerce").dt.date
+    sub = norm[["available_date", "vix", "vix3m"]].copy()
+    sub["_d"] = pd.to_datetime(sub["available_date"], errors="coerce").dt.date
     sub["vix"] = pd.to_numeric(sub["vix"], errors="coerce")
     sub["vix3m"] = pd.to_numeric(sub["vix3m"], errors="coerce")
-    sub = sub.loc[sub["_d"].notna() & (sub["_d"] <= decision_date) & sub["vix"].notna() & sub["vix3m"].notna()]
+    sub = sub.loc[
+        sub["_d"].notna()
+        & (sub["_d"] <= decision_date)
+        & sub["vix"].notna()
+        & sub["vix3m"].notna()
+        & (sub["vix"] > 0.0)
+        & (sub["vix"] < math.inf)
+        & (sub["vix3m"] > 0.0)
+        & (sub["vix3m"] < math.inf)
+    ]
     if sub.empty:
         return None
-    latest = sub.sort_values("_d").iloc[-1]
+    latest = sub.sort_values("_d", kind="stable").iloc[-1]
     if (decision_date - cast(date, latest["_d"])).days > MAX_MACRO_STALENESS_DAYS:
         return None
     return bool(float(latest["vix"]) > float(latest["vix3m"]))
@@ -111,12 +113,8 @@ def _macro_etf_fresh_and_has_signals(root: Path, trailing_dates: Sequence[date],
         fred_dir, series_id="T10Y2Y", single_filename="t10y2y.parquet",
         input_hashes={}, combined_cache=fred_cache,
     )
-    vix_path = (
-        root / CBOE_VOL_INDICES_PATH
-        if vix_parquet is None
-        else (vix_parquet if vix_parquet.is_absolute() else root / vix_parquet)
-    )
-    vix_df = _read_parquet_frame(vix_path)
+    vix_path = resolve_vix_parquet_path(root, vix_parquet)
+    vix_df = _normalize_vix_frame(_read_parquet_frame(vix_path))
     macro_df = build_causal_macro_regime_features(
         trailing_dates, fred_hy_oas=fred_hy, fred_t10y2y=fred_yc, etf_closes=etf_frames, vix_df=vix_df
     )

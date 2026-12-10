@@ -1,6 +1,6 @@
 schema_version = "market_predictor.run_config.v1"
 run_type = "free_data_collectors"
-description = "Daily and historical $0/month free data collectors (FRED macro, macro ETFs, FINRA short volume & short interest, Finviz Elite screener, IBKR SLB/WSH, Alpaca OPRA snapshots)."
+description = "Daily and historical $0/month free data collectors (FRED macro, macro ETFs, CBOE VIX/VIX3M, FINRA short volume & short interest, Finviz Elite screener, IBKR SLB/WSH, Alpaca OPRA snapshots)."
 
 output_root = "data/raw/free_feeds"
 fred_series = ["BAMLH0A0HYM2", "T10Y2Y"]
@@ -8,6 +8,7 @@ macro_etf_tickers = ["HYG", "IEF", "RSP", "SPY", "SGOV"]
 macro_history_start = 2016-01-04
 enable_fred_macro = true
 enable_macro_etfs = true
+enable_cboe_vix = true
 enable_finra_short_volume = true
 enable_finra_short_interest = true
 enable_finviz_screener = true

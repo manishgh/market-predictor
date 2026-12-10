@@ -30,6 +30,7 @@ from market_predictor.sources.alpaca_opra_snapshots import (
     OpraChainSnapshotFetchResult,
     parse_alpaca_opra_snapshot_payload,
 )
+from market_predictor.sources.cboe_vix import CboeVixSource
 from market_predictor.sources.finra_short import FinraShortSource
 from market_predictor.sources.finviz_screener import FinvizScreenerSource
 from market_predictor.sources.fred_macro import FredMacroSource
@@ -156,6 +157,7 @@ def test_free_data_collectors_toml_validates_and_hashes() -> None:
     assert cfg == any_cfg
     assert cfg.fred_series == ("BAMLH0A0HYM2", "T10Y2Y")
     assert cfg.macro_etf_tickers == ("HYG", "IEF", "RSP", "SPY", "SGOV")
+    assert cfg.enable_cboe_vix is True
     assert cfg.enable_ibkr_wsh_events is False
     assert len(cfg.config_sha256()) == 64
 
@@ -309,12 +311,15 @@ def test_runner_and_cli_orchestrate_feeds_and_invoke_memory_guard(
         {
             "BAMLH0A0HYM2": b"observation_date,BAMLH0A0HYM2\n2024-05-14,3.20\n",
             "T10Y2Y": b"observation_date,T10Y2Y\n2024-05-14,-0.30\n",
+            "VIX_History.csv": b"DATE,OPEN,HIGH,LOW,CLOSE\n05/14/2024,13.5,14.0,13.0,13.42\n05/15/2024,13.4,13.6,12.4,12.45\n",
+            "VIX3M_History.csv": b"DATE,OPEN,HIGH,LOW,CLOSE\n05/14/2024,15.1,15.3,14.8,15.05\n05/15/2024,15.0,15.1,14.5,14.62\n",
         }
     )
     cfg = FreeDataCollectorsRunConfig(
         output_root=tmp_path,
         enable_fred_macro=True,
         enable_macro_etfs=False,
+        enable_cboe_vix=True,
         enable_finra_short_volume=False,
         enable_finra_short_interest=False,
         enable_finviz_screener=True,
@@ -327,18 +332,21 @@ def test_runner_and_cli_orchestrate_feeds_and_invoke_memory_guard(
         cfg,
         session_date=date(2024, 5, 15),
         fred_source=FredMacroSource(client=client),  # type: ignore[arg-type]
+        cboe_vix_source=CboeVixSource(client=client),  # type: ignore[arg-type]
         finviz_source=FinvizScreenerSource(auth_token=None),
         ibkr_wsh_source=IbkrWshEventsSource(gateway_url=None),
         memory_guard=guarded_stages.append,
     )
     statuses = {r.feed_name: r.status for r in summary.results}
     assert statuses["fred_macro"] == "complete"
+    assert statuses["cboe_vix"] == "complete"
     assert statuses["finviz_screener"] == "environment_pending"
     assert statuses["ibkr_wsh_events"] == "environment_pending"
     assert statuses["macro_etfs"] == "skipped"
     assert summary.overall_status == "environment_pending"
     assert guarded_stages == [
         "free_feeds:fred_macro",
+        "free_feeds:cboe_vix",
         "free_feeds:finviz_screener",
         "free_feeds:ibkr_wsh_events",
     ]

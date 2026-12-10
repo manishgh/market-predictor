@@ -292,6 +292,7 @@ class FreeDataCollectorsRunConfig(BaseRunConfig):
     macro_history_start: date = date(2016, 1, 4)
     enable_fred_macro: bool = True
     enable_macro_etfs: bool = True
+    enable_cboe_vix: bool = True
     enable_finra_short_volume: bool = True
     enable_finra_short_interest: bool = True
     enable_finviz_screener: bool = True

@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from market_predictor.collection.free_feeds.cboe_vix_collector import collect_cboe_vix
 from market_predictor.collection.free_feeds.contracts import (
     FeedCollectionResult,
     FreeFeedsRunSummary,
@@ -36,6 +37,7 @@ from market_predictor.core.runtime_memory import guard as default_memory_guard
 from market_predictor.heavy_jobs import heavy_job_lease
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.alpaca_opra_snapshots import AlpacaOpraSnapshotSource
+from market_predictor.sources.cboe_vix import CboeVixSource
 from market_predictor.sources.finra_short import FinraShortSource
 from market_predictor.sources.finviz_screener import FinvizScreenerSource
 from market_predictor.sources.fred_macro import FredMacroSource
@@ -85,6 +87,7 @@ def run_free_data_collectors(
     config_path: Path | None = None,
     fred_source: FredMacroSource | None = None,
     alpaca_source: AlpacaSource | None = None,
+    cboe_vix_source: CboeVixSource | None = None,
     finra_source: FinraShortSource | None = None,
     finviz_source: FinvizScreenerSource | None = None,
     ibkr_borrow_source: IbkrShortBorrowSource | None = None,
@@ -144,6 +147,22 @@ def run_free_data_collectors(
             )
         else:
             results.append(_skipped("macro_etfs", datetime.now(UTC)))
+
+        if config.enable_cboe_vix:
+            memory_guard("free_feeds:cboe_vix")
+            results.append(
+                _run_isolated(
+                    "cboe_vix",
+                    lambda: collect_cboe_vix(
+                        output_root=config.output_root,
+                        start_date=config.macro_history_start,
+                        end_date=resolved_session,
+                        source=cboe_vix_source,
+                    ),
+                )
+            )
+        else:
+            results.append(_skipped("cboe_vix", datetime.now(UTC)))
 
         if config.enable_finra_short_volume:
             memory_guard("free_feeds:finra_short_volume")
