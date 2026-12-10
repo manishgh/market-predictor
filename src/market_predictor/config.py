@@ -28,6 +28,12 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("FINVIZ_ELITE_AUTH", "FINVIZ_API_KEY", "finviz_elite_auth"),
     )
+    fred_api_key: SecretStr | None = Field(default=None, alias="FRED_API_KEY")
+    ibkr_gateway_url: str | None = Field(default=None, alias="IBKR_GATEWAY_URL")
+    ibkr_shortstock_ftp_host: str = Field(
+        default="ftp3.interactivebrokers.com",
+        alias="IBKR_SHORTSTOCK_FTP_HOST",
+    )
     finbert_model: str = Field(default="ProsusAI/finbert", alias="FINBERT_MODEL")
     azure_storage_connection_string: SecretStr | None = Field(
         default=None,
@@ -141,6 +147,18 @@ class Settings(BaseSettings):
     @property
     def finviz_elite_auth_value(self) -> str | None:
         return _secret_value(self.finviz_elite_auth)
+
+    @property
+    def fred_api_key_value(self) -> str | None:
+        return _secret_value(self.fred_api_key)
+
+    @property
+    def has_finviz_elite(self) -> bool:
+        return bool(self.finviz_elite_auth_value)
+
+    @property
+    def has_ibkr_gateway(self) -> bool:
+        return bool(self.ibkr_gateway_url and self.ibkr_gateway_url.strip())
 
     @property
     def azure_storage_connection_string_value(self) -> str | None:

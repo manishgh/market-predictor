@@ -13,6 +13,7 @@ from market_predictor.core.run_config import (
     ApiServerRunConfig,
     ExclusionEntry,
     ExclusionsRunConfig,
+    FreeDataCollectorsRunConfig,
     MidcapLiquidRunConfig,
     ShadowDailyRunConfig,
     Sp500TwoSignalRunConfig,
@@ -35,6 +36,7 @@ RUNS_DIR = REPO_ROOT / "configs" / "runs"
         ("exclusions.toml", ExclusionsRunConfig),
         ("shadow_daily.toml", ShadowDailyRunConfig),
         ("api_server.toml", ApiServerRunConfig),
+        ("free_data_collectors.toml", FreeDataCollectorsRunConfig),
     ],
 )
 def test_repository_run_configs_validate_and_hash_deterministically(

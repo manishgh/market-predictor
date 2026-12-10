@@ -7,6 +7,8 @@ Subpackages:
 - ``intraday``: Day-1 gap confirmation and risk-normalization features.
 - ``signals``: Pure Two-Signal technical/catalyst evaluators and zero-fit continuous momentum estimator.
 - ``options_regime``: CBOE VIX term-structure features and OPRA Black-Scholes pricing / bar helpers.
+- ``macro_regime``: Causal FRED/ETF credit, yield-curve, breadth, and SGOV cash-carry features.
+- ``short_interest``: Causal FINRA short-volume/short-interest features and short-borrow crowding guards.
 """
 
 from __future__ import annotations
@@ -14,8 +16,10 @@ from __future__ import annotations
 from market_predictor.features import (
     fundamentals,
     intraday,
+    macro_regime,
     options_regime,
     panel,
+    short_interest,
     signals,
     technical,
 )
@@ -23,8 +27,10 @@ from market_predictor.features import (
 __all__ = [
     "fundamentals",
     "intraday",
+    "macro_regime",
     "options_regime",
     "panel",
+    "short_interest",
     "signals",
     "technical",
 ]

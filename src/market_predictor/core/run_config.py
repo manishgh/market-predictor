@@ -255,6 +255,35 @@ class ExclusionsRunConfig(BaseRunConfig):
         }
 
 
+class FreeDataCollectorsRunConfig(BaseRunConfig):
+    """Configuration for ``python -m market_predictor.collection.free_feeds``."""
+
+    run_type: Literal["free_data_collectors"] = "free_data_collectors"
+    output_root: Path = Path("data/raw/free_feeds")
+    fred_series: tuple[str, ...] = ("BAMLH0A0HYM2", "T10Y2Y")
+    macro_etf_tickers: tuple[str, ...] = ("HYG", "IEF", "RSP", "SPY", "SGOV")
+    macro_history_start: date = date(2016, 1, 4)
+    enable_fred_macro: bool = True
+    enable_macro_etfs: bool = True
+    enable_finra_short_volume: bool = True
+    enable_finra_short_interest: bool = True
+    enable_finviz_screener: bool = True
+    enable_ibkr_short_borrow: bool = True
+    enable_ibkr_wsh_events: bool = False
+    enable_alpaca_opra_snapshots: bool = True
+    opra_max_tickers: int = Field(default=50, ge=1, le=500)
+    finviz_screener_view: int = Field(default=152, ge=100, le=200)
+    use_heavy_job_lease: bool = True
+
+    @field_validator("fred_series", "macro_etf_tickers")
+    @classmethod
+    def _normalize_symbol_tuple(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(dict.fromkeys(item.strip().upper() for item in values if item.strip()))
+        if not cleaned:
+            raise ValueError("symbol tuple must contain at least one non-empty symbol.")
+        return cleaned
+
+
 RUN_CONFIG_TYPES: dict[str, type[BaseRunConfig]] = {
     "three_cohort_training": ThreeCohortTrainingRunConfig,
     "sp500_two_signal": Sp500TwoSignalRunConfig,
@@ -262,6 +291,7 @@ RUN_CONFIG_TYPES: dict[str, type[BaseRunConfig]] = {
     "exclusions": ExclusionsRunConfig,
     "shadow_daily": ShadowDailyRunConfig,
     "api_server": ApiServerRunConfig,
+    "free_data_collectors": FreeDataCollectorsRunConfig,
 }
 
 
@@ -295,6 +325,7 @@ __all__ = [
     "ExclusionEntry",
     "ExclusionReasonCode",
     "ExclusionsRunConfig",
+    "FreeDataCollectorsRunConfig",
     "MIN_FORWARD_EXCLUSION_DATE",
     "MidcapLiquidRunConfig",
     "RUN_CONFIG_SCHEMA",
