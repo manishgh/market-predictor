@@ -136,6 +136,7 @@ def run_shadow_smoke_check_from_bundle(
     sp500_config: Sp500TwoSignalRunConfig | None = None,
     midcap_macro_shield_mode: MacroStressShieldMode | None = None,
     sp500_defensive_asset: DefensiveAsset | None = None,
+    midcap_max_finra_days_to_cover: float | None = None,
 ) -> dict[str, Any]:
     """Read-only bundle smoke check: build, record, verify a shadow snapshot and run the shadow-mode guard."""
     if isinstance(top_k, bool) or top_k < 1:
@@ -152,6 +153,11 @@ def run_shadow_smoke_check_from_bundle(
         sp500_defensive_asset
         if sp500_defensive_asset is not None
         else (sp500_config.defensive_asset if sp500_config is not None else None)
+    )
+    resolved_midcap_max_dtc: float | None = (
+        midcap_max_finra_days_to_cover
+        if midcap_max_finra_days_to_cover is not None
+        else (midcap_config.max_finra_days_to_cover if midcap_config is not None else None)
     )
 
     verify_three_cohort_bundle(bundle_dir)
@@ -310,6 +316,7 @@ def run_shadow_smoke_check_from_bundle(
         expected_bundle_manifest_sha256=bundle_manifest_sha256,
         midcap_macro_shield_mode=resolved_midcap_shield,
         sp500_defensive_asset=resolved_sp500_defensive,
+        midcap_max_finra_days_to_cover=resolved_midcap_max_dtc,
     )
     snapshot_dir = output_dir / selected_date_str
     verified = verify_shadow_snapshot(

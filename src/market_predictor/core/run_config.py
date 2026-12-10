@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tomllib
 from collections.abc import Set as AbstractSet
 from datetime import date
@@ -124,7 +125,20 @@ class MidcapLiquidRunConfig(BaseRunConfig):
     enable_vix_panic_shield: bool = True
     macro_stress_shield_mode: MacroStressShieldMode = "macro_2of3"
     defensive_asset: DefensiveAsset = "SPY"
+    max_finra_days_to_cover: float | None = 10.0
     cost_bps_per_side: float = Field(default=25.0, ge=0.0, le=200.0)
+
+    @field_validator("max_finra_days_to_cover", mode="before")
+    @classmethod
+    def _validate_max_finra_days_to_cover(cls, value: object) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"max_finra_days_to_cover must be a positive finite float or None, got {value!r}.")
+        parsed = float(value)
+        if not math.isfinite(parsed) or parsed <= 0.0:
+            raise ValueError(f"max_finra_days_to_cover must be finite and > 0.0, got {value!r}.")
+        return parsed
 
     @property
     def effective_macro_shield_mode(self) -> MacroStressShieldMode:

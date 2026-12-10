@@ -42,8 +42,9 @@ def evaluate_cross_sectional_portfolios(
     settlements: Sequence[DocumentarySettlement],
     vix_backwardation_dates: frozenset[str],
     macro_2of3_stress_dates: frozenset[str] | None = None,
+    midcap_dtc_veto_keys: frozenset[tuple[str, str]] | None = None,
 ) -> dict[str, PortfolioAuditOutcome]:
-    """Run all standalone, Core-70/30, hysteresis-buffered, VIX-shield, and 2-of-3 macro-shield portfolios."""
+    """Run all standalone, Core-70/30, hysteresis-buffered, VIX-shield, macro-shield, and DTC-veto portfolios."""
     cost_cs = CostModel(sp500_cost_bps=10.0, midcap_cost_bps=25.0, spy_cost_bps=2.0)
 
     def _cs_cfg(
@@ -234,6 +235,38 @@ def evaluate_cross_sectional_portfolios(
                 macro_2of3_stress_dates,
             )
         )
+        if midcap_dtc_veto_keys is not None:
+            dtc_veto_mask = np.asarray(
+                [
+                    (dec_d, tk.strip().upper()) in midcap_dtc_veto_keys
+                    for dec_d, tk in zip(cs_21_dataset.decision_dates, cs_21_dataset.tickers, strict=True)
+                ],
+                dtype=bool,
+            )
+            mid2b_dtc_vetoed_candidates = _build_scheduled_positions_from_arrays(
+                entry_dates=cs_21_dataset.entry_dates,
+                exit_dates=cs_21_dataset.exit_dates,
+                security_ids=cs_21_dataset.security_ids,
+                tickers=cs_21_dataset.tickers,
+                cohorts=cs_21_dataset.cohorts,
+                scores=best_midcap.oos_time_block_scores,
+                binary_biotech=cs_21_dataset.binary_biotech,
+                entry_unadjusted_prices=cs_21_dataset.entry_unadjusted_prices,
+                row_mask=mid2b_mask & ~dtc_veto_mask,
+            )
+            specs.append(
+                (
+                    "core_70_spy_30_midcap_buffered_macro_2of3_dtc_veto",
+                    (
+                        f"Core 70% SPY plus 30% mid-cap liquid ($2B) 21-session hysteresis-buffered sleeve "
+                        f"({best_midcap.model_name}, hold_rank_buffer=50) with causal 2-of-3 macro stress "
+                        "shield and FINRA high days-to-cover veto excluding crowded shorts."
+                    ),
+                    mid2b_dtc_vetoed_candidates,
+                    midcap_core_buffered_cfg,
+                    macro_2of3_stress_dates,
+                )
+            )
 
     for label, desc, cands, cfg, park_dates in specs:
         portfolios[label] = run_audited_portfolio_simulation(

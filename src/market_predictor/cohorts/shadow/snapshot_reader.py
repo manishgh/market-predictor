@@ -213,12 +213,15 @@ def verify_shadow_snapshot(
 
         candidate_counts[cohort_name] = len(validated_payload.candidates)
 
-    verified_policy: dict[str, str] | None = None
+    verified_policy: dict[str, str | float] | None = None
     if "policy_provenance" in manifest:
         raw_policy = manifest["policy_provenance"]
         if not isinstance(raw_policy, Mapping) or not raw_policy:
             raise ValueError("Shadow snapshot _manifest.json policy_provenance must be a non-empty JSON object")
-        unknown_keys = sorted(set(raw_policy.keys()) - {"midcap_macro_shield_mode", "sp500_defensive_asset"})
+        unknown_keys = sorted(
+            set(raw_policy.keys())
+            - {"midcap_macro_shield_mode", "sp500_defensive_asset", "midcap_max_finra_days_to_cover"}
+        )
         if unknown_keys:
             raise ValueError(f"Shadow snapshot policy_provenance contains unknown keys: {unknown_keys}")
         null_keys = sorted(str(k) for k, v in raw_policy.items() if v is None)
@@ -227,6 +230,7 @@ def verify_shadow_snapshot(
         verified_policy = _normalize_policy_provenance(
             midcap_macro_shield_mode=raw_policy.get("midcap_macro_shield_mode"),
             sp500_defensive_asset=raw_policy.get("sp500_defensive_asset"),
+            midcap_max_finra_days_to_cover=raw_policy.get("midcap_max_finra_days_to_cover"),
         )
 
     result: dict[str, Any] = {

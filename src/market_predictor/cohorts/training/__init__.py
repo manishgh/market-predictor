@@ -30,6 +30,9 @@ from market_predictor.cohorts.training.portfolio_evaluation import (
     run_audited_portfolio_simulation,
 )
 from market_predictor.cohorts.training.runner import run_three_cohort_training
+from market_predictor.cohorts.training.short_interest_guard_loader import (
+    load_causal_midcap_dtc_veto_keys,
+)
 from market_predictor.cohorts.training.wider_panel_loader import (
     WIDER_UNIVERSE_DIRECTORY,
     load_wider_universe_data,
@@ -81,6 +84,7 @@ __all__ = [
     "compute_feature_contract_sha256",
     "evaluate_cohort_acceptance_gates",
     "evaluate_cross_sectional_portfolios",
+    "load_causal_midcap_dtc_veto_keys",
     "load_macro_2of3_stress_dates",
     "load_wider_universe_data",
     "main",

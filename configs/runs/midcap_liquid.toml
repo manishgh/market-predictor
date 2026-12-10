@@ -16,4 +16,5 @@ sleeve_weight = 0.30
 enable_vix_panic_shield = true
 macro_stress_shield_mode = "macro_2of3"
 defensive_asset = "SPY"
+max_finra_days_to_cover = 10.0
 cost_bps_per_side = 25.0

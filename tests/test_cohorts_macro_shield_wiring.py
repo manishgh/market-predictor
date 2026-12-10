@@ -210,7 +210,11 @@ def test_shadow_snapshot_policy_provenance_tamper_and_cli(
         midcap_config=MidcapLiquidRunConfig(macro_stress_shield_mode="macro_2of3"),
         sp500_config=Sp500TwoSignalRunConfig(defensive_asset="SGOV"),
     )
-    expected_prov = {"midcap_macro_shield_mode": "macro_2of3", "sp500_defensive_asset": "SGOV"}
+    expected_prov = {
+        "midcap_macro_shield_mode": "macro_2of3",
+        "midcap_max_finra_days_to_cover": 10.0,
+        "sp500_defensive_asset": "SGOV",
+    }
     assert result["policy_provenance"] == expected_prov
     assert result["verification"]["research_only"] is True and result["verification"]["actionable"] is False
     assert result["verification"]["policy_provenance"] == expected_prov
@@ -237,4 +241,8 @@ def test_shadow_snapshot_policy_provenance_tamper_and_cli(
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["research_only"] is True and summary["actionable"] is False
-    assert summary["policy_provenance"] == {"midcap_macro_shield_mode": "macro_2of3", "sp500_defensive_asset": "SPY"}
+    assert summary["policy_provenance"] == {
+        "midcap_macro_shield_mode": "macro_2of3",
+        "midcap_max_finra_days_to_cover": 10.0,
+        "sp500_defensive_asset": "SPY",
+    }

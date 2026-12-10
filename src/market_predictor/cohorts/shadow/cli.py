@@ -76,7 +76,7 @@ def main(
         "--midcap-config",
         type=Path,
         default=None,
-        help="Optional MidcapLiquidRunConfig TOML (e.g. configs/runs/midcap_liquid.toml) for macro shield provenance.",
+        help="Optional MidcapLiquidRunConfig TOML (e.g. configs/runs/midcap_liquid.toml) for macro shield and FINRA DTC guard provenance.",
     )
     parser.add_argument(
         "--sp500-config",

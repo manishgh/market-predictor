@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import gc
-import json
-from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
@@ -44,12 +42,14 @@ from market_predictor.cohorts.training.report_writer import (
     build_three_cohort_bundle_payloads,
     write_training_report_and_trial_log,
 )
+from market_predictor.cohorts.training.short_interest_guard_loader import load_causal_midcap_dtc_veto_keys
 from market_predictor.cohorts.training.source_loaders import (
     _build_pit_ticker_lookup,
     _load_documentary_settlements,
     _load_sec_filings_and_8k_maps,
     _load_submissions_meta_map,
     _load_vix_backwardation_dates,
+    _make_company_facts_loader,
 )
 from market_predictor.cohorts.training.wider_panel_loader import (
     WIDER_UNIVERSE_DIRECTORY,
@@ -92,17 +92,14 @@ def run_three_cohort_training(
     check_development_end(development_end, unseal_final_test_period=False)
     paths = EvidencePaths(root, data_root)
     project_root = paths.project_root
-    runtime = heavy_job_runtime_dir()
-    runtime_path = runtime if runtime.is_absolute() else project_root / runtime
+    def _abs(p: Path) -> Path:
+        return p if p.is_absolute() else project_root / p
 
-    resolved_bundle_dir = bundle_dir if bundle_dir.is_absolute() else project_root / bundle_dir
-    resolved_report_dir = report_dir if report_dir.is_absolute() else project_root / report_dir
-    resolved_hist_ep = (
-        historical_episodes_path if historical_episodes_path.is_absolute() else project_root / historical_episodes_path
-    )
-    resolved_ext_ep = (
-        november_extension_path if november_extension_path.is_absolute() else project_root / november_extension_path
-    )
+    runtime_path = _abs(heavy_job_runtime_dir())
+    resolved_bundle_dir = _abs(bundle_dir)
+    resolved_report_dir = _abs(report_dir)
+    resolved_hist_ep = _abs(historical_episodes_path)
+    resolved_ext_ep = _abs(november_extension_path)
 
     lease_ctx = heavy_job_lease(COMMAND_NAME, runtime_dir=runtime_path) if use_heavy_job_lease else nullcontext()
     with lease_ctx:
@@ -134,15 +131,7 @@ def run_three_cohort_training(
             if fpath.is_file():
                 input_hashes[key_name] = file_sha256(fpath)
 
-        def _facts_loader(cik: str) -> Mapping[str, Any] | None:
-            fpath = wider_data.company_facts_paths.get(cik)
-            if fpath is None or not fpath.is_file():
-                return None
-            try:
-                loaded = json.loads(fpath.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                return None
-            return loaded if isinstance(loaded, Mapping) else None
+        _facts_loader = _make_company_facts_loader(wider_data.company_facts_paths)
 
         ticker_to_sid: dict[str, str] = {}
         for sid in wider_data.panel.security_ids:
@@ -238,9 +227,7 @@ def run_three_cohort_training(
         best_midcap = _select_best_model_for_cohort(cs_21_outcomes, "midcap_liquid", model_order)
         best_pooled = cs_21_outcomes["hgbr_pooled_sec_content"]
 
-        resolved_cboe_path = (
-            CBOE_VOL_INDICES_PATH if CBOE_VOL_INDICES_PATH.is_absolute() else project_root / CBOE_VOL_INDICES_PATH
-        )
+        resolved_cboe_path = _abs(CBOE_VOL_INDICES_PATH)
         vix_backwardation_dates, vix_regime_audit = _load_vix_backwardation_dates(
             resolved_cboe_path,
             development_end=development_end,
@@ -255,6 +242,15 @@ def run_three_cohort_training(
         )
         input_hashes.update(macro_2of3_audit.get("input_sha256", {}))
         macro_park_dates = macro_2of3_dates if bool(macro_2of3_audit.get("available")) else None
+
+        cs_decision_dates = [date.fromisoformat(d) for d in dict.fromkeys(cs_21_dataset.decision_dates)]
+        dtc_veto_keys, midcap_dtc_guard_audit = load_causal_midcap_dtc_veto_keys(
+            project_root,
+            decision_dates=cs_decision_dates,
+            max_days_to_cover=10.0,
+        )
+        input_hashes.update(midcap_dtc_guard_audit.get("input_sha256", {}))
+        midcap_dtc_vetos = dtc_veto_keys if bool(midcap_dtc_guard_audit.get("available")) else None
 
         all_sessions = _session_iso_strings(wider_data.panel.sessions)
         start_row = int(np.searchsorted(wider_data.panel.sessions, np.datetime64(decision_start, "D"), side="left"))
@@ -281,6 +277,7 @@ def run_three_cohort_training(
             settlements=settlements,
             vix_backwardation_dates=vix_backwardation_dates,
             macro_2of3_stress_dates=macro_park_dates,
+            midcap_dtc_veto_keys=midcap_dtc_vetos,
         )
         guard("after cross-sectional funded portfolios")
         release_unused_process_memory()
@@ -380,6 +377,7 @@ def run_three_cohort_training(
             earn_audit=earn_audit,
             vix_regime_audit=vix_regime_audit,
             macro_2of3_regime_audit=macro_2of3_audit,
+            midcap_finra_dtc_guard_audit=midcap_dtc_guard_audit,
             cs_21_outcomes=cs_21_outcomes,
             cs_10_outcomes=cs_10_outcomes,
             earn_outcomes=earn_outcomes,

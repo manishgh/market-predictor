@@ -290,11 +290,28 @@ def _load_vix_backwardation_dates(
     }
 
 
+def _make_company_facts_loader(
+    company_facts_paths: Mapping[str, Path],
+) -> Callable[[str], Mapping[str, Any] | None]:
+    def _load(cik: str) -> Mapping[str, Any] | None:
+        fpath = company_facts_paths.get(cik)
+        if fpath is None or not fpath.is_file():
+            return None
+        try:
+            loaded = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return loaded if isinstance(loaded, Mapping) else None
+
+    return _load
+
+
 __all__ = [
     "_build_pit_ticker_lookup",
     "_load_documentary_settlements",
     "_load_sec_filings_and_8k_maps",
     "_load_submissions_meta_map",
     "_load_vix_backwardation_dates",
+    "_make_company_facts_loader",
     "_slim_company_facts_for_date_queries",
 ]

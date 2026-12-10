@@ -31,8 +31,9 @@ _VALID_DEFENSIVE_ASSETS: Final[frozenset[str]] = frozenset({"SPY", "SGOV"})
 def _normalize_policy_provenance(
     midcap_macro_shield_mode: object = None,
     sp500_defensive_asset: object = None,
-) -> dict[str, str]:
-    out: dict[str, str] = {}
+    midcap_max_finra_days_to_cover: object = None,
+) -> dict[str, str | float]:
+    out: dict[str, str | float] = {}
     if midcap_macro_shield_mode is not None:
         if not isinstance(midcap_macro_shield_mode, str) or midcap_macro_shield_mode not in _VALID_MACRO_SHIELD_MODES:
             raise ValueError(f"Invalid midcap_macro_shield_mode: {midcap_macro_shield_mode!r}")
@@ -41,6 +42,13 @@ def _normalize_policy_provenance(
         if not isinstance(sp500_defensive_asset, str) or sp500_defensive_asset not in _VALID_DEFENSIVE_ASSETS:
             raise ValueError(f"Invalid sp500_defensive_asset: {sp500_defensive_asset!r}")
         out["sp500_defensive_asset"] = sp500_defensive_asset
+    if midcap_max_finra_days_to_cover is not None:
+        if isinstance(midcap_max_finra_days_to_cover, bool) or not isinstance(midcap_max_finra_days_to_cover, (int, float)):
+            raise ValueError(f"Invalid midcap_max_finra_days_to_cover: {midcap_max_finra_days_to_cover!r}")
+        dtc_val = float(midcap_max_finra_days_to_cover)
+        if not math.isfinite(dtc_val) or dtc_val <= 0.0:
+            raise ValueError(f"Invalid midcap_max_finra_days_to_cover: {midcap_max_finra_days_to_cover!r}")
+        out["midcap_max_finra_days_to_cover"] = dtc_val
     return out
 
 

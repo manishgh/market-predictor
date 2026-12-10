@@ -43,11 +43,13 @@ def record_three_cohort_shadow_snapshot(
     expected_bundle_manifest_sha256: str | None = None,
     midcap_macro_shield_mode: MacroStressShieldMode | None = None,
     sp500_defensive_asset: DefensiveAsset | None = None,
+    midcap_max_finra_days_to_cover: float | None = None,
 ) -> dict[str, Any]:
     """Record an immutable, SHA-256-verified pre-entry three-cohort shadow snapshot."""
     policy_provenance = _normalize_policy_provenance(
         midcap_macro_shield_mode=midcap_macro_shield_mode,
         sp500_defensive_asset=sp500_defensive_asset,
+        midcap_max_finra_days_to_cover=midcap_max_finra_days_to_cover,
     )
     verified_bundle = verify_three_cohort_bundle(bundle_dir)
     top_manifest_path = bundle_dir / "manifest.json"

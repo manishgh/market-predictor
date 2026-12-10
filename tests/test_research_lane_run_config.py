@@ -88,7 +88,17 @@ def test_macro_shield_and_defensive_asset_run_config_fields_and_validation() -> 
     assert midcap_cfg.macro_stress_shield_mode == "macro_2of3"
     assert midcap_cfg.defensive_asset == "SPY"
     assert midcap_cfg.effective_macro_shield_mode == "macro_2of3"
+    assert midcap_cfg.max_finra_days_to_cover == 10.0
     assert sp500_cfg.defensive_asset == "SPY"
+
+    # max_finra_days_to_cover accepts default 10.0, None, or positive finite float/int; rejects bool/<=0/non-finite
+    assert MidcapLiquidRunConfig().max_finra_days_to_cover == 10.0
+    assert MidcapLiquidRunConfig(max_finra_days_to_cover=None).max_finra_days_to_cover is None
+    assert MidcapLiquidRunConfig(max_finra_days_to_cover=7.5).max_finra_days_to_cover == 7.5
+    assert MidcapLiquidRunConfig(max_finra_days_to_cover=12).max_finra_days_to_cover == 12.0
+    for bad_dtc in (0.0, -5.0, True, False, float("nan"), float("inf"), "10.0"):
+        with pytest.raises(ValidationError):
+            MidcapLiquidRunConfig.model_validate({"max_finra_days_to_cover": bad_dtc})
 
     # Backward compatibility: disabling enable_vix_panic_shield forces effective mode to "none"
     disabled_shield = MidcapLiquidRunConfig(
