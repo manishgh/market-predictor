@@ -101,6 +101,7 @@ def collect_finra_short_interest(
     fetched = finra.fetch_short_interest(
         symbols=symbols,
         settlement_date=settlement_date,
+        as_of_date=session_date,
         limit=limit,
     )
     out_dir = output_root / "finra_short" / "short_interest" / session_date.isoformat()

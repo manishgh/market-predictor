@@ -16,7 +16,7 @@ import pandas as pd
 from market_predictor.evidence.hashing import file_sha256
 from market_predictor.evidence.io import write_json_atomic
 
-FeedStatus = Literal["complete", "environment_pending", "skipped"]
+FeedStatus = Literal["complete", "environment_pending", "skipped", "failed"]
 FREE_FEED_MANIFEST_SCHEMA: Final[str] = "market_predictor.free_feed_manifest.v1"
 
 
@@ -64,6 +64,8 @@ class FreeFeedsRunSummary:
         statuses = {item.status for item in self.results}
         if not statuses or statuses == {"skipped"}:
             return "skipped"
+        if "failed" in statuses:
+            return "failed"
         if "environment_pending" in statuses:
             return "environment_pending"
         return "complete"
@@ -80,6 +82,7 @@ class FreeFeedsRunSummary:
             "counts": {
                 "complete": sum(1 for r in self.results if r.status == "complete"),
                 "environment_pending": sum(1 for r in self.results if r.status == "environment_pending"),
+                "failed": sum(1 for r in self.results if r.status == "failed"),
                 "skipped": sum(1 for r in self.results if r.status == "skipped"),
             },
             "feeds": [item.to_dict() for item in self.results],

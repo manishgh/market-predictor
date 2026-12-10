@@ -367,3 +367,22 @@ def test_fred_rejects_zero_publication_lag() -> None:
         parse_fred_csv("observation_date,T10Y2Y\n2024-05-03,-0.30\n", "T10Y2Y", publication_lag_sessions=0)
     with pytest.raises(ValueError, match="publication_lag_sessions"):
         parse_fred_api_observations({"observations": []}, "T10Y2Y", publication_lag_sessions=0)
+
+
+def test_finviz_us_datetime_earnings_and_fractional_finra_volume() -> None:
+    assert parse_finviz_earnings_date("11/23/2026 4:30:00 PM", reference_date=date(2026, 12, 9)) == (
+        date(2026, 11, 23),
+        "AMC",
+    )
+    assert parse_finviz_earnings_date("11/11/2026 8:30:00 AM", reference_date=date(2026, 12, 9)) == (
+        date(2026, 11, 11),
+        "BMO",
+    )
+    rows = parse_finra_daily_short_volume(
+        "Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n"
+        "20240515|A|306513.965665|154.0|600000.5|B,Q,N\n",
+        date(2024, 5, 15),
+    )
+    assert len(rows) == 1
+    assert rows[0].short_volume == 306514
+    assert rows[0].total_volume == 600000

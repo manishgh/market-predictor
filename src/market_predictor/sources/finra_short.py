@@ -9,13 +9,16 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Final
 
-from market_predictor.core.calendar import resolve_xnys_session_clock
+from market_predictor.core.calendar import get_xnys_calendar, resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.sources.http import HttpClient
 
 FINRA_REGSHO_DAILY_URL_TEMPLATE: Final[str] = "https://cdn.finra.org/equity/regsho/daily/CNMSshvol{yyyymmdd}.txt"
-FINRA_EQUITY_SHORT_INTEREST_URL: Final[str] = "https://api.finra.org/data/group/otcMarket/name/equityShortInterest"
+FINRA_EQUITY_SHORT_INTEREST_URL: Final[str] = (
+    "https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest"
+)
 DEFAULT_REGSHO_PUBLICATION_DELAY_MINUTES: Final[int] = 120
+FINRA_RULE_4560_MIN_DISSEMINATION_SESSIONS: Final[int] = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,18 +101,6 @@ class FinraShortInterestFetchResult:
     records: tuple[FinraShortInterestRecord, ...]
 
 
-def _opt_int(raw: object) -> int | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    text = str(raw).strip().replace(",", "")
-    if not text or text.upper() in {"NA", "N/A", "-"}:
-        return None
-    try:
-        return int(float(text))
-    except ValueError:
-        return None
-
-
 def _opt_float(raw: object) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -121,6 +112,11 @@ def _opt_float(raw: object) -> float | None:
     except ValueError:
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _opt_int(raw: object) -> int | None:
+    val = _opt_float(raw)
+    return round(val) if val is not None else None
 
 
 def _parse_iso_date(raw: object, *, field_name: str) -> date:
@@ -168,11 +164,12 @@ def parse_finra_daily_short_volume(
                 f"FINRA daily short volume file for {session_date.isoformat()} contains mismatched row date {parts[0]}"
             )
         symbol = parts[1].upper()
-        short_vol, short_exempt, total_vol = _opt_int(parts[2]), _opt_int(parts[3]), _opt_int(parts[4])
-        if not symbol or short_vol is None or short_exempt is None or total_vol is None:
+        raw_s, raw_e, raw_t = _opt_float(parts[2]), _opt_float(parts[3]), _opt_float(parts[4])
+        if not symbol or raw_s is None or raw_e is None or raw_t is None:
             continue
-        if short_vol < 0 or short_exempt < 0 or total_vol < 0:
+        if raw_s < 0.0 or raw_e < 0.0 or raw_t < 0.0:
             continue
+        short_vol, short_exempt, total_vol = round(raw_s), round(raw_e), round(raw_t)
         market_code = parts[5].upper() if len(parts) >= 6 and parts[5] else ""
         prev_s, prev_e, prev_t, prev_m = aggregated.get(symbol, (0, 0, 0, set()))
         if market_code:
@@ -201,10 +198,21 @@ def _pick(item: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
+def _shift_xnys_sessions(start_day: date, sessions: int) -> date:
+    import pandas as pd
+
+    window = get_xnys_calendar().sessions_in_range(
+        pd.Timestamp(start_day), pd.Timestamp(start_day + timedelta(days=sessions * 3 + 10))
+    )
+    after = [date(ts.year, ts.month, ts.day) for ts in window if date(ts.year, ts.month, ts.day) > start_day]
+    return after[sessions - 1]
+
+
 def parse_finra_short_interest_records(
     records: Sequence[Mapping[str, Any]],
     *,
     allow_settlement_as_available: bool = False,
+    dissemination_lag_sessions: int | None = None,
 ) -> list[FinraShortInterestRecord]:
     """Parse FINRA bi-weekly short interest enforcing ``available_date == dissemination_date >= settlement_date``."""
     if allow_settlement_as_available:
@@ -212,23 +220,28 @@ def parse_finra_short_interest_records(
             "Using settlement_date as available_date for FINRA short interest is prohibited because "
             "FINRA publishes bi-weekly short interest on the later dissemination_date."
         )
+    if dissemination_lag_sessions is not None and dissemination_lag_sessions < FINRA_RULE_4560_MIN_DISSEMINATION_SESSIONS:
+        raise ValueError("dissemination_lag_sessions must be >= 8 XNYS sessions per FINRA Rule 4560")
 
     parsed_rows: list[FinraShortInterestRecord] = []
     for idx, item in enumerate(records):
         if not isinstance(item, Mapping):
             raise DataReadinessError(f"FINRA short interest record at index {idx} must be a mapping")
-        symbol = str(_pick(item, "symbolCode", "symbol") or "").strip().upper()
+        symbol = str(_pick(item, "symbolCode", "symbol", "issueSymbolIdentifier") or "").strip().upper()
         if not symbol:
             continue
 
         settlement = _parse_iso_date(_pick(item, "settlementDate", "settlement_date"), field_name="settlement_date")
         raw_dissem = _pick(item, "disseminationDate", "dissemination_date", "publicationDate", "publication_date")
         if raw_dissem is None or not str(raw_dissem).strip():
-            raise DataReadinessError(
-                f"FINRA short interest record for {symbol} ({settlement.isoformat()}) is missing an explicit "
-                "dissemination_date/publication_date; refusing to substitute settlement_date as available_date."
-            )
-        dissemination = _parse_iso_date(raw_dissem, field_name="dissemination_date")
+            if dissemination_lag_sessions is None:
+                raise DataReadinessError(
+                    f"FINRA short interest record for {symbol} ({settlement.isoformat()}) is missing an explicit "
+                    "dissemination_date/publication_date; refusing to substitute settlement_date as available_date."
+                )
+            dissemination = _shift_xnys_sessions(settlement, dissemination_lag_sessions)
+        else:
+            dissemination = _parse_iso_date(raw_dissem, field_name="dissemination_date")
         if dissemination < settlement:
             raise DataReadinessError(
                 f"FINRA short interest record for {symbol} has dissemination_date {dissemination.isoformat()} "
@@ -314,63 +327,72 @@ class FinraShortSource:
         *,
         symbols: Sequence[str] | None = None,
         settlement_date: date | None = None,
+        as_of_date: date | None = None,
         limit: int = 5000,
     ) -> FinraShortInterestFetchResult:
-        """Fetch bi-weekly equity short interest from the public FINRA Query API."""
+        """Fetch bi-weekly consolidated equity short interest from the public FINRA Query API."""
         if limit < 1 or limit > 50_000:
             raise ValueError("limit must be between 1 and 50000")
-        payload: dict[str, Any] = {"limit": limit}
-        if settlement_date is not None:
-            payload["compareFilters"] = [
-                {"compareType": "EQUAL", "fieldName": "settlementDate", "fieldValue": settlement_date.isoformat()}
+        candidate_dates: list[date | None] = [settlement_date]
+        if settlement_date is None and as_of_date is not None:
+            import pandas as pd
+
+            recent = [
+                date(ts.year, ts.month, ts.day)
+                for ts in get_xnys_calendar().sessions_in_range(
+                    pd.Timestamp(as_of_date - timedelta(days=45)),
+                    pd.Timestamp(as_of_date - timedelta(days=7)),
+                )
             ]
-        if symbols:
-            cleaned = sorted({s.strip().upper() for s in symbols if s.strip()})
-            if cleaned:
-                payload["domainFilters"] = [{"fieldName": "symbolCode", "values": cleaned}]
-
-        try:
-            response = self.client.post_bytes_with_metadata(
-                FINRA_EQUITY_SHORT_INTEREST_URL,
-                payload=payload,
-                headers={"Accept": "application/json", "Content-Type": "application/json"},
-            )
-        except Exception as exc:
-            raise DataReadinessError(f"FINRA equity short interest fetch failed: {exc}") from exc
-
-        text = response.body.decode("utf-8", errors="replace").strip()
-        if not text:
-            raw_records: list[Mapping[str, Any]] = []
-        else:
+            month_ends = [d for i, d in enumerate(recent) if i + 1 == len(recent) or recent[i + 1].month != d.month]
+            matched: list[date | None] = list(sorted({*month_ends, *(d for d in recent if d.day in (13, 14, 15))}, reverse=True)[:4])
+            candidate_dates = matched or [None]
+        base_filters = (
+            [{"fieldName": "symbolCode", "values": cleaned}]
+            if symbols and (cleaned := sorted({s.strip().upper() for s in symbols if s.strip()}))
+            else []
+        )
+        response = None
+        raw_records: list[Mapping[str, Any]] = []
+        for cand_day in candidate_dates:
+            payload: dict[str, Any] = {"limit": limit}
+            if cand_day is not None:
+                payload["compareFilters"] = [{"compareType": "EQUAL", "fieldName": "settlementDate", "fieldValue": cand_day.isoformat()}]
+            if base_filters:
+                payload["domainFilters"] = base_filters
             try:
-                decoded = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise DataReadinessError("FINRA short interest response is not valid JSON") from exc
+                response = self.client.post_bytes_with_metadata(
+                    FINRA_EQUITY_SHORT_INTEREST_URL,
+                    payload=payload,
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                )
+            except Exception as exc:
+                raise DataReadinessError(f"FINRA equity short interest fetch failed: {exc}") from exc
+            text = response.body.decode("utf-8", errors="replace").strip()
+            decoded = json.loads(text) if text else []
             if isinstance(decoded, list):
                 raw_records = decoded
             elif isinstance(decoded, Mapping) and isinstance(decoded.get("records"), list):
                 raw_records = decoded["records"]
             else:
                 raise DataReadinessError("FINRA short interest response must be a JSON list of records")
+            if raw_records:
+                break
 
+        assert response is not None
         return FinraShortInterestFetchResult(
             requested_url=response.requested_url,
             observed_at_utc=response.retrieved_at_utc.astimezone(UTC),
             raw_body=response.body,
             sha256=response.sha256,
-            records=tuple(parse_finra_short_interest_records(raw_records)),
+            records=tuple(parse_finra_short_interest_records(raw_records, dissemination_lag_sessions=9)),
         )
 
 
 __all__ = [
-    "DEFAULT_REGSHO_PUBLICATION_DELAY_MINUTES",
-    "FINRA_EQUITY_SHORT_INTEREST_URL",
-    "FINRA_REGSHO_DAILY_URL_TEMPLATE",
-    "FinraDailyShortVolumeFetchResult",
-    "FinraDailyShortVolumeRecord",
-    "FinraShortInterestFetchResult",
-    "FinraShortInterestRecord",
-    "FinraShortSource",
-    "parse_finra_daily_short_volume",
-    "parse_finra_short_interest_records",
+    "DEFAULT_REGSHO_PUBLICATION_DELAY_MINUTES", "FINRA_EQUITY_SHORT_INTEREST_URL",
+    "FINRA_REGSHO_DAILY_URL_TEMPLATE", "FinraDailyShortVolumeFetchResult",
+    "FinraDailyShortVolumeRecord", "FinraShortInterestFetchResult",
+    "FinraShortInterestRecord", "FinraShortSource",
+    "parse_finra_daily_short_volume", "parse_finra_short_interest_records",
 ]

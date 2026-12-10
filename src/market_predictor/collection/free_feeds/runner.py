@@ -58,6 +58,25 @@ def _skipped(feed_name: str, now_utc: datetime) -> FeedCollectionResult:
     )
 
 
+def _run_isolated(
+    feed_name: str,
+    collector_fn: Callable[[], FeedCollectionResult],
+) -> FeedCollectionResult:
+    try:
+        return collector_fn()
+    except Exception as exc:
+        return FeedCollectionResult(
+            feed_name=feed_name,
+            status="failed",
+            output_dir=None,
+            manifest_path=None,
+            manifest_sha256=None,
+            observed_at_utc=datetime.now(UTC),
+            row_count=0,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+
+
 def run_free_data_collectors(
     config: FreeDataCollectorsRunConfig,
     *,
@@ -95,12 +114,15 @@ def run_free_data_collectors(
         if config.enable_fred_macro:
             memory_guard("free_feeds:fred_macro")
             results.append(
-                collect_fred_macro_series(
-                    output_root=config.output_root,
-                    series_ids=config.fred_series,
-                    start_date=config.macro_history_start,
-                    end_date=resolved_session,
-                    source=fred_source,
+                _run_isolated(
+                    "fred_macro",
+                    lambda: collect_fred_macro_series(
+                        output_root=config.output_root,
+                        series_ids=config.fred_series,
+                        start_date=config.macro_history_start,
+                        end_date=resolved_session,
+                        source=fred_source,
+                    ),
                 )
             )
         else:
@@ -109,12 +131,15 @@ def run_free_data_collectors(
         if config.enable_macro_etfs:
             memory_guard("free_feeds:macro_etfs")
             results.append(
-                collect_macro_etf_bars(
-                    output_root=config.output_root,
-                    tickers=config.macro_etf_tickers,
-                    start_date=config.macro_history_start,
-                    end_date=resolved_session,
-                    alpaca_source=alpaca_source,
+                _run_isolated(
+                    "macro_etfs",
+                    lambda: collect_macro_etf_bars(
+                        output_root=config.output_root,
+                        tickers=config.macro_etf_tickers,
+                        start_date=config.macro_history_start,
+                        end_date=resolved_session,
+                        alpaca_source=alpaca_source,
+                    ),
                 )
             )
         else:
@@ -123,10 +148,13 @@ def run_free_data_collectors(
         if config.enable_finra_short_volume:
             memory_guard("free_feeds:finra_short_volume")
             results.append(
-                collect_finra_daily_short_volume(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    source=finra_source,
+                _run_isolated(
+                    "finra_short_volume",
+                    lambda: collect_finra_daily_short_volume(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        source=finra_source,
+                    ),
                 )
             )
         else:
@@ -135,10 +163,13 @@ def run_free_data_collectors(
         if config.enable_finra_short_interest:
             memory_guard("free_feeds:finra_short_interest")
             results.append(
-                collect_finra_short_interest(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    source=finra_source,
+                _run_isolated(
+                    "finra_short_interest",
+                    lambda: collect_finra_short_interest(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        source=finra_source,
+                    ),
                 )
             )
         else:
@@ -147,11 +178,14 @@ def run_free_data_collectors(
         if config.enable_finviz_screener:
             memory_guard("free_feeds:finviz_screener")
             results.append(
-                collect_finviz_screener_snapshot(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    view=config.finviz_screener_view,
-                    source=finviz_source,
+                _run_isolated(
+                    "finviz_screener",
+                    lambda: collect_finviz_screener_snapshot(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        view=config.finviz_screener_view,
+                        source=finviz_source,
+                    ),
                 )
             )
         else:
@@ -160,10 +194,13 @@ def run_free_data_collectors(
         if config.enable_ibkr_short_borrow:
             memory_guard("free_feeds:ibkr_short_borrow")
             results.append(
-                collect_ibkr_short_borrow(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    source=ibkr_borrow_source,
+                _run_isolated(
+                    "ibkr_short_borrow",
+                    lambda: collect_ibkr_short_borrow(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        source=ibkr_borrow_source,
+                    ),
                 )
             )
         else:
@@ -172,10 +209,13 @@ def run_free_data_collectors(
         if config.enable_ibkr_wsh_events:
             memory_guard("free_feeds:ibkr_wsh_events")
             results.append(
-                collect_ibkr_wsh_events(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    source=ibkr_wsh_source,
+                _run_isolated(
+                    "ibkr_wsh_events",
+                    lambda: collect_ibkr_wsh_events(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        source=ibkr_wsh_source,
+                    ),
                 )
             )
         else:
@@ -184,12 +224,15 @@ def run_free_data_collectors(
         if config.enable_alpaca_opra_snapshots:
             memory_guard("free_feeds:alpaca_opra_snapshots")
             results.append(
-                collect_alpaca_opra_snapshots(
-                    output_root=config.output_root,
-                    session_date=resolved_session,
-                    tickers=resolved_opra_tickers,
-                    max_tickers=config.opra_max_tickers,
-                    source=opra_source,
+                _run_isolated(
+                    "alpaca_opra_snapshots",
+                    lambda: collect_alpaca_opra_snapshots(
+                        output_root=config.output_root,
+                        session_date=resolved_session,
+                        tickers=resolved_opra_tickers,
+                        max_tickers=config.opra_max_tickers,
+                        source=opra_source,
+                    ),
                 )
             )
         else:

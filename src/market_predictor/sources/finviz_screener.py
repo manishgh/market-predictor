@@ -172,6 +172,17 @@ def parse_finviz_earnings_date(
     if not working:
         return None, session
 
+    # US datetime format from Finviz Elite v=152 export: e.g. "11/23/2026 4:30:00 PM" or "11/11/2026 8:30:00 AM"
+    for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %I:%M %p", "%m/%d/%Y"):
+        try:
+            parsed_dt = datetime.strptime(working, fmt)
+            inferred: EarningsSession = session
+            if inferred == "UNKNOWN" and "%p" in fmt:
+                inferred = "BMO" if parsed_dt.hour < 12 else "AMC"
+            return parsed_dt.date(), inferred
+        except ValueError:
+            continue
+
     # ISO format: YYYY-MM-DD
     if re.match(r"^\d{4}-\d{2}-\d{2}$", working):
         try:
@@ -302,6 +313,8 @@ class FinvizScreenerSource:
             raise ValueError("Finviz screener view must be between 100 and 200")
 
         params: dict[str, Any] = {"v": view, "auth": self._auth_token}
+        if view == 152:
+            params["c"] = "1,2,3,4,6,7,8,16,17,18,22,23,24,25,30,31,62,63,65,67,68,69"
         if filters and filters.strip():
             params["f"] = filters.strip()
 

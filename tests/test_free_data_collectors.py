@@ -169,7 +169,7 @@ def test_individual_collectors_write_atomic_sha256_manifests_and_redact_secrets(
             "BAMLH0A0HYM2": b"observation_date,BAMLH0A0HYM2\n2024-05-13,3.10\n2024-05-14,3.20\n",
             "T10Y2Y": b"observation_date,T10Y2Y\n2024-05-13,-0.35\n2024-05-14,-0.30\n",
             "CNMSshvol20240515": b"Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n20240515|AAPL|100|0|200|Q\n",
-            "equityShortInterest": json.dumps(
+            "consolidatedShortInterest": json.dumps(
                 [
                     {
                         "symbolCode": "AAPL",

@@ -223,7 +223,9 @@ class FredMacroSource:
     ) -> None:
         cleaned_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
         self._api_key = cleaned_key
-        self.client = client or HttpClient()
+        self.client = client or HttpClient(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) market-predictor/1.0"
+        )
 
     @classmethod
     def from_settings(cls, settings: Settings | None = None) -> FredMacroSource:
@@ -260,11 +262,9 @@ class FredMacroSource:
             url = FRED_API_OBSERVATIONS_URL
             mode: Literal["fred_public_csv", "fred_api"] = "fred_api"
         else:
+            # Public fredgraph.csv serves cached full-series CSVs fast when queried by id alone;
+            # start_date/end_date filtering is applied locally below.
             params = {"id": normalized_series}
-            if start_date is not None:
-                params["cosd"] = start_date.isoformat()
-            if end_date is not None:
-                params["coed"] = end_date.isoformat()
             url = FRED_GRAPH_CSV_URL
             mode = "fred_public_csv"
 
