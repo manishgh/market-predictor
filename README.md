@@ -116,7 +116,6 @@ Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:
 | [docs/research_api.md](docs/research_api.md) | Complete `/v1/research/cohorts` & Two-Signal API reference, auth, JSON schemas, and PowerShell/curl examples |
 | [docs/contracts/prediction_api.md](docs/contracts/prediction_api.md) | Canonical governed `/v1/predictions/swing` contract (`market_predictor.prediction.v1`) for `trading_flow` |
 | [AGENTS.md](AGENTS.md) | Mandatory engineering covenant, causality rules, memory ceilings, and governance boundaries |
-| [docs/active_edge_rebuild_plan.md](docs/active_edge_rebuild_plan.md) | Authoritative execution plan and checkpoint status |
 | [docs/reviews/active_edge_rebuild_handoff.md](docs/reviews/active_edge_rebuild_handoff.md) | Live continuation handoff, verified commits, data retention log, and exact next step |
 
 ---
