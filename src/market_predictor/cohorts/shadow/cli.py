@@ -30,6 +30,7 @@ def main(
     run_live_scorer: Callable[..., dict[str, Any]] | None = None,
     verify_snapshot: Callable[..., dict[str, Any]] | None = None,
     default_bars_fetcher: Callable[..., Any] | None = None,
+    default_news_fetcher: Callable[..., Any] | None = None,
 ) -> int:
     """CLI entry point to record and verify an immutable three-cohort shadow snapshot."""
     parser = argparse.ArgumentParser(
@@ -105,6 +106,12 @@ def main(
         help="In live mode, fetch trailing Alpaca SIP daily bars (use --no-fetch-live-bars for offline screener-only runs).",
     )
     parser.add_argument(
+        "--fetch-live-news",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="In live mode, fetch trailing 5-day causal Alpaca news for earnings beats & negative-news exits.",
+    )
+    parser.add_argument(
         "--allow-retrospective-replay",
         action="store_true",
         default=False,
@@ -138,10 +145,13 @@ def main(
             "sp500_config": sp500_cfg,
             "exclusions_config": args.exclusions_config,
             "fetch_live_bars": bool(args.fetch_live_bars),
+            "fetch_live_news": bool(args.fetch_live_news),
             "allow_retrospective_replay": bool(args.allow_retrospective_replay),
         }
         if default_bars_fetcher is not None:
             live_kwargs["bars_fetcher"] = default_bars_fetcher
+        if default_news_fetcher is not None:
+            live_kwargs["news_fetcher"] = default_news_fetcher
         result = live_fn(**live_kwargs)
     else:
         smoke_fn = run_smoke_check or run_shadow_smoke_check_from_bundle

@@ -279,6 +279,22 @@ def test_macro_2of3_stress_and_vix_panic_overrides(tmp_path: Path) -> None:
     assert (sp_df["combined_signal_action"] == "SELL_MACRO_PANIC").all() and (sp_df["target_weight"] == 0.0).all()
     assert (mc_df["combined_signal_action"] == "PARK_SPY_STRESS").all() and (mc_df["target_weight"] == 0.0).all()
 
+    # When 1d VIX backwardation is True but Macro 2-of-3 is False: sp500 panics, midcap_liquid stays invested!
+    run_live_three_cohort_shadow(
+        root=tmp_path, bundle_dir=bundle_dir, output_dir=tmp_path / "shadow_vix_only",
+        decision_date="2026-12-09", recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
+        midcap_config=MidcapLiquidRunConfig(macro_stress_shield_mode="macro_2of3", defensive_asset="SPY"),
+        sp500_config=Sp500TwoSignalRunConfig(enable_vix_panic_shield=True, defensive_asset="SPY"),
+        finviz_df=screener, bars_df=bars, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
+        short_interest_df=si_df,
+        macro_override=LiveMacroState(date(2026, 12, 9), False, True, True, None, {}), news_articles=news,
+    )
+    ls2 = pd.read_parquet(tmp_path / "shadow_vix_only" / "2026-12-09" / LIVE_SCORES_FILENAME)
+    sp2, mc2 = ls2.loc[ls2["cohort"] == "sp500"], ls2.loc[ls2["cohort"] == "midcap_liquid"]
+    assert (sp2["combined_signal_action"] == "SELL_MACRO_PANIC").all()
+    assert not (mc2["combined_signal_action"] == "SELL_MACRO_PANIC").any()
+    assert (mc2["combined_signal_action"] == "BUY").any()
+
 
 def test_pre_entry_clock_fail_closed_and_retrospective_opt_in(tmp_path: Path) -> None:
     bundle_dir, shadow_dir = tmp_path / "bundle", tmp_path / "shadow"

@@ -13,11 +13,13 @@ from market_predictor.cohorts.shadow.contracts import (
     ShadowCandidateRow,
 )
 from market_predictor.cohorts.shadow.live_data_loader import LiveSnapshotInputs
+from market_predictor.cohorts.shadow.live_earnings_scorer import (
+    score_catalyst_earnings_live as _score_catalyst_earnings_live_impl,
+)
 from market_predictor.cohorts.shadow.live_market_metrics import (
     LiveNewsSummary,
     LiveTickerMetrics,
     _clean_text,
-    _opt_date,
     _opt_float,
     classify_overnight_earnings_binary,
     is_binary_biotech_stock,
@@ -292,7 +294,8 @@ def score_midcap_live(
         cat = evaluate_catalyst_news_signal(
             negative_news_flag=news.negative_news_flag, positive_news_flag=news.positive_news_flag,
             single_day_excess_return=m.single_day_excess_return, volume_ratio_20d=m.volume_ratio_20d,
-            vix_backwardation=inputs.macro_state.vix_backwardation, binary_biotech=biotech,
+            vix_backwardation=inputs.macro_state.vix_backwardation if shield_mode == "vix_1d" else None,
+            binary_biotech=biotech,
         )
         dec = combine_two_signals(tech, cat)
         action, explanation = str(dec.combined_action), dec.explanation
@@ -325,76 +328,10 @@ def score_midcap_live(
 def score_catalyst_earnings_live(
     inputs: LiveSnapshotInputs, top_k: int, screener_by_tk: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], tuple[ShadowCandidateRow, ...]]:
-    """Score fresh Day-1 earnings confirmation events vs. upcoming unannounced prints (AVOID_OVERNIGHT_BINARY)."""
-    scored: list[dict[str, Any]] = []
-    for tk in sorted((set(screener_by_tk) | set(inputs.news_by_ticker)) - inputs.excluded_tickers):
-        sc_row = screener_by_tk.get(tk, {})
-        m = inputs.metrics_by_ticker.get(tk, LiveTickerMetrics())
-        ref_close = m.ref_close_usd if m.ref_close_usd is not None else _opt_float(sc_row.get("price"))
-        if ref_close is None or ref_close < 5.0:
-            continue
-        ed = _opt_date(sc_row.get("earnings_date"))
-        esess = (_clean_text(sc_row.get("earnings_session")) or "UNKNOWN").upper()
-        news = inputs.news_by_ticker.get(tk, LiveNewsSummary())
-        ov_bin, up_ed = classify_overnight_earnings_binary(
-            ed, esess, decision_date=inputs.decision_date,
-            intended_entry_date=inputs.intended_entry_date, session_after_entry_date=inputs.session_after_entry_date,
-        )
-        fresh = bool(
-            (ed == inputs.decision_date and esess == "BMO")
-            or (ed == inputs.prior_session_date and esess == "AMC")
-            or (news.fresh_earnings_news_catalyst is True)
-        )
-        if not fresh and ov_bin is not True:
-            continue
-
-        biotech = is_binary_biotech_stock(sc_row.get("industry"))
-        sector = _clean_text(sc_row.get("sector")) or UNKNOWN_SECTOR
-        eps_s, gap = _opt_float(sc_row.get("eps_surprise_pct")), m.day1_gap_pct
-        follow, cloc = m.day1_intraday_follow_through, m.day1_close_location
-        dtc = inputs.finra_dtc_by_symbol.get(tk)
-        dtc_veto = (tk in inputs.finra_dtc_veto_symbols) if dtc is not None else None
-
-        score = (
-            (4.0 * max(-0.20, min(0.20, gap)) if gap is not None else 0.0)
-            + (0.5 * (cloc - 0.5) if cloc is not None else 0.0)
-            + (0.3 * max(-1.0, min(1.0, eps_s / 15.0)) if eps_s is not None else 0.0)
-            + (0.25 if news.positive_news_flag is True else 0.0)
-            - (0.75 if (news.guidance_cut_or_miss is True or news.negative_news_flag is True) else 0.0)
-        )
-        if ov_bin is True:
-            action, explanation, score = "AVOID_OVERNIGHT_BINARY", f"Upcoming unannounced earnings print ({up_ed}).", min(score, -0.5)
-        elif news.guidance_cut_or_miss is True or news.negative_news_flag is True or (gap is not None and gap <= -0.05) or biotech:
-            action, score = "VETO_NEGATIVE_CATALYST", min(score, -0.25)
-            explanation = "Guidance cut, earnings miss, negative gap, or binary biotech veto."
-        else:
-            pos = (gap is not None and gap >= 0.02) or (eps_s is not None and eps_s > 0.0) or (news.positive_news_flag is True)
-            if pos and follow is not None and follow <= 0.0 and (cloc is None or cloc >= 0.35):
-                action = "BUY_PULLBACK_EARNINGS_CONFIRMATION"
-                explanation = "Positive earnings catalyst with constructive Day-1 intraday pullback."
-            elif pos:
-                action, explanation = "BUY_POST_EARNINGS_DRIFT", "Positive earnings confirmation for post-earnings drift."
-            else:
-                action, explanation = "HOLD", "Fresh earnings event without positive Day-1 confirmation threshold."
-
-        tech = evaluate_technical_signal(score=score, above_sma50=m.above_sma50, above_sma200=m.above_sma200)
-        has_neg_input = news.guidance_cut_or_miss is not None or news.negative_news_flag is not None
-        neg_flag = (news.guidance_cut_or_miss is True or news.negative_news_flag is True) if has_neg_input else None
-        cat = evaluate_catalyst_news_signal(
-            negative_news_flag=neg_flag, positive_news_flag=news.positive_news_flag,
-            sec_8k_202_reaction=gap, vix_backwardation=inputs.macro_state.vix_backwardation, binary_biotech=biotech,
-        )
-        scored.append(_base_record(
-            inputs=inputs, cohort="catalyst_earnings", ticker=tk, security_id=f"ticker:{tk}", sector=sector,
-            score=score, rank_pct=None, binary_biotech=biotech, metrics=m, ref_close=ref_close,
-            overnight_binary=ov_bin, upcoming_ed=up_ed, finra_dtc=dtc, finra_veto=dtc_veto,
-            tech_sig=tech.to_dict(), cat_sig=cat.to_dict(), action=action, explanation=explanation,
-            unavailable=[] if m.bars_available else ["bars_ohlcv", "median_dollar_volume_20d", "atr_14_pct"],
-        ))
-
-    buy_set = frozenset({"BUY_PULLBACK_EARNINGS_CONFIRMATION", "BUY_POST_EARNINGS_DRIFT"})
-    scored.sort(key=lambda r: (0 if r["combined_signal_action"] in buy_set else 1, -float(r["score"]), str(r["security_id"])))
-    return scored, _to_candidate_rows(scored, top_k=top_k, buy_actions=buy_set)
+    """Score fresh Day-1 earnings prints prioritizing real Big Double Beats & Stage-2 pullback zones."""
+    return _score_catalyst_earnings_live_impl(
+        inputs, top_k, screener_by_tk, build_base_record=_base_record, to_candidate_rows=_to_candidate_rows,
+    )
 
 
 __all__ = ["score_catalyst_earnings_live", "score_midcap_live", "score_sp500_live"]

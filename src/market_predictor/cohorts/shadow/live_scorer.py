@@ -29,6 +29,7 @@ from market_predictor.cohorts.shadow.live_cohort_scorers import (
 from market_predictor.cohorts.shadow.live_data_loader import (
     LiveBarsFetcher,
     LiveMacroState,
+    LiveNewsFetcher,
     load_live_snapshot_inputs,
 )
 from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapshot
@@ -77,6 +78,8 @@ def run_live_three_cohort_shadow(
     exclusions_config: Path | None = None,
     fetch_live_bars: bool = False,
     bars_fetcher: LiveBarsFetcher | None = None,
+    fetch_live_news: bool = False,
+    news_fetcher: LiveNewsFetcher | None = None,
     recorded_at_utc: datetime | None = None,
     allow_retrospective_replay: bool = False,
     finviz_parquet: Path | None = None,
@@ -124,6 +127,8 @@ def run_live_three_cohort_shadow(
         exclusions_path=exclusions_config,
         fetch_live_bars=fetch_live_bars,
         bars_fetcher=bars_fetcher,
+        fetch_live_news=fetch_live_news,
+        news_fetcher=news_fetcher,
         finviz_parquet=finviz_parquet,
         finviz_df=finviz_df,
         bars_df=bars_df,
@@ -169,6 +174,8 @@ def run_live_three_cohort_shadow(
         **inputs.macro_state.to_dict(),
         "bars_source": inputs.bars_source,
         "bars_audit": dict(inputs.bars_audit),
+        "news_source": inputs.news_source,
+        "news_audit": dict(inputs.news_audit or {}),
         "retrospective_replay": bool(allow_retrospective_replay),
         "finra_dtc_covered_symbols": len(inputs.finra_dtc_by_symbol),
         "finra_dtc_veto_count": len(inputs.finra_dtc_veto_symbols),

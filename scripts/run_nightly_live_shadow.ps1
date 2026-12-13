@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$ProjectDir = (Split-Path -Parent $PSScriptRoot),
+    [string]$ProjectDir = "",
     [string]$FreeFeedsConfig = "configs/runs/free_data_collectors.toml",
     [string]$MidcapConfig = "configs/runs/midcap_liquid.toml",
     [string]$Sp500Config = "configs/runs/sp500_two_signal.toml",
@@ -12,6 +12,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
+    $ProjectDir = Split-Path -Parent $PSScriptRoot
+}
 $root = (Resolve-Path -LiteralPath $ProjectDir).Path
 $python = Join-Path $root ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {

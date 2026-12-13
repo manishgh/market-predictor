@@ -41,6 +41,7 @@ CANONICAL_SP500_ROOT: Final[Path] = Path("data/canonical/index_membership")
 UNIVERSE_DIR: Final[Path] = Path("data/universe")
 
 LiveBarsFetcher = Callable[[Sequence[str], date], Any]
+LiveNewsFetcher = Callable[[Sequence[str], date], Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +66,8 @@ class LiveSnapshotInputs:
     news_by_ticker: dict[str, LiveNewsSummary]
     bars_source: str
     bars_audit: dict[str, Any]
+    news_source: str = "injected_or_empty"
+    news_audit: dict[str, Any] | None = None
 
 
 def _find_latest_finviz_parquet(root: Path, decision_date: date) -> Path | None:
@@ -259,6 +262,51 @@ def _resolve_bars_input(
     raise TypeError(f"Unsupported bars_fetcher return type: {type(fetched).__name__}")
 
 
+def _coerce_news_records(items: Sequence[Any]) -> tuple[NewsArticleRecord, ...]:
+    out: list[NewsArticleRecord] = []
+    for item in items:
+        if isinstance(item, NewsArticleRecord):
+            out.append(item)
+        else:
+            out.append(
+                NewsArticleRecord(
+                    event_id=str(item.event_id),
+                    ticker=str(item.ticker),
+                    headline=str(item.headline),
+                    summary=str(item.summary),
+                    available_at_utc=item.available_at_utc,
+                    source=str(item.source),
+                    relation_channel=str(getattr(item, "relation_channel", "direct_issuer")),
+                )
+            )
+    return tuple(out)
+
+
+def _resolve_news_input(
+    *,
+    decision_date: date,
+    news_articles: Sequence[NewsArticleRecord],
+    fetch_live_news: bool,
+    news_fetcher: LiveNewsFetcher | None,
+    req_syms: Sequence[str],
+) -> tuple[Sequence[NewsArticleRecord], str, dict[str, Any]]:
+    if news_articles:
+        return news_articles, "injected", {"news_source": "injected", "articles_returned": len(news_articles)}
+    if not fetch_live_news:
+        return (), "disabled_offline", {"news_source": "disabled_offline", "articles_returned": 0}
+    if news_fetcher is None:
+        return (), "news_fetcher_not_configured", {"news_source": "news_fetcher_not_configured", "articles_returned": 0}
+    fetched = news_fetcher(req_syms, decision_date)
+    if hasattr(fetched, "articles") and hasattr(fetched, "to_audit_dict"):
+        audit_dict = dict(fetched.to_audit_dict())
+        return _coerce_news_records(fetched.articles), str(audit_dict.get("news_source", "alpaca_news")), audit_dict
+    if isinstance(fetched, Sequence):
+        coerced = _coerce_news_records(fetched)
+        src = "alpaca_news" if coerced else "alpaca_news_empty"
+        return coerced, src, {"news_source": src, "articles_returned": len(coerced)}
+    raise TypeError(f"Unsupported news_fetcher return type: {type(fetched).__name__}")
+
+
 def load_live_snapshot_inputs(
     root: Path,
     *,
@@ -267,6 +315,8 @@ def load_live_snapshot_inputs(
     exclusions_path: Path | None = None,
     fetch_live_bars: bool = False,
     bars_fetcher: LiveBarsFetcher | None = None,
+    fetch_live_news: bool = False,
+    news_fetcher: LiveNewsFetcher | None = None,
     finviz_parquet: Path | None = None,
     finviz_df: pd.DataFrame | None = None,
     bars_df: pd.DataFrame | None = None,
@@ -307,20 +357,24 @@ def load_live_snapshot_inputs(
         decision_date=decision_date, bars_df=bars_df, fetch_live_bars=fetch_live_bars,
         bars_fetcher=bars_fetcher, req_syms=req_syms,
     )
+    resolved_news, news_source, news_audit = _resolve_news_input(
+        decision_date=decision_date, news_articles=news_articles,
+        fetch_live_news=fetch_live_news, news_fetcher=news_fetcher, req_syms=req_syms,
+    )
 
     return LiveSnapshotInputs(
         decision_date, intended_entry, prior_session, session_after_entry,
         screener_df, screener_audit, sp500_set, sp500_meta, excluded_tickers, exclusions_sha,
         macro_state, finra_dtc, finra_vetoes, finra_audit,
         compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date),
-        summarize_causal_news_by_ticker(news_articles, decision_cutoff_utc=clock.session_close_utc.astimezone(UTC)),
-        bars_source, bars_audit,
+        summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=clock.session_close_utc.astimezone(UTC)),
+        bars_source, bars_audit, news_source, news_audit,
     )
 
 
 __all__ = [
     "FREE_FEEDS_FINVIZ_DIR", "MAX_FINRA_SI_STALENESS_DAYS", "MAX_MACRO_STALENESS_DAYS",
-    "LiveBarsFetcher", "LiveMacroState", "LiveNewsSummary", "LiveSnapshotInputs",
+    "LiveBarsFetcher", "LiveMacroState", "LiveNewsFetcher", "LiveNewsSummary", "LiveSnapshotInputs",
     "LiveTickerMetrics", "classify_overnight_earnings_binary", "compute_ticker_technical_metrics",
     "is_binary_biotech_stock", "load_active_exclusions", "load_finviz_screener",
     "load_live_finra_dtc", "load_live_macro_state", "load_live_snapshot_inputs",

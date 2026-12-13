@@ -1,8 +1,36 @@
 # Active Edge Rebuild Handoff
 
-## Current checkout and checkpoint (December 10)
+## Current checkout and checkpoint (December 11)
 
-Use `C:/project/market-predictor` on `main`. Live paper orders, Windows scheduled tasks, and `trading_flow` remain untouched while `trading_flow` is being updated; every cohort bundle and `/v1/` research route stays strictly `research_only = true` and `actionable = false`.
+Use `C:/project/market-predictor` on `main`. Every cohort bundle and `/v1/research/*` route remains strictly `research_only = true` and `actionable = false`; broker paper execution lives exclusively in `C:/project/trading_flow`.
+
+### December 13 — Structured EPS/Revenue Surprise Parser, Live 5-Day Alpaca News Wiring & `n = 605` Day-1 `09:45 NY` ORB Verdict
+- **Structured Earnings Surprise & Advisory Desk Scorer (`261/261` tests + `ruff` + `mypy --strict`):**
+  - Added strictly causal `catalysts/issuer_events/earnings_surprise_parser.py` (`extract_structured_earnings_surprise`, `BIG_DOUBLE_BEAT_MIN_EPS_SURPRISE_PCT = 8.0`, `BIG_DOUBLE_BEAT_MIN_REV_SURPRISE_PCT = 1.5`, zero-ML) and split `cohorts/shadow/live_earnings_scorer.py` (`<= 125L`) out of `live_cohort_scorers.py` (`<= 340L`).
+  - Wired canonical trailing 5-day Alpaca News fetching (`collection/free_feeds/alpaca_news_fetcher.py`, strict `max(created_at, updated_at) <= session_close_utc` causal cutoff, zero `catalysts/` dependency inside `collection/`) into `commands/live_shadow.py` (`--fetch-live-news` enabled by default in live mode; live smoke test returned `38` real articles across `MSFT,NVDA,APP`). Nightly shadow runs now automatically feed fresh Benzinga/Alpaca headlines into `catalyst_earnings` Big Double Beat parsing and `sp500`/`midcap_liquid` adverse-news exits.
+  - Upgraded `catalyst_earnings` live Desk alerts (`research_only = true`, `actionable = false`, zero auto-orders) to prioritize verified **Big Double Beats (`EPS >= +8%` & `Rev >= +1.5%`, zero guidance cut/miss)**, enforce `Close > SMA200`, `ADV >= $50M`, and `FINRA DTC <= 10d` veto, and report exact **Day-1 Midpoint pullback zones** & **Day-1 Low** levels. Disabled legacy `technical.post-earnings-drift@1.0.0` (`PF 0.71`) in `trading_flow/configs/strategy-catalog.json` (`69/69` targeted `.NET` tests passed).
+- **Forensic 7-Year Structured PEAD Study (`13,173` events, `data/reports/pead_v3_forensic_20261213/report.json`) & `2024–2026` Real 5-Min SIP Day-1 `09:45 NY` ORB Test (`605` Big Double Beats, `data/reports/pead_day1_0945_orb_2024_2026/report.json`):**
+  - Replacing blind price gaps with **real Big Double Beats (`EPS >= +8%` & `Rev >= +1.5%`) + wide `-15%` catastrophic stops + 42d hold** flipped unseen `2024–2026` PEAD from losing (`PF 0.73`) to profitable (`+1.84%` to `+2.66%`/trade, `56–61%` win rate, `PF 1.73–1.87`, `+0.71` to `+1.16 pp` vs. SPY), though `t = +0.60..+1.56` remains below the `t >= 2.0` automated promotion bar.
+  - **Day-1 `09:45 NY` 15m ORB (`n = 157`, `122` Stage-2) FAILED on full `2024–2026` 5m SIP bars** (`-0.59%` mean, `-1.53 pp` vs. SPY, `t = -2.32`, `PF 0.84` on 21d; `-0.88%`, `PF 0.75` with OR-15m stop), underperforming matched **Day-2 Open (`+2.66%`, `+0.71 pp`, `PF 1.73`)** by `-1.72 pp`/trade due to Day-1 intraday gap-fade. **Verdict:** Strictly keep `catalyst_earnings` advisory-only (no automated PEAD orders); keep automated paper execution on `sp500` and `midcap_liquid`.
+
+### December 11 — 100% Mid-Cap Standalone Audit, Honest PEAD v2 (2019–2026) Verdict, Nightly Scheduler & `trading_flow` `09:45 NY` Cohort Paper Wiring
+- **100% Mid-Cap Standalone (`stage2_bn_sec_ridge` + `h=50` + `Macro 2-of-3` -> `SPY` + `FINRA DTC > 10d` veto, `2019-07-09..2024-05-28`, Purged 5-Fold OOS, `SPY = +92.20%` net, `25 bps`/side):**
+  - No guards: `+61.60%` (`-30.64 pp`, MaxDD `-51.16%`, `2x` fee `-57.39 pp`).
+  - `FINRA DTC > 10d` veto only: `+105.17%` (`+12.93 pp`, MaxDD `-47.64%`).
+  - `Macro 2-of-3` -> `SPY` only: `+116.32%` (`+24.08 pp`, MaxDD `-38.81%`).
+  - `Macro 2-of-3` -> `Cash` + `DTC` veto: `+110.47%` (`+18.23 pp`, MaxDD **`-26.46%`**).
+  - **`Macro 2-of-3` -> `SPY` + `DTC` veto:** **`+168.20%` (`+75.96 pp`, `22.40%` ann, MaxDD `-36.35%` vs. `-33.79%` SPY, `88.7%` Mid-Cap / `11.3%` SPY, `ExTop1 +72.11 pp`, `ExTop3 +52.04 pp`, `2x` fee `+32.56 pp`, `4/6` pos yrs `[2019:+1.34, 2020:+26.26, 2021:-5.69, 2022:+10.19, 2023:-1.96, 2024:+7.41]`, `5` unresolved exits)**. Parity check reproduced `core_70_30_ref` at `+114.72%` (`+22.49 pp`) bit-for-bit.
+- **Honest 7-Year PEAD v2 ("Institutional Drift") Real-Data Backtest (`2019–2026`, `29,735` overnight earnings episodes, `data/reports/pead_v2_evaluation_20261211/report.json`):**
+  - Dropping `ADR% >= 2.0%`, adding `Close > SMA200`, `>= 85%` 52w high, `ADV >= $50M`, `DTC <= 10d`, `Macro 2-of-3`, `Day-1 Low / 2.0x ATR` stop, and `EMA 21` / `ATR` trailing (`max_hold = 45`, no 3R cap) beat `PEAD v1` (`PF 0.71`, `-0.89%`/trade) and turned `2019–2024` trades positive (`+1.08%`/trade, `PF 1.39`), catching real `MSFT` and `NVDA` runners.
+  - **Verdict — `REJECT` for automated paper trading (keep research-only):** Every Day-2 PEAD v2 variant lost money in the unseen `2024–2026` holdout (`n = 288`, `-0.90%` to `-1.15%`/trade, `-1.33` to `-1.50 pp` vs. SPY, `t = -2.74` to `-4.33`, `PF = 0.62–0.73`). Day-1 `09:45 NY` 15m ORB showed promise on covered 5m bars (`+15.96%` mean, `PF 6.58`), but sample size (`n = 15`) is too small to promote. PEAD stays strictly advisory and excluded from automated Alpaca Paper orders.
+- **Live Nightly Shadow (`2026-12-11` -> `2026-12-14`), Local V1 API & Windows Scheduler:**
+  - Fixed `$PSScriptRoot` default bug in `scripts/run_nightly_live_shadow.ps1`, added `scripts/install_nightly_live_shadow_task.ps1` and `scripts/start_api_server.ps1`.
+  - Registered Windows scheduled task `MarketPredictorNightlyLiveShadow` (Mon–Fri `22:45` local time).
+  - Fixed a live-scorer bug in `cohorts/shadow/live_cohort_scorers.py` where `score_midcap_live` passed raw 1d `vix_backwardation` even under `macro_stress_shield_mode = "macro_2of3"`, added regression coverage in `tests/test_cohorts_live_shadow_scorer.py`, and re-sealed **`2026-12-11`** (`intended_entry_date = 2026-12-14`, `1,824` live Alpaca SIP symbols, `6,665` FINRA DTC symbols / `1,447` vetoes, `vix_backwardation = true`, `macro_2of3_stress = false`; `snapshot_manifest_sha256 = 1a0eab10a1e56c1135139a274d78f2ad0d7325a299ae9256d5e0f000571914a8`, `verified = true`, `research_only = true`, `actionable = false`).
+  - Local read-only V1 API live on `http://127.0.0.1:8000` (local bearer token synced only between `.env` and `trading_flow`'s gitignored `appsettings.local.json`; auto-started by `C:/project/tradingflow-site/start-site.ps1`).
+- **`trading_flow` Automated Alpaca Paper Cohort Execution (`CohortPaperHostedService`, `68/68` tests passed):**
+  - Operator-authorized `$50k` `sp500` (`sp500_two_signal`) + `$50k` `midcap_liquid` (`100%` Mid-Cap + `Macro 2-of-3` -> `SPY` + `DTC <= 10d`) paper sleeves hard-locked to Alpaca Paper account `a2f2e069-9dc3-48b9-ada5-6aa25526c38d`.
+  - 24/7 monitoring, regular-hours execution starting at **`09:45 NY`** (`OpeningBufferMinutes = 15`), whole-share collared Day Limit buys (`Ask + 0.20%`, capped at `+4%` chase / `-5%` adverse gap guard) with atomic `oto` catastrophic broker protective stops, collared Day Limit sells (`Bid - 0.25%`), and read-only `GET /api/v1/cohort-paper/status`.
 
 ### December 10 Free-Data Collectors, Live Backfill, Proven Macro/FINRA Guards, Paper Exit, Wave 4B Purge & Wave A Live 3-Cohort Scorer
 - **Wave A — 3-Cohort Nightly Live-Date Scorer & Enriched `/v1/` API (December 10, Neon `APPROVE_WAVE_A`):**

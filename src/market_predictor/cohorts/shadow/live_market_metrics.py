@@ -11,6 +11,9 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from market_predictor.catalysts.issuer_events.earnings_surprise_parser import (
+    extract_structured_earnings_surprise,
+)
 from market_predictor.catalysts.issuer_events.news_classifier import (
     NewsArticleRecord,
     build_news_catalyst_snapshot_features,
@@ -35,18 +38,26 @@ class LiveTickerMetrics:
     day1_gap_pct: float | None = None
     day1_intraday_follow_through: float | None = None
     day1_close_location: float | None = None
+    day1_high_usd: float | None = None
+    day1_low_usd: float | None = None
+    day1_midpoint_usd: float | None = None
     bars_available: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class LiveNewsSummary:
-    """Per-ticker causal 16-category news catalyst summary strictly pre-cutoff."""
+    """Per-ticker causal 16-category news catalyst and structured earnings-surprise summary."""
 
     negative_news_flag: bool | None = None
     positive_news_flag: bool | None = None
     fresh_earnings_news_catalyst: bool | None = None
     guidance_cut_or_miss: bool | None = None
     net_catalyst_sentiment_5d: float | None = None
+    eps_surprise_pct: float | None = None
+    revenue_surprise_pct: float | None = None
+    double_beat: bool | None = None
+    big_double_beat: bool | None = None
+    guidance_raise: bool | None = None
 
 
 def _opt_float(raw: object) -> float | None:
@@ -175,13 +186,17 @@ def compute_ticker_technical_metrics(
         follow = float(ref_close / o_last - 1.0) if (is_exact_decision_bar and np.isfinite(o_last) and o_last > 0.0) else None
         has_hl = bool(is_exact_decision_bar and np.isfinite(h_last) and np.isfinite(l_last) and h_last > l_last)
         cloc = float((ref_close - l_last) / (h_last - l_last)) if has_hl else None
+        d1_hi = float(h_last) if (is_exact_decision_bar and np.isfinite(h_last) and h_last > 0.0) else None
+        d1_lo = float(l_last) if (is_exact_decision_bar and np.isfinite(l_last) and l_last > 0.0) else None
+        d1_mid = float((d1_hi + d1_lo) / 2.0) if (d1_hi is not None and d1_lo is not None) else None
 
         out[str(sym)] = LiveTickerMetrics(
             ref_close_usd=ref_close, median_dollar_volume_20d=med_dv, atr_14_pct=atr_pct,
             realized_vol_20d=rvol_20, mom_126d=mom_126, mom_252d=mom_252, prox_52w=prox_52w,
             above_sma50=above_50, above_sma200=above_200, single_day_excess_return=excess_1d,
             volume_ratio_20d=vol_ratio, day1_gap_pct=gap_pct, day1_intraday_follow_through=follow,
-            day1_close_location=cloc, bars_available=True,
+            day1_close_location=cloc, day1_high_usd=d1_hi, day1_low_usd=d1_lo, day1_midpoint_usd=d1_mid,
+            bars_available=True,
         )
     return out
 
@@ -235,12 +250,28 @@ def summarize_causal_news_by_ticker(
         earn_cats = ("earnings_beat", "earnings_miss", "guidance_raise", "guidance_cut")
         earn_5d = sum(float(feats.get(f"cat_{c}_count_5d") or 0.0) for c in earn_cats)
         neg_earn_5d = sum(float(feats.get(f"cat_{c}_count_5d") or 0.0) for c in ("earnings_miss", "guidance_cut"))
+        surp = extract_structured_earnings_surprise(tk_articles, decision_cutoff_utc=decision_cutoff_utc)
+        has_struct = (
+            surp.eps_surprise_pct is not None
+            or surp.revenue_surprise_pct is not None
+            or surp.eps_beat
+            or surp.revenue_beat
+            or surp.eps_miss
+            or surp.revenue_miss
+            or surp.guidance_raise
+            or surp.guidance_cut
+        )
         summaries[tk] = LiveNewsSummary(
             negative_news_flag=neg_5d > 0.0,
             positive_news_flag=pos_5d > 0.0,
-            fresh_earnings_news_catalyst=earn_5d > 0.0,
-            guidance_cut_or_miss=neg_earn_5d > 0.0,
+            fresh_earnings_news_catalyst=(earn_5d > 0.0) or has_struct,
+            guidance_cut_or_miss=(neg_earn_5d > 0.0) or surp.guidance_cut or surp.eps_miss or surp.revenue_miss,
             net_catalyst_sentiment_5d=_opt_float(feats.get("net_catalyst_sentiment_5d")),
+            eps_surprise_pct=surp.eps_surprise_pct,
+            revenue_surprise_pct=surp.revenue_surprise_pct,
+            double_beat=surp.double_beat if has_struct else None,
+            big_double_beat=surp.big_double_beat if has_struct else None,
+            guidance_raise=surp.guidance_raise if has_struct else None,
         )
     return summaries
 
