@@ -34,11 +34,11 @@ flowchart LR
 
 Full charts, ablations, risk-vs-return graphs, and an ML terminology glossary live in **[docs/ml_research_and_results.md](docs/ml_research_and_results.md)**.
 
-| Cohort | Eligible Universe | Active Model / Signal | Key Empirical Finding (Research Labels, Cost-Adjusted) | Status |
+| Cohort | Eligible Universe | Active Model / Signal | Key Empirical Finding (Executable Next-Open `open[r+1]`, Cost-Adjusted) | Status |
 |---|---|---|---|---|
-| **`sp500`** | Point-in-time S&P 500 constituents | **Continuous Two-Signal Momentum** (Signal 1: buy `>= 85%`, hold `>= 65%`; Signal 2: negative SEC/news/`-7%` volume shock/`VIX > VIX3M` exits) | Held-out `2024-05-29..2026-07-08` (vs. SPY `+45.63%`, `-18.76%` MaxDD): **Combined `+120.57%` (`+74.94 pp`)**; **Combined + VIX Shield `+77.79%` (`+32.16 pp`) with smaller drawdown (`-16.15%`)**; survives `2x` fees. | `research_only` (`actionable = false`) |
-| **`midcap_liquid`** | US operating common stocks outside S&P 500 (`>= $2B` mcap, `>= $15M` 20d ADV, `>= $5` close, `0%` binary biotech) | **Factor-Neutral Stage-2 SEC Ridge** (`stage2_bn_sec_ridge` + hysteresis buffer `50` + **`Macro 2-of-3` -> `SPY`** + **causal `FINRA DTC > 10d` veto**) | Dev `2019-07-09..2024-05-28`: Core `70% SPY + 30% Mid-Cap` reached **`+114.72%` vs. SPY `+92.24%` (`+22.49 pp`, `16.95%` ann, MaxDD `-34.42%`, `+11.32 pp` at `2x` fees, `+16.42 pp` Ex-Top-3, `4/6` positive yrs)**; unseen `2024-06..2026-05` Low-DTC IC **`+0.0354` (`NW t = +3.32`)**. | `research_only` (`actionable = false`) |
-| **`catalyst_earnings`** | Strict-overnight `8-K Item 2.02` earnings releases | **Day-1 Confirmation + SEC SUE** | Tracked separately as an observational event cohort; standalone development CV did not clear promotion gates. | Observational only (`actionable = false`) |
+| **`sp500`** | Point-in-time S&P 500 constituents | **Continuous Two-Signal Momentum** (`three_cohort_v1:sp500_continuous_momentum_two_signal`; Signal 1: buy `>= 85%`, hold `>= 65%`; Signal 2: negative SEC/news/`-7%` volume shock/`VIX > VIX3M` exits) | Held-out `2024-05-29..2026-07-08` (vs. SPY `+45.63%`, `-18.76%` MaxDD): **Combined `+120.57%` (`+74.94 pp`)**; **Combined + VIX Shield `+77.79%` (`+32.16 pp`, MaxDD `-16.15%`)**; survives `2x` fees. Live `bundle_scorer_parity = true`. | `research_only` (`actionable = false`) |
+| **`midcap_liquid`** | US operating common stocks outside S&P 500 (`>= $2B` mcap, `>= $15M` 20d ADV, `>= $5` close, `0%` binary biotech) | **Factor-Neutral Stage-2 SEC + Decomposed FRED Rate-Transmission Ridge** (`stage2_bn_sec_ridge` + hysteresis buffer `50` + **`Macro 2-of-3`** + **causal `FINRA DTC <= 10d`** + **`3.0x ATR(14)` stop** + **mid-hold SEC dilutive/`4.02` exit**) | Clean next-open retrain (`48ec93c`, `2019-07-10..2024-05-28`, `unresolved_exits = 0`, `portfolio_complete = true`, vs. SPY `+91.50%` / `-33.79%` MaxDD): **100% Mid-Cap (`Macro -> SPY`)** reached **`+280.44%` (`+188.94 pp`, `31.49%`/yr, `6/6` positive yrs, MaxDD `-34.01%`)** at Alpaca `5 bps`/side and **`+225.41%` (`+133.91 pp`, `6/6` yrs)** at `25 bps`/side stress; **100% Mid-Cap (`Macro -> Pure Cash`)** reached **`+158.42%` (`+66.91 pp`, MaxDD `-14.45%`)** at `5 bps`/side. Expanding walk-forward CV lift **`+1.11 pp`/21d (`NW t = 1.71`, `4/5` yrs)**. Live `bundle_scorer_parity = true`. | `research_only` (`actionable = false`) |
+| **`catalyst_earnings`** | Fresh BMO/AMC earnings releases + live 5-day Alpaca News | **Advisory Big Double Beat Desk Scorer** (`live_structured_big_double_beat_advisory_v1`: single-article `EPS >= +8%` & `Rev >= +1.5%`, zero guidance cut/miss, Stage-2 `Close > SMA200`, `ADV >= $50M`, `FINRA DTC <= 10d`, Day-1 Midpoint pullback zones) | `2019–2026` forensic study (`11,768` structured events): Big Double Beats + wide stop flipped unseen `2024–2026` to **`+3.33%`/trade (`+1.16 pp` vs. SPY, `n = 318`, `t = 1.56`)**, while Day-1 `09:45 NY` ORB failed (`-0.59%`, `PF 0.84`). Strictly advisory Desk alerts only (zero automated orders). | Advisory only (`actionable = false`) |
 
 ---
 
@@ -78,6 +78,11 @@ All training, evaluation, shadow, free-data collection, exclusion, and API runs 
 
 # Or run the full unattended nightly pipeline (free_feeds -> live_shadow)
 .\scripts\run_nightly_live_shadow.ps1
+
+# Check host RAM / IDE / Language Server headroom or run heavy jobs out-of-process with auto-kill watchdog
+.\scripts\check_ide_health.ps1
+.\scripts\run_guarded_job.ps1 -FilePath .venv\Scripts\python.exe -Arguments "-m market_predictor.commands.live_shadow --mode live" -JobName shadow
+.\scripts\stop_guarded_job.ps1 -All
 ```
 
 ### 3. Run the Canonical `/v1/` API Server

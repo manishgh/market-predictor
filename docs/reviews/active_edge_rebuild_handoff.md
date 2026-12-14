@@ -4,6 +4,20 @@
 
 Use `C:/project/market-predictor` on `main`. Every cohort bundle and `/v1/research/*` route remains strictly `research_only = true` and `actionable = false`; broker paper execution lives exclusively in `C:/project/trading_flow`.
 
+### December 14 (evening) — Decomposed FRED Rate-Transmission Retrain (`48ec93c`) & Out-of-Process IDE Guarded Runner Scripts
+
+- **Clean commit & verified bundle (`code.dirty == false`, `bundle_scorer_parity = true`):**
+  - Clean code commit on `main`: **`48ec93c9141af3314bd6d063c7ad24f6261b4e74`** (`48ec93c`, building on `6ee89b2` decomposed FRED rate-transmission Stage-2 learning & `V:`-drive data relocation support).
+  - Retrained bundle manifest (`data/research/research_lane/models/three_cohort_v1/manifest.json`): SHA-256 **`93caf87c4268cbbdb1ce4314f1bf3c39b99984f76139499578931b18b924d4a5`** (`verified = true`, `research_only = true`, `actionable = false`, `unresolved_exits = 0`, `portfolio_complete = true`).
+- **Decomposed FRED Rate-Transmission Stage-2 Results (`2019-07-10 .. 2024-05-28`, executable next-open `open[r+1]`, `SPY = +91.50%` gross / `-33.79%` MaxDD):**
+  - **CV (`midcap_liquid`):** Expanding Walk-Forward CV (`46` dates, strictly prior-only) rose to **`+1.11 pp`/21d (`NW t = 1.707`, `4/5 = 80.0%` positive years)**; Purged 5-Fold Time-Block CV **`+0.78 pp`/21d (`NW t = 1.348`, `3/6` yrs)**; Unseen-Issuer CV **`+0.78 pp`/21d (`NW t = 1.317`, `4/6 = 66.7%` yrs)**.
+  - **Primary `100% Mid-Cap Standalone (Macro 2-of-3 -> SPY + FINRA DTC <= 10d + 3.0x ATR(14) Stop + Mid-Hold SEC Exit + FRED Rate Transmission)`:**
+    - **Realistic Alpaca (`5 bps`/side):** **`+280.44%` total return** (`31.49%`/yr, **`+188.94 pp` net excess vs. `SPY`**), MaxDD **`-34.01%`**, **`6/6` (`100.0%`) positive excess calendar years** (`2019: +10.94% vs +8.90%`, `2020: +53.20% vs +18.45%`, `2021: +33.39% vs +28.60%`, **`2022: +0.64% vs -18.17%`**, `2023: +41.18% vs +26.17%`, `2024: +18.10% vs +11.81%`), Ex-Top-1 **`+174.50 pp`**, Ex-Top-3 **`+133.63 pp`**, `2x` cost **`+172.17 pp`**.
+    - **Conservative `25 bps`/side stress:** **`+225.41%` total return** (`27.35%`/yr, **`+133.91 pp` vs. `SPY`**), MaxDD **`-34.14%`**, **`6/6` (`100.0%`) positive years**, Ex-Top-1 **`+121.31 pp`**, Ex-Top-3 **`+86.12 pp`**, `2x` (`50 bps`) cost **`+74.60 pp`**.
+  - **Companion `100% Mid-Cap + Pure Cash (0% SPY)` (`5 bps`/side):** **`+158.42%` total return** (`21.47%`/yr, **`+66.91 pp` vs. `SPY`**), **MaxDD `-14.45%`**, `5/6` (`83.3%`) positive years, Ex-Top-1 **`+51.19 pp`**; `25 bps` stress **`+118.67%` (`+27.16 pp`, MaxDD `-16.06%`)**.
+  - **Governance:** Both funded portfolio gates (`5 bps` and `25 bps` stress) **passed** (`failures: []`, `portfolio_complete: true`), while overall cohort acceptance remains `passed = false` (`research_only = true`, `actionable = false`) because `58`-date CV rank-lift `NW t` remains `< 2.00`.
+- **Out-of-process IDE & Host Guarded Runner (`scripts/{check_ide_health,run_guarded_job,stop_guarded_job}.ps1`):** Added Win32 `GlobalMemoryStatusEx` + Antigravity/Language-Server responsiveness health check, detached `BelowNormal`-priority external worker launcher with auto-kill RAM/RSS/IDE watchdog, and 1-command safe kill switch.
+
 ### December 14 — Mid-Cap Drawdown Forensics, Causal `NCR/VYX` Spin-Off Fix, `3.0x ATR(14)` + Mid-Hold SEC Exits & Clean Retrain (`81a3c6e`)
 
 - **Clean commit & verified bundle (`code.dirty == false`, `bundle_scorer_parity = true`):**
