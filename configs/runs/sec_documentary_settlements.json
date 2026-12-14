@@ -1,0 +1,84 @@
+{
+  "schema": "market_predictor.research_lane.settlement_ledger.v1",
+  "description": "Verified SEC Form 8-K Item 2.01 documentary corporate-action settlements for delisted/acquired development-window holdings.",
+  "settlements": [
+    {
+      "security_id": "cik:0000024491",
+      "ticker": "CTB",
+      "effective_date": "2021-06-07",
+      "payable_date": "2021-06-07",
+      "action_type": "cash_and_stock_merger",
+      "cash_per_share_usd": 41.75,
+      "acquirer_security_id": "cik:0000042582",
+      "acquirer_ticker": "GT",
+      "stock_per_share_ratio": 0.907,
+      "acquirer_unadjusted_price_usd": 19.39,
+      "source_reference": "https://www.sec.gov/Archives/edgar/data/24491/000119312521183807/d139590d8k.htm",
+      "source_sha256": "e18235fb377abd5234205ffd8cb2b0aaab2623cc0f4b9a12bd1786e8ec77f26a"
+    },
+    {
+      "security_id": "cik:0000804753",
+      "ticker": "CERN",
+      "effective_date": "2022-06-08",
+      "payable_date": "2022-06-08",
+      "action_type": "cash_merger",
+      "cash_per_share_usd": 95.0,
+      "source_reference": "data/raw/swing_remaining_merger_completion_documents/documents/cerner_merger_completion#0001193125-22-169274",
+      "source_sha256": "fb4514bfb044aa78b14fcad1e8a22c164c5338ea06551f08a6d1c33fcd76005a"
+    },
+    {
+      "security_id": "cik:0001540755",
+      "ticker": "PLAN",
+      "effective_date": "2022-06-22",
+      "payable_date": "2022-06-22",
+      "action_type": "cash_merger",
+      "cash_per_share_usd": 63.75,
+      "source_reference": "https://www.sec.gov/Archives/edgar/data/1540755/000119312522178282/d333986d8k.htm",
+      "source_sha256": "58792e4e57cb1282283bfaa1bbcaa6bf78a1c4be9b7244737ce9730b95873c3f"
+    },
+    {
+      "security_id": "cik:0001492633",
+      "ticker": "NLSN",
+      "effective_date": "2022-10-11",
+      "payable_date": "2022-10-11",
+      "action_type": "cash_merger",
+      "cash_per_share_usd": 28.0,
+      "source_reference": "https://www.sec.gov/Archives/edgar/data/1492633/000119312522260583/d407513d8k.htm",
+      "source_sha256": "885ab14ca762a713c8c209108e9615a758fa2f41bf6cbfa5d5a2376d07575c78"
+    },
+    {
+      "security_id": "cik:0000815094",
+      "ticker": "ABMD",
+      "effective_date": "2022-12-22",
+      "payable_date": "2022-12-22",
+      "action_type": "cash_merger",
+      "cash_per_share_usd": 380.0,
+      "source_reference": "data/raw/swing_cash_merger_completion_documents/documents/abiomed_merger_completion#0001193125-22-310599",
+      "source_sha256": "4cceb151cbeb2f3c0368e996a23dcc1cb658b2bc730dd33466ca862bc2845ab4"
+    },
+    {
+      "security_id": "cik:0001404123",
+      "ticker": "ONEM",
+      "effective_date": "2023-02-22",
+      "payable_date": "2023-02-22",
+      "action_type": "cash_merger",
+      "cash_per_share_usd": 18.0,
+      "source_reference": "https://www.sec.gov/Archives/edgar/data/1404123/000119312523044883/d468299d8k.htm",
+      "source_sha256": "5ed07a27c45c74acd8dfeffcc0af4a81ad31809335284f9632112fa702737b98"
+    },
+    {
+      "security_id": "cik:0001745041",
+      "ticker": "IAA",
+      "effective_date": "2023-03-21",
+      "payable_date": "2023-03-21",
+      "action_type": "cash_and_stock_merger",
+      "cash_per_share_usd": 12.8,
+      "acquirer_security_id": "cik:0001046102",
+      "acquirer_ticker": "RBA",
+      "stock_per_share_ratio": 0.5252,
+      "acquirer_unadjusted_price_usd": 52.511034,
+      "source_reference": "https://www.sec.gov/Archives/edgar/data/1745041/000110465923034674/tm2310114d1_8k.htm",
+      "source_sha256": "16a9c3f4134b7ec0845002e66fa0911c922a070a3e0168e0cb70dee5b429935d"
+    }
+  ]
+}

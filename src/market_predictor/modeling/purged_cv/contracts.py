@@ -131,6 +131,12 @@ class CohortEvaluationSlice:
     ic_minus_eq24: NeweyWestSummary | None
     by_year: dict[str, dict[str, float | int | None]]
     by_fold: dict[int, dict[str, float | int | None]] | None
+    selected_top_picks: int = 0
+    unresolved_top_picks_count: int = 0
+    unresolved_top_baskets_count: int = 0
+    unresolved_top_picks: tuple[dict[str, Any], ...] = ()
+    complete_basket_dates: int = 0
+    complete_basket_rank_lift_mean: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +144,12 @@ class CohortEvaluationSlice:
             "scored_dates": self.scored_dates,
             "total_rows": self.total_rows,
             "scored_rows": self.scored_rows,
+            "selected_top_picks": self.selected_top_picks,
+            "unresolved_top_picks_count": self.unresolved_top_picks_count,
+            "unresolved_top_baskets_count": self.unresolved_top_baskets_count,
+            "unresolved_top_picks": list(self.unresolved_top_picks),
+            "complete_basket_dates": self.complete_basket_dates,
+            "complete_basket_rank_lift_mean": self.complete_basket_rank_lift_mean,
             "rank_ic": self.rank_ic.to_dict(),
             "top_basket_return": self.top_basket_return.to_dict(),
             "equal_weight_peers_return": self.equal_weight_peers_return.to_dict(),

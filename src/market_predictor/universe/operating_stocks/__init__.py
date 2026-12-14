@@ -24,6 +24,13 @@ from market_predictor.universe.operating_stocks.liquidity_filter import (
     latest_causal_common_shares_record,
     summarize_midcap_filter_counts,
 )
+from market_predictor.universe.operating_stocks.roster_identity_overrides import (
+    DATED_ROSTER_CIK_OVERRIDES,
+    DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK,
+    DatedRosterCikOverride,
+    apply_dated_roster_cik_overrides,
+    apply_dated_submissions_meta_overrides,
+)
 from market_predictor.universe.operating_stocks.sec_screen import (
     DOMESTIC_OPERATING_FORMS,
     ETF_COMMODITY_TRUST_SICS,
@@ -42,7 +49,12 @@ from market_predictor.universe.operating_stocks.sec_screen import (
 
 __all__ = [
     "ADV_WINDOW_SESSIONS",
+    "apply_dated_roster_cik_overrides",
+    "apply_dated_submissions_meta_overrides",
     "CausalShareCount",
+    "DATED_ROSTER_CIK_OVERRIDES",
+    "DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK",
+    "DatedRosterCikOverride",
     "DEFAULT_MIN_ADV_USD",
     "DEFAULT_MIN_MARKET_CAP_USD",
     "DEFAULT_MIN_PRICE_USD",

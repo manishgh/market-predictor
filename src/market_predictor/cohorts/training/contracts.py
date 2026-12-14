@@ -52,6 +52,8 @@ STAGE2_RIDGE_ALPHA: Final[float] = 200.0
 DEFAULT_MIN_REALIZED_VOL_20D: Final[float] = 0.006
 DEFAULT_MIN_RANK_LIFT_NW_T: Final[float] = 2.0
 DEFAULT_MIN_POSITIVE_YEAR_SHARE: Final[float] = 0.65
+PRIMARY_MIDCAP_PORTFOLIO_KEY: Final[str] = "standalone_midcap_buffered_macro_2of3_dtc_veto_alpaca_5bps"
+STRESS_25BPS_MIDCAP_PORTFOLIO_KEY: Final[str] = "standalone_midcap_buffered_macro_2of3_dtc_veto_stress_25bps"
 
 EARNINGS_DAY1_SUE_COMPOSITE_FEATURES: Final[tuple[str, ...]] = (
     "gap_held_flag",
@@ -240,6 +242,10 @@ class ModelCVOutcome:
     unseen_issuer_report: CVEvaluationReport
     midcap_5b_time_block_slice: CohortEvaluationSlice | None = None
     midcap_5b_unseen_issuer_slice: CohortEvaluationSlice | None = None
+    oos_walk_forward_scores: FloatArray | None = None
+    fold_walk_forward: IntArray | None = None
+    walk_forward_report: CVEvaluationReport | None = None
+    midcap_5b_walk_forward_slice: CohortEvaluationSlice | None = None
     fitted_estimator: Any = None
     feature_matrix: FloatArray | None = None
 
@@ -274,11 +280,13 @@ __all__ = [
     "NOVEMBER_EXTENSION_EARNINGS_PATH",
     "PRIMARY_DECISION_START",
     "PRIMARY_HORIZON_SESSIONS",
+    "PRIMARY_MIDCAP_PORTFOLIO_KEY",
     "RIDGE_ALPHA",
     "SECONDARY_HORIZON_SESSIONS",
     "SEC_CROSS_SECTIONAL_FEATURE_NAMES",
     "SELECTED_TECHNICAL_INDICATORS",
     "STAGE2_RIDGE_ALPHA",
+    "STRESS_25BPS_MIDCAP_PORTFOLIO_KEY",
     "TRIAL_LOG_REL_PATH",
     "BoolArray",
     "CrossSectionalDataset",

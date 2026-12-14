@@ -7,8 +7,13 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
 from market_predictor.cohorts.shadow import (
@@ -22,6 +27,11 @@ from market_predictor.cohorts.shadow import (
 from market_predictor.cohorts.shadow.live_data_loader import LiveMacroState, load_finviz_screener
 from market_predictor.cohorts.shadow.live_scorer import run_live_three_cohort_shadow
 from market_predictor.core.run_config import MidcapLiquidRunConfig, Sp500TwoSignalRunConfig
+from market_predictor.features.live_cohorts import LIVE_STAGE2_FEATURE_NAMES
+from market_predictor.features.signals import (
+    CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS,
+    ContinuousMomentumTwoSignalEstimator,
+)
 from market_predictor.modeling.bundles import (
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
     THREE_COHORT_NAMES,
@@ -29,28 +39,62 @@ from market_predictor.modeling.bundles import (
     compute_feature_contract_sha256,
     write_three_cohort_bundle,
 )
-from market_predictor.modeling.estimators import ZeroFitBaselineEstimator
+from market_predictor.modeling.estimators import Stage2ResidualEstimator, ZeroFitBaselineEstimator
 from market_predictor.research_api.service import ResearchModelUnavailableError
 from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 
 
 def _create_synthetic_bundle(bundle_dir: Path) -> None:
-    feat = ("px_mom_20d", "ind_dollar_volume_log_20")
-    c_sha = compute_feature_contract_sha256(feat, cohort_vocabulary=THREE_COHORT_NAMES)
+    sp_feat = (*CONTINUOUS_MOMENTUM_REQUIRED_COLUMNS, "activist_13d_flag_60d", "sec_8k_202_reaction_21d")
+    sp_est = ContinuousMomentumTwoSignalEstimator(feature_names=sp_feat)
+    sp_sha = compute_feature_contract_sha256(sp_feat, cohort_vocabulary=None)
+
+    mc_feat = LIVE_STAGE2_FEATURE_NAMES
+    rng = np.random.default_rng(42)
+    x_fit = rng.normal(0.0, 0.25, size=(60, len(mc_feat)))
+    x_fit[::3, 5] = np.nan
+    y_fit = x_fit[:, 0] + 0.05 * np.nan_to_num(x_fit[:, 4], nan=0.0)
+    mc_est = Stage2ResidualEstimator(
+        residual_estimator=Pipeline(
+            steps=[
+                ("imputer", SimpleImputer(strategy="median", keep_empty_features=True)),
+                ("scaler", StandardScaler()),
+                ("model", Ridge(alpha=200.0)),
+            ]
+        ),
+        stage1_feature_index=0,
+        feature_names=mc_feat,
+    ).fit(x_fit, y_fit)
+    mc_sha = compute_feature_contract_sha256(mc_feat, cohort_vocabulary=None)
+
+    ce_feat = ("px_mom_12_1", "ind_dollar_volume_log_20")
+    ce_sha = compute_feature_contract_sha256(ce_feat, cohort_vocabulary=THREE_COHORT_NAMES)
+
+    specs: dict[str, tuple[str, Any, tuple[str, ...], tuple[str, ...] | None, str]] = {
+        "sp500": ("sp500_continuous_momentum_two_signal", sp_est, sp_feat, None, sp_sha),
+        "midcap_liquid": ("stage2_bn_sec_ridge", mc_est, mc_feat, None, mc_sha),
+        "catalyst_earnings": (
+            "pooled_sp500_midcap_earnings",
+            ZeroFitBaselineEstimator(feature_names=ce_feat),
+            ce_feat,
+            THREE_COHORT_NAMES,
+            ce_sha,
+        ),
+    }
     payloads: dict[str, CohortBundlePayload] = {}
-    for cohort in THREE_COHORT_NAMES:
+    for cohort, (m_name, est, f_names, vocab, c_sha) in specs.items():
         rows = [{
-            "decision_date": "2024-02-08", "entry_date": "2024-02-08", "exit_date": "2024-03-11",
+            "decision_date": "2024-02-08", "entry_date": "2024-02-09", "exit_date": "2024-03-12",
             "security_id": f"cik:{cohort[:2]}00000001", "ticker": "HIST1", "cohort": cohort,
             "sector": "Technology", "binary_biotech": False, "score": 0.75,
             "forward_return": 0.03, "spy_return": 0.01, "fold_time_block": 0, "fold_unseen_issuer": 0,
-            "model_name": f"test_{cohort}", "feature_snapshot_json": json.dumps({"px_mom_20d": 0.2}),
+            "model_name": m_name, "feature_snapshot_json": json.dumps({f_names[0]: 0.2}),
         }]
         payloads[cohort] = CohortBundlePayload(
-            cohort=cohort, model_name=f"test_{cohort}",
+            cohort=cohort, model_name=m_name,
             horizon_sessions=10 if cohort == "catalyst_earnings" else 21,
-            estimator=ZeroFitBaselineEstimator(feature_names=feat), feature_names=feat,
-            cohort_vocabulary=THREE_COHORT_NAMES, feature_contract_sha256=c_sha,
+            estimator=est, feature_names=f_names,
+            cohort_vocabulary=vocab, feature_contract_sha256=c_sha,
             oos_predictions=pd.DataFrame(rows, columns=list(OOS_PREDICTIONS_REQUIRED_COLUMNS)),
             training_window={"first_decision_date": "2019-07-09", "last_development_date": "2024-05-28"},
             source_cutoffs={"development_end": "2024-05-28", "unseal_final_test_period": False},
@@ -434,7 +478,12 @@ def test_live_shadow_fails_closed_on_missing_bars_and_missing_finra_dtc(tmp_path
         short_interest_df=si_df,
         macro_override=LiveMacroState(date(2026, 12, 9), False, False, True, None, {}), news_articles=news,
     )
-    assert result["macro_regime_summary"]["bundle_scorer_parity"] is False
+    assert result["macro_regime_summary"]["bundle_scorer_parity"] is True
+    assert result["macro_regime_summary"]["scorer_identity"] == {
+        "sp500": "three_cohort_v1:sp500_continuous_momentum_two_signal",
+        "midcap_liquid": "three_cohort_v1:stage2_bn_sec_ridge",
+        "catalyst_earnings": "live_structured_big_double_beat_advisory_v1",
+    }
     ls_df = pd.read_parquet(shadow_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
     mc = ls_df.loc[ls_df["cohort"] == "midcap_liquid"].set_index("ticker")
     assert "MC08" not in mc.index

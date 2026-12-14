@@ -10,7 +10,9 @@ from market_predictor.cohorts.training.contracts import (
     DEFAULT_REPORT_DIR,
     EARNINGS_BASE_FEATURE_NAMES,
     EARNINGS_DAY1_SEC_FEATURE_NAMES,
+    PRIMARY_MIDCAP_PORTFOLIO_KEY,
     SEC_CROSS_SECTIONAL_FEATURE_NAMES,
+    STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
     CrossSectionalDataset,
     EarningsDataset,
     ModelCVOutcome,
@@ -31,6 +33,7 @@ from market_predictor.cohorts.training.portfolio_evaluation import (
 )
 from market_predictor.cohorts.training.runner import run_three_cohort_training
 from market_predictor.cohorts.training.short_interest_guard_loader import (
+    load_causal_midcap_dtc_guard_sets,
     load_causal_midcap_dtc_veto_keys,
 )
 from market_predictor.cohorts.training.wider_panel_loader import (
@@ -64,7 +67,9 @@ __all__ = [
     "EARNINGS_BASE_FEATURE_NAMES",
     "EARNINGS_DAY1_SEC_FEATURE_NAMES",
     "OOS_PREDICTIONS_REQUIRED_COLUMNS",
+    "PRIMARY_MIDCAP_PORTFOLIO_KEY",
     "SEC_CROSS_SECTIONAL_FEATURE_NAMES",
+    "STRESS_25BPS_MIDCAP_PORTFOLIO_KEY",
     "THREE_COHORT_BUNDLE_SCHEMA",
     "THREE_COHORT_NAMES",
     "WIDER_UNIVERSE_DIRECTORY",
@@ -84,6 +89,7 @@ __all__ = [
     "compute_feature_contract_sha256",
     "evaluate_cohort_acceptance_gates",
     "evaluate_cross_sectional_portfolios",
+    "load_causal_midcap_dtc_guard_sets",
     "load_causal_midcap_dtc_veto_keys",
     "load_macro_2of3_stress_dates",
     "load_wider_universe_data",

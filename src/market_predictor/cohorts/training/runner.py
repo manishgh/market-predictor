@@ -23,7 +23,9 @@ from market_predictor.cohorts.training.contracts import (
     NOVEMBER_EXTENSION_EARNINGS_PATH,
     PRIMARY_DECISION_START,
     PRIMARY_HORIZON_SESSIONS,
+    PRIMARY_MIDCAP_PORTFOLIO_KEY,
     SECONDARY_HORIZON_SESSIONS,
+    STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
     _session_date_objects,
     _session_iso_strings,
 )
@@ -42,7 +44,7 @@ from market_predictor.cohorts.training.report_writer import (
     build_three_cohort_bundle_payloads,
     write_training_report_and_trial_log,
 )
-from market_predictor.cohorts.training.short_interest_guard_loader import load_causal_midcap_dtc_veto_keys
+from market_predictor.cohorts.training.short_interest_guard_loader import load_causal_midcap_dtc_guard_sets
 from market_predictor.cohorts.training.source_loaders import (
     _build_pit_ticker_lookup,
     _load_documentary_settlements,
@@ -131,15 +133,23 @@ def run_three_cohort_training(
             if fpath.is_file():
                 input_hashes[key_name] = file_sha256(fpath)
 
-        _facts_loader = _make_company_facts_loader(wider_data.company_facts_paths)
+        default_settlement = _abs(Path("configs/runs/sec_documentary_settlements.json"))
+        resolved_settlement = (
+            _abs(settlement_ledger_path)
+            if settlement_ledger_path is not None
+            else (default_settlement if default_settlement.is_file() else None)
+        )
+        resolved_corp_actions = _abs(corporate_actions_json_path) if corporate_actions_json_path is not None else None
+        if resolved_settlement is not None and resolved_settlement.is_file():
+            input_hashes["settlement_ledger_sha256"] = file_sha256(resolved_settlement)
 
+        _facts_loader = _make_company_facts_loader(wider_data.company_facts_paths)
         ticker_to_sid: dict[str, str] = {}
         for sid in wider_data.panel.security_ids:
-            tk = ticker_lookup(sid, development_end)
-            ticker_to_sid.setdefault(tk, sid)
+            ticker_to_sid.setdefault(ticker_lookup(sid, development_end), sid)
         settlements = _load_documentary_settlements(
-            settlement_ledger_path=settlement_ledger_path,
-            corporate_actions_json_path=corporate_actions_json_path,
+            settlement_ledger_path=resolved_settlement,
+            corporate_actions_json_path=resolved_corp_actions,
             ticker_to_sid=ticker_to_sid,
         )
 
@@ -152,59 +162,34 @@ def run_three_cohort_training(
         )
 
         panel_cache: dict[str, Any] = {}
-        cs_21_dataset, cs_21_audit = build_cross_sectional_dataset_from_panel(
-            wider_data.panel,
-            unadjusted_close=wider_data.unadjusted_close,
-            sp500_member_mask=wider_data.sp500_member_mask,
-            submissions_meta=submissions_meta,
-            sec_filings_by_sid=filings_by_sid,
-            sec_8k_events_by_sid=ev_8k_by_sid,
-            company_facts_loader=_facts_loader,
-            ticker_lookup=ticker_lookup,
-            horizon_sessions=PRIMARY_HORIZON_SESSIONS,
-            decision_start=decision_start,
-            precomputed_panel_cache=panel_cache,
-        )
+        def _build_cs(horizon: int) -> tuple[Any, dict[str, Any]]:
+            return build_cross_sectional_dataset_from_panel(
+                wider_data.panel, unadjusted_close=wider_data.unadjusted_close,
+                sp500_member_mask=wider_data.sp500_member_mask, submissions_meta=submissions_meta,
+                sec_filings_by_sid=filings_by_sid, sec_8k_events_by_sid=ev_8k_by_sid,
+                company_facts_loader=_facts_loader, ticker_lookup=ticker_lookup,
+                horizon_sessions=horizon, decision_start=decision_start, precomputed_panel_cache=panel_cache,
+            )
+
+        cs_21_dataset, cs_21_audit = _build_cs(PRIMARY_HORIZON_SESSIONS)
         print(f"[three_cohort] Stage 2a built 21d dataset: {len(cs_21_dataset.decision_dates)} rows", flush=True)
         cs_21_outcomes = run_cross_sectional_ablation(
-            cs_21_dataset,
-            n_splits=5,
-            embargo_sessions=PRIMARY_HORIZON_SESSIONS,
-            min_stocks_per_date=5,
-            top_k=15,
-            newey_west_lag=3,
-            hgbr_min_samples_leaf=DEFAULT_HGBR_MIN_SAMPLES_LEAF,
-            random_state=MODEL_RANDOM_STATE,
+            cs_21_dataset, n_splits=5, embargo_sessions=PRIMARY_HORIZON_SESSIONS,
+            min_stocks_per_date=5, top_k=15, newey_west_lag=3,
+            hgbr_min_samples_leaf=DEFAULT_HGBR_MIN_SAMPLES_LEAF, random_state=MODEL_RANDOM_STATE,
         )
         guard("after 21-session cross-sectional ablation")
         release_unused_process_memory()
         print("[three_cohort] Stage 2a finished 21d CV ablation", flush=True)
 
-        cs_10_dataset, cs_10_audit = build_cross_sectional_dataset_from_panel(
-            wider_data.panel,
-            unadjusted_close=wider_data.unadjusted_close,
-            sp500_member_mask=wider_data.sp500_member_mask,
-            submissions_meta=submissions_meta,
-            sec_filings_by_sid=filings_by_sid,
-            sec_8k_events_by_sid=ev_8k_by_sid,
-            company_facts_loader=_facts_loader,
-            ticker_lookup=ticker_lookup,
-            horizon_sessions=SECONDARY_HORIZON_SESSIONS,
-            decision_start=decision_start,
-            precomputed_panel_cache=panel_cache,
-        )
+        cs_10_dataset, cs_10_audit = _build_cs(SECONDARY_HORIZON_SESSIONS)
         panel_cache.clear()
         gc.collect()
         print(f"[three_cohort] Stage 2b built 10d dataset: {len(cs_10_dataset.decision_dates)} rows", flush=True)
         cs_10_outcomes = run_cross_sectional_ablation(
-            cs_10_dataset,
-            n_splits=5,
-            embargo_sessions=SECONDARY_HORIZON_SESSIONS,
-            min_stocks_per_date=5,
-            top_k=15,
-            newey_west_lag=5,
-            hgbr_min_samples_leaf=DEFAULT_HGBR_MIN_SAMPLES_LEAF,
-            random_state=MODEL_RANDOM_STATE,
+            cs_10_dataset, n_splits=5, embargo_sessions=SECONDARY_HORIZON_SESSIONS,
+            min_stocks_per_date=5, top_k=15, newey_west_lag=5,
+            hgbr_min_samples_leaf=DEFAULT_HGBR_MIN_SAMPLES_LEAF, random_state=MODEL_RANDOM_STATE,
         )
         guard("after 10-session cross-sectional ablation")
         release_unused_process_memory()
@@ -244,13 +229,13 @@ def run_three_cohort_training(
         macro_park_dates = macro_2of3_dates if bool(macro_2of3_audit.get("available")) else None
 
         cs_decision_dates = [date.fromisoformat(d) for d in dict.fromkeys(cs_21_dataset.decision_dates)]
-        dtc_veto_keys, midcap_dtc_guard_audit = load_causal_midcap_dtc_veto_keys(
-            project_root,
-            decision_dates=cs_decision_dates,
-            max_days_to_cover=10.0,
+        dtc_allowed_keys, dtc_veto_keys, midcap_dtc_guard_audit = load_causal_midcap_dtc_guard_sets(
+            project_root, decision_dates=cs_decision_dates, max_days_to_cover=10.0,
         )
         input_hashes.update(midcap_dtc_guard_audit.get("input_sha256", {}))
-        midcap_dtc_vetos = dtc_veto_keys if bool(midcap_dtc_guard_audit.get("available")) else None
+        dtc_ok = bool(midcap_dtc_guard_audit.get("available"))
+        midcap_dtc_allowed = dtc_allowed_keys if dtc_ok else None
+        midcap_dtc_vetos = dtc_veto_keys if dtc_ok else None
 
         all_sessions = _session_iso_strings(wider_data.panel.sessions)
         start_row = int(np.searchsorted(wider_data.panel.sessions, np.datetime64(decision_start, "D"), side="left"))
@@ -258,15 +243,26 @@ def run_three_cohort_training(
         sim_spy_close = wider_data.panel.spy_close[start_row:].astype(np.float64)
         sim_close = wider_data.panel.close[start_row:, :].astype(np.float64)
 
+        cs_start_iso = cs_21_dataset.entry_dates[0] if cs_21_dataset.entry_dates else decision_start.isoformat()
+        cs_row = int(np.searchsorted(wider_data.panel.sessions, np.datetime64(cs_start_iso, "D"), side="left"))
+        cs_open = wider_data.panel.open[cs_row:, :].astype(np.float64)
+        cs_close = wider_data.panel.close[cs_row:, :].astype(np.float64)
+        cs_unadj = wider_data.unadjusted_close[cs_row:, :].astype(np.float64)
+        valid_px = (
+            np.isfinite(cs_open) & np.isfinite(cs_close) & np.isfinite(cs_unadj)
+            & (cs_open > 0.0) & (cs_close > 0.0) & (cs_unadj > 0.0)
+        )
+        cs_unadj_exec = np.where(valid_px, cs_open * (cs_unadj / cs_close), cs_unadj)
+
         sp500_mask = np.asarray([c == "sp500" for c in cs_21_dataset.cohorts], dtype=bool)
         mid2b_mask = np.asarray([c == "midcap_liquid" for c in cs_21_dataset.cohorts], dtype=bool)
         mid5b_mask = cs_21_dataset.midcap_5b_eligible
 
         portfolios = evaluate_cross_sectional_portfolios(
-            sim_sessions=sim_sessions,
-            sim_spy_close=sim_spy_close,
+            sim_sessions=all_sessions[cs_row:],
+            sim_spy_close=wider_data.panel.spy_close[cs_row:].astype(np.float64),
             security_ids=wider_data.panel.security_ids,
-            sim_close=sim_close,
+            sim_close=cs_close,
             cs_21_dataset=cs_21_dataset,
             best_sp500=best_sp500,
             best_midcap=best_midcap,
@@ -278,6 +274,10 @@ def run_three_cohort_training(
             vix_backwardation_dates=vix_backwardation_dates,
             macro_2of3_stress_dates=macro_park_dates,
             midcap_dtc_veto_keys=midcap_dtc_vetos,
+            midcap_dtc_allowed_keys=midcap_dtc_allowed,
+            sim_open=cs_open,
+            sim_spy_open=wider_data.panel.spy_open[cs_row:].astype(np.float64),
+            sim_unadjusted_prices=cs_unadj_exec,
         )
         guard("after cross-sectional funded portfolios")
         release_unused_process_memory()
@@ -322,26 +322,35 @@ def run_three_cohort_training(
         guard("after earnings ablation and portfolios")
         release_unused_process_memory()
 
-        mc_gate_opts = ("core_70_spy_30_midcap_buffered_macro_2of3_dtc_veto", "core_70_spy_30_midcap_buffered_macro_2of3_shield")
-        midcap_gate_key = next((k for k in mc_gate_opts if k in portfolios), "core_70_spy_30_midcap_buffered_vix_shield")
+        sp_wf = None if best_sp500.walk_forward_report is None else best_sp500.walk_forward_report.get_slice("sp500")
+        mc_wf = None if best_midcap.walk_forward_report is None else best_midcap.walk_forward_report.get_slice("midcap_liquid")
+        ea_wf = None if best_earnings.walk_forward_report is None else best_earnings.walk_forward_report.overall
         acceptance_gates = {
             "sp500": evaluate_cohort_acceptance_gates(
                 cohort="sp500",
                 time_block_slice=best_sp500.time_block_report.get_slice("sp500"),
                 unseen_issuer_slice=best_sp500.unseen_issuer_report.get_slice("sp500"),
-                portfolio_audit=portfolios["core_70_spy_30_sp500_buffered_vix_shield"],
+                walk_forward_slice=sp_wf,
+                portfolio_audit=portfolios.get("core_70_spy_30_sp500_buffered_vix_shield"),
+                policy_key="core_70_spy_30_sp500_buffered_vix_shield",
             ),
             "midcap_liquid": evaluate_cohort_acceptance_gates(
                 cohort="midcap_liquid",
                 time_block_slice=best_midcap.time_block_report.get_slice("midcap_liquid"),
                 unseen_issuer_slice=best_midcap.unseen_issuer_report.get_slice("midcap_liquid"),
-                portfolio_audit=portfolios[midcap_gate_key],
+                walk_forward_slice=mc_wf,
+                portfolio_audit=portfolios.get(PRIMARY_MIDCAP_PORTFOLIO_KEY),
+                stress_portfolio_audit=portfolios.get(STRESS_25BPS_MIDCAP_PORTFOLIO_KEY),
+                policy_key=PRIMARY_MIDCAP_PORTFOLIO_KEY,
+                stress_policy_key=STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
             ),
             "catalyst_earnings": evaluate_cohort_acceptance_gates(
                 cohort="catalyst_earnings",
                 time_block_slice=best_earnings.time_block_report.overall,
                 unseen_issuer_slice=best_earnings.unseen_issuer_report.overall,
-                portfolio_audit=portfolios["core_70_spy_30_earnings_sleeve"],
+                walk_forward_slice=ea_wf,
+                portfolio_audit=portfolios.get("core_70_spy_30_earnings_sleeve"),
+                policy_key="core_70_spy_30_earnings_sleeve",
             ),
         }
 
@@ -357,7 +366,8 @@ def run_three_cohort_training(
             acceptance_gates=acceptance_gates,
             decision_start=decision_start,
             development_end=development_end,
-            midcap_portfolio_key=midcap_gate_key,
+            midcap_portfolio_key=PRIMARY_MIDCAP_PORTFOLIO_KEY,
+            midcap_stress_portfolio_key=STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
         )
 
         git_info = git_identity(project_root)
@@ -369,27 +379,16 @@ def run_three_cohort_training(
         verification = verify_three_cohort_bundle(resolved_bundle_dir)
 
         report = write_training_report_and_trial_log(
-            project_root=project_root,
-            resolved_bundle_dir=resolved_bundle_dir,
-            resolved_report_dir=resolved_report_dir,
-            git_info=git_info,
-            decision_start=decision_start,
-            development_end=development_end,
-            cs_21_audit=cs_21_audit,
-            cs_10_audit=cs_10_audit,
-            earn_audit=earn_audit,
-            vix_regime_audit=vix_regime_audit,
-            macro_2of3_regime_audit=macro_2of3_audit,
+            project_root=project_root, resolved_bundle_dir=resolved_bundle_dir,
+            resolved_report_dir=resolved_report_dir, git_info=git_info,
+            decision_start=decision_start, development_end=development_end,
+            cs_21_audit=cs_21_audit, cs_10_audit=cs_10_audit, earn_audit=earn_audit,
+            vix_regime_audit=vix_regime_audit, macro_2of3_regime_audit=macro_2of3_audit,
             midcap_finra_dtc_guard_audit=midcap_dtc_guard_audit,
-            cs_21_outcomes=cs_21_outcomes,
-            cs_10_outcomes=cs_10_outcomes,
-            earn_outcomes=earn_outcomes,
-            earn_ext_summary=earn_ext_summary,
-            portfolios=portfolios,
-            acceptance_gates=acceptance_gates,
-            bundle_manifest=bundle_manifest,
-            verification=verification,
-            input_hashes=input_hashes,
+            cs_21_outcomes=cs_21_outcomes, cs_10_outcomes=cs_10_outcomes,
+            earn_outcomes=earn_outcomes, earn_ext_summary=earn_ext_summary,
+            portfolios=portfolios, acceptance_gates=acceptance_gates,
+            bundle_manifest=bundle_manifest, verification=verification, input_hashes=input_hashes,
         )
         release_unused_process_memory()
         return report

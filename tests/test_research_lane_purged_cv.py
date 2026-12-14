@@ -867,3 +867,44 @@ def test_evaluate_cv_predictions_with_unseen_issuer_group_folds() -> None:
         assert report.overall.by_fold[fold_id]["scored_dates"] == 6
         assert report.overall.by_fold[fold_id]["rank_ic_mean"] == pytest.approx(1.0)
 
+
+def test_evaluate_cv_predictions_freezes_top_k_before_joining_outcomes() -> None:
+    """Missing forward_returns on a top-K pick must NOT backfill rank K+1 and must report unresolved picks."""
+    decision_dates = ["2021-03-01"] * 6 + ["2021-03-02"] * 6
+    cohort_ids = ["midcap_liquid"] * 12
+    issuer_ids = ["I1", "I2", "I3", "I4", "I5", "I6"] * 2
+    # On 2021-03-01: I1 (score 10) has NaN outcome, I2 (score 9) has +0.10, I3 (score 8) has +0.90!
+    # If rank K+1 (I3) were wrongly backfilled into top_k=2, top_basket on day 1 would be (0.10 + 0.90)/2 = 0.50.
+    # With frozen top-K before outcome join, top_k=2 is frozen as {I1, I2}; I1 is unresolved, so day 1 top_basket == 0.10.
+    predictions = [10.0, 9.0, 8.0, 3.0, 2.0, 1.0, 10.0, 9.0, 8.0, 3.0, 2.0, 1.0]
+    forward_returns = [
+        float("nan"), 0.10, 0.90, 0.00, 0.00, 0.00,
+        0.20, 0.10, 0.05, 0.00, -0.05, -0.10,
+    ]
+    spy_returns = [0.01] * 12
+
+    report = evaluate_cv_predictions(
+        decision_dates,
+        cohort_ids,
+        issuer_ids,
+        predictions,
+        forward_returns,
+        spy_returns,
+        top_k=2,
+        min_stocks_per_date=5,
+        newey_west_lag=1,
+    )
+    sl = report.get_slice("midcap_liquid")
+    assert sl.scored_dates == 2
+    assert sl.selected_top_picks == 4
+    assert sl.unresolved_top_picks_count == 1
+    assert sl.unresolved_top_baskets_count == 1
+    assert sl.complete_basket_dates == 1
+    assert len(sl.unresolved_top_picks) == 1
+    assert sl.unresolved_top_picks[0]["decision_date"] == "2021-03-01"
+    assert sl.unresolved_top_picks[0]["issuer_id"] == "I1"
+    assert sl.unresolved_top_picks[0]["rank"] == 1
+    # Day 1 top_basket = 0.10 (NOT 0.50!), Day 2 top_basket = (0.20 + 0.10)/2 = 0.15 -> mean = 0.125
+    assert sl.top_basket_return.mean == pytest.approx(0.125)
+    # Day 2 (only complete basket): top_basket = 0.15, peers = 0.20/6 = 0.0333333 -> lift = 0.1166667
+    assert sl.complete_basket_rank_lift_mean == pytest.approx(0.15 - (0.20 / 6.0))

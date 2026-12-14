@@ -26,7 +26,12 @@ from market_predictor.modeling.portfolio.settlement_ledger import (
     build_alpaca_cash_merger_settlements,
     load_verified_settlement_ledger,
 )
-from market_predictor.universe.operating_stocks import FALLBACK_SHARE_TAGS, PRIMARY_SHARE_TAGS
+from market_predictor.universe.operating_stocks import (
+    FALLBACK_SHARE_TAGS,
+    PRIMARY_SHARE_TAGS,
+    apply_dated_roster_cik_overrides,
+    apply_dated_submissions_meta_overrides,
+)
 from market_predictor.universe.sectors import normalize_cik
 
 _SLIM_FACT_TAGS: Final[frozenset[tuple[str, str]]] = frozenset(
@@ -119,7 +124,7 @@ def _load_submissions_meta_map(path: Path) -> dict[str, dict[str, Any]]:
                     "first_filing_date": obj.get("first_filing_date"),
                     "last_filing_date": obj.get("last_filing_date"),
                 }
-    return meta
+    return apply_dated_submissions_meta_overrides(meta)
 
 
 def _build_pit_ticker_lookup(
@@ -130,8 +135,7 @@ def _build_pit_ticker_lookup(
     if roster_path.is_file():
         rdf = cast(Any, pq).read_table(roster_path, use_threads=False).to_pandas()
         if not rdf.empty:
-            rdf["valid_from"] = pd.to_datetime(rdf["valid_from"]).dt.date
-            rdf["valid_to"] = pd.to_datetime(rdf["valid_to"]).dt.date
+            rdf, _, _ = apply_dated_roster_cik_overrides(rdf)
             for raw_row in rdf.itertuples(index=False):
                 row: Any = raw_row
                 cik = normalize_cik(row.cik)

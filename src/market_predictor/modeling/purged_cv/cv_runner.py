@@ -86,7 +86,7 @@ def _evaluate_slice(
     if fold_labels_arr is not None:
         by_fold = {}
         subset_folds = fold_labels_arr[subset_indices]
-        for fold_id in sorted({int(f) for f in subset_folds}):
+        for fold_id in sorted({int(f) for f in subset_folds if int(f) >= 0}):
             fold_subset = subset_indices[subset_folds == fold_id]
             fold_bundle = _compute_daily_series(
                 fold_subset,
@@ -106,6 +106,9 @@ def _evaluate_slice(
             by_fold[fold_id] = {
                 "scored_dates": len(fold_bundle.dates),
                 "scored_rows": fold_bundle.scored_rows,
+                "selected_top_picks": fold_bundle.selected_top_picks,
+                "unresolved_top_picks_count": fold_bundle.unresolved_top_picks_count,
+                "unresolved_top_baskets_count": fold_bundle.unresolved_top_baskets_count,
                 "rank_ic_mean": fold_ic_nw.mean,
                 "rank_ic_nw_t": fold_ic_nw.t_stat,
                 "top_basket_mean": _finite_mean(fold_bundle.top_basket),
@@ -126,6 +129,11 @@ def _evaluate_slice(
                     else _finite_mean(fold_bundle.ic_minus_eq24)
                 ),
             }
+
+    complete_dates = int(bundle.basket_complete.sum())
+    complete_lift_mean = (
+        _finite_mean(bundle.rank_lift[bundle.basket_complete]) if complete_dates > 0 else None
+    )
 
     return CohortEvaluationSlice(
         cohort_id=cohort_id,
@@ -161,6 +169,12 @@ def _evaluate_slice(
         ),
         by_year=by_year,
         by_fold=by_fold,
+        selected_top_picks=bundle.selected_top_picks,
+        unresolved_top_picks_count=bundle.unresolved_top_picks_count,
+        unresolved_top_baskets_count=bundle.unresolved_top_baskets_count,
+        unresolved_top_picks=bundle.unresolved_top_picks,
+        complete_basket_dates=complete_dates,
+        complete_basket_rank_lift_mean=complete_lift_mean,
     )
 
 

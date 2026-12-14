@@ -33,6 +33,7 @@ from market_predictor.modeling.estimators import (
 from market_predictor.modeling.purged_cv import (
     build_pooled_cohort_features,
     evaluate_cv_predictions,
+    generate_expanding_walk_forward_splits,
     generate_issuer_group_splits,
     generate_purged_time_block_splits,
 )
@@ -68,10 +69,19 @@ def run_earnings_ablation(
             embargo_sessions=embargo_sessions,
             sessions_calendar=sub.sessions_calendar,
         )
+        wf_folds = generate_expanding_walk_forward_splits(
+            sub.entry_dates,
+            sub.exit_dates,
+            n_splits=n_splits,
+            embargo_sessions=0,
+            sessions_calendar=sub.sessions_calendar,
+            decision_dates=sub.decision_dates,
+        )
         iss_folds = generate_issuer_group_splits(sub.security_ids, n_splits=n_splits)
 
         tb_scores, tb_lbls, est = _fit_predict_folds(x_mat, y_excess, tb_folds, _make_ridge_pipeline)
         iss_scores, iss_lbls, _ = _fit_predict_folds(x_mat, y_excess, iss_folds, _make_ridge_pipeline)
+        wf_scores, wf_lbls, _ = _fit_predict_folds(x_mat, y_excess, wf_folds, _make_ridge_pipeline)
 
         tb_rep = evaluate_cv_predictions(
             decision_dates=sub.decision_dates,
@@ -97,6 +107,18 @@ def run_earnings_ablation(
             newey_west_lag=newey_west_lag,
             fold_labels=iss_lbls.tolist(),
         )
+        wf_rep = evaluate_cv_predictions(
+            decision_dates=sub.decision_dates,
+            cohort_ids=sub.cohorts,
+            issuer_ids=sub.security_ids,
+            predictions=wf_scores,
+            forward_returns=sub.forward_returns,
+            spy_returns=sub.spy_returns,
+            top_k=top_k,
+            min_stocks_per_date=min_stocks_per_date,
+            newey_west_lag=newey_west_lag,
+            fold_labels=wf_lbls.tolist(),
+        )
         return ModelCVOutcome(
             model_name=model_name,
             feature_names=feat_names,
@@ -108,6 +130,9 @@ def run_earnings_ablation(
             fold_unseen_issuer=iss_lbls,
             time_block_report=tb_rep,
             unseen_issuer_report=iss_rep,
+            oos_walk_forward_scores=wf_scores,
+            fold_walk_forward=wf_lbls,
+            walk_forward_report=wf_rep,
             fitted_estimator=est,
             feature_matrix=x_mat,
         )

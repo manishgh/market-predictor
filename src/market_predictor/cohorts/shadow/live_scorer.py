@@ -12,6 +12,9 @@ from typing import Any
 import pandas as pd
 
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
+from market_predictor.cohorts.shadow.bundle_estimator_scorer import (
+    load_verified_bundle_cross_sectional_estimators,
+)
 from market_predictor.cohorts.shadow.contracts import (
     DEFAULT_SHADOW_DIR,
     SHADOW_SNAPSHOT_SCHEMA,
@@ -22,6 +25,7 @@ from market_predictor.cohorts.shadow.contracts import (
 from market_predictor.cohorts.shadow.fillability_contracts import ProposedOrder
 from market_predictor.cohorts.shadow.fillability_guard import evaluate_fillability_guard
 from market_predictor.cohorts.shadow.live_cohort_scorers import (
+    build_live_cohort_feature_slice,
     score_catalyst_earnings_live,
     score_midcap_live,
     score_sp500_live,
@@ -36,7 +40,7 @@ from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapsh
 from market_predictor.cohorts.shadow.snapshot_writer import record_three_cohort_shadow_snapshot
 from market_predictor.core.calendar import latest_settled_xnys_session, resolve_xnys_session_clock
 from market_predictor.core.run_config import MidcapLiquidRunConfig, Sp500TwoSignalRunConfig
-from market_predictor.evidence.hashing import file_sha256
+from market_predictor.features.live_cohorts import LiveCrossSectionalSlice, LiveSecCorpus
 from market_predictor.modeling.bundles.contracts import DEFAULT_BUNDLE_DIR
 
 LIVE_SCORES_COLUMNS: tuple[str, ...] = (
@@ -92,8 +96,11 @@ def run_live_three_cohort_shadow(
     vix_parquet: Path | None = None,
     macro_override: LiveMacroState | None = None,
     news_articles: Sequence[NewsArticleRecord] = (),
+    sec_corpus: LiveSecCorpus | None = None,
+    feature_slice_override: LiveCrossSectionalSlice | None = None,
+    allow_screener_market_cap_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Score today's settled XNYS session across all 3 cohorts and seal an immutable SHA-256 shadow snapshot."""
+    """Score today's settled XNYS session across all 3 cohorts with verified bundle ``.joblib`` estimators."""
     mid_cfg = midcap_config or MidcapLiquidRunConfig()
     sp_cfg = sp500_config or Sp500TwoSignalRunConfig()
     resolved_bundle = bundle_dir if bundle_dir is not None else root / DEFAULT_BUNDLE_DIR
@@ -120,6 +127,9 @@ def run_live_three_cohort_shadow(
     else:
         effective_recorded_at = now_or_recorded if now_or_recorded < intended_entry_open_utc else clock.settlement_ready_utc.astimezone(UTC)
 
+    bundle_scorers = load_verified_bundle_cross_sectional_estimators(resolved_bundle)
+    bundle_manifest_sha = bundle_scorers.bundle_manifest_sha256
+
     inputs = load_live_snapshot_inputs(
         root,
         decision_date=dec_day,
@@ -139,15 +149,32 @@ def run_live_three_cohort_shadow(
         vix_parquet=vix_parquet,
         macro_override=macro_override,
         news_articles=news_articles,
+        sec_corpus=sec_corpus,
     )
     screener_by_tk = (
         {str(r["ticker"]).upper(): r for r in inputs.screener_df.to_dict(orient="records")}
         if not inputs.screener_df.empty
         else {}
     )
+    feature_slice = (
+        feature_slice_override
+        if feature_slice_override is not None
+        else build_live_cohort_feature_slice(
+            inputs,
+            mid_cfg=mid_cfg,
+            screener_by_tk=screener_by_tk,
+            allow_screener_market_cap_fallback=allow_screener_market_cap_fallback,
+        )
+    )
 
-    sp_all, sp_rows = score_sp500_live(inputs, sp_cfg, top_k or sp_cfg.top_k, screener_by_tk)
-    mid_all, mid_rows = score_midcap_live(inputs, mid_cfg, top_k or mid_cfg.top_k, screener_by_tk)
+    sp_all, sp_rows = score_sp500_live(
+        inputs, sp_cfg, top_k or sp_cfg.top_k, screener_by_tk,
+        sp500_estimator=bundle_scorers.sp500, feature_slice=feature_slice,
+    )
+    mid_all, mid_rows = score_midcap_live(
+        inputs, mid_cfg, top_k or mid_cfg.top_k, screener_by_tk,
+        midcap_estimator=bundle_scorers.midcap_liquid, feature_slice=feature_slice,
+    )
     earn_all, earn_rows = score_catalyst_earnings_live(inputs, top_k or 15, screener_by_tk)
 
     cohort_candidates = {"sp500": sp_rows, "midcap_liquid": mid_rows, "catalyst_earnings": earn_rows}
@@ -177,18 +204,25 @@ def run_live_three_cohort_shadow(
         "news_source": inputs.news_source,
         "news_audit": dict(inputs.news_audit or {}),
         "scorer_identity": {
-            "sp500": "live_two_signal_momentum_v1",
-            "midcap_liquid": "live_sector_neutral_vol_adj_heuristic_v1",
+            "sp500": f"three_cohort_v1:{bundle_scorers.sp500.model_name}",
+            "midcap_liquid": f"three_cohort_v1:{bundle_scorers.midcap_liquid.model_name}",
             "catalyst_earnings": "live_structured_big_double_beat_advisory_v1",
         },
-        "bundle_scorer_parity": False,
+        "bundle_estimator_sha256": {
+            "sp500": bundle_scorers.sp500.model_sha256,
+            "midcap_liquid": bundle_scorers.midcap_liquid.model_sha256,
+        },
+        "bundle_feature_contract_sha256": {
+            "sp500": bundle_scorers.sp500.feature_contract_sha256,
+            "midcap_liquid": bundle_scorers.midcap_liquid.feature_contract_sha256,
+        },
+        "bundle_scorer_parity": True,
         "retrospective_replay": bool(allow_retrospective_replay),
         "finra_dtc_covered_symbols": len(inputs.finra_dtc_by_symbol),
         "finra_dtc_veto_count": len(inputs.finra_dtc_veto_symbols),
         "active_exclusions_count": len(inputs.excluded_tickers),
         "exclusions_sha256": inputs.exclusions_sha256,
     }
-    bundle_manifest_sha = file_sha256(resolved_bundle / "manifest.json")
     recorded = record_three_cohort_shadow_snapshot(
         bundle_dir=resolved_bundle,
         output_dir=resolved_output,

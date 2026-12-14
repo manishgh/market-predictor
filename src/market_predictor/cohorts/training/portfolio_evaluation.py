@@ -90,38 +90,27 @@ def run_audited_portfolio_simulation(
     regime_park_dates: frozenset[str] = frozenset(),
     run_2x_cost_stress: bool = True,
     max_unresolved_audit_iterations: int = 50,
+    open_prices: FloatArray | None = None,
+    spy_open: FloatArray | None = None,
+    unadjusted_prices: FloatArray | None = None,
 ) -> PortfolioAuditOutcome:
     """Run ``simulate_with_concentration_sensitivity`` with fail-closed unresolved-exit auditing."""
     try:
         sens = simulate_with_concentration_sensitivity(
-            sessions=sessions,
-            spy_close=spy_close,
-            security_ids=security_ids,
-            close_prices=close_prices,
-            candidates=candidates,
-            config=config,
-            cost_model=cost_model,
-            settlements=settlements,
-            regime_park_dates=regime_park_dates,
-            run_2x_cost_stress=run_2x_cost_stress,
+            sessions=sessions, spy_close=spy_close, security_ids=security_ids, close_prices=close_prices,
+            candidates=candidates, config=config, cost_model=cost_model, settlements=settlements,
+            regime_park_dates=regime_park_dates, run_2x_cost_stress=run_2x_cost_stress,
+            open_prices=open_prices, spy_open=spy_open, unadjusted_prices=unadjusted_prices,
         )
         return PortfolioAuditOutcome(
-            label=label,
-            description=description,
-            config=config,
-            cost_model=cost_model,
-            sensitivity=sens,
-            portfolio_complete=True,
-            unresolved_exits=(),
-            diagnostic_ex_unresolved=None,
+            label=label, description=description, config=config, cost_model=cost_model,
+            sensitivity=sens, portfolio_complete=True, unresolved_exits=(), diagnostic_ex_unresolved=None,
         )
     except UnresolvedExitError as first_err:
         unresolved: list[dict[str, str]] = [
             {
-                "security_id": first_err.security_id,
-                "entry_date": first_err.entry_date,
-                "exit_date": first_err.exit_date,
-                "reason": first_err.reason,
+                "security_id": first_err.security_id, "entry_date": first_err.entry_date,
+                "exit_date": first_err.exit_date, "reason": first_err.reason,
             }
         ]
         excluded_unresolved: set[str] = {first_err.security_id}
@@ -129,17 +118,11 @@ def run_audited_portfolio_simulation(
         for _ in range(max_unresolved_audit_iterations):
             try:
                 diag_sens = simulate_with_concentration_sensitivity(
-                    sessions=sessions,
-                    spy_close=spy_close,
-                    security_ids=security_ids,
-                    close_prices=close_prices,
-                    candidates=candidates,
-                    config=config,
-                    cost_model=cost_model,
-                    settlements=settlements,
-                    excluded_security_ids=frozenset(excluded_unresolved),
-                    regime_park_dates=regime_park_dates,
-                    run_2x_cost_stress=run_2x_cost_stress,
+                    sessions=sessions, spy_close=spy_close, security_ids=security_ids, close_prices=close_prices,
+                    candidates=candidates, config=config, cost_model=cost_model, settlements=settlements,
+                    excluded_security_ids=frozenset(excluded_unresolved), regime_park_dates=regime_park_dates,
+                    run_2x_cost_stress=run_2x_cost_stress, open_prices=open_prices, spy_open=spy_open,
+                    unadjusted_prices=unadjusted_prices,
                 )
                 break
             except UnresolvedExitError as next_err:
@@ -148,20 +131,13 @@ def run_audited_portfolio_simulation(
                 excluded_unresolved.add(next_err.security_id)
                 unresolved.append(
                     {
-                        "security_id": next_err.security_id,
-                        "entry_date": next_err.entry_date,
-                        "exit_date": next_err.exit_date,
-                        "reason": next_err.reason,
+                        "security_id": next_err.security_id, "entry_date": next_err.entry_date,
+                        "exit_date": next_err.exit_date, "reason": next_err.reason,
                     }
                 )
         return PortfolioAuditOutcome(
-            label=label,
-            description=description,
-            config=config,
-            cost_model=cost_model,
-            sensitivity=None,
-            portfolio_complete=False,
-            unresolved_exits=tuple(unresolved),
+            label=label, description=description, config=config, cost_model=cost_model,
+            sensitivity=None, portfolio_complete=False, unresolved_exits=tuple(unresolved),
             diagnostic_ex_unresolved=diag_sens,
         )
 
@@ -246,12 +222,82 @@ def portfolio_audit_to_dict(outcome: PortfolioAuditOutcome) -> dict[str, Any]:
     }
 
 
+def _evaluate_single_funded_tier(
+    cohort: str,
+    portfolio_audit: PortfolioAuditOutcome | None,
+    *,
+    min_positive_year_share: float,
+    policy_key: str | None = None,
+) -> dict[str, Any]:
+    failures: list[str] = []
+    funded_complete = False
+    base_excess_pos = False
+    year_share_ok = False
+    ex_top_1_pos = False
+    observed_base_excess: float | None = None
+    observed_year_share: float | None = None
+    observed_ex_top_1_excess: float | None = None
+
+    if portfolio_audit is None:
+        key_note = f" ({policy_key})" if policy_key else ""
+        failures.append(f"Cohort '{cohort}' required funded portfolio evidence{key_note} is unavailable.")
+    elif not portfolio_audit.portfolio_complete or portfolio_audit.sensitivity is None:
+        failures.append(
+            f"Cohort '{cohort}' funded portfolio simulation ({portfolio_audit.label}) had "
+            f"{len(portfolio_audit.unresolved_exits)} unresolved delisted exit(s) lacking documentary settlement."
+        )
+    else:
+        funded_complete = True
+        sens = portfolio_audit.sensitivity
+        observed_base_excess = float(sens.base.excess_return_vs_spy)
+        observed_year_share = float(sens.base.positive_excess_year_share)
+        observed_ex_top_1_excess = float(sens.ex_top_1.excess_return_vs_spy)
+
+        base_excess_pos = observed_base_excess > 0.0
+        if not base_excess_pos:
+            failures.append(
+                f"Cohort '{cohort}' funded net excess return vs SPY ({portfolio_audit.label}) was "
+                f"{100.0 * observed_base_excess:.2f}%, which is not positive."
+            )
+        year_share_ok = observed_year_share >= min_positive_year_share
+        if not year_share_ok:
+            failures.append(
+                f"Cohort '{cohort}' funded net excess return vs SPY ({portfolio_audit.label}) was positive in "
+                f"{100.0 * observed_year_share:.1f}% of calendar years, below {100.0 * min_positive_year_share:.1f}%."
+            )
+        ex_top_1_pos = observed_ex_top_1_excess > 0.0
+        if not ex_top_1_pos:
+            failures.append(
+                f"Cohort '{cohort}' funded ex-top-1-winner excess return vs SPY ({portfolio_audit.label}) was "
+                f"{100.0 * observed_ex_top_1_excess:.2f}%, which is not positive."
+            )
+
+    passed = funded_complete and base_excess_pos and year_share_ok and ex_top_1_pos
+    return {
+        "policy_key": policy_key or (portfolio_audit.label if portfolio_audit is not None else None),
+        "passed": passed,
+        "portfolio_complete": funded_complete,
+        "base_excess_vs_spy": observed_base_excess,
+        "base_excess_positive": base_excess_pos,
+        "positive_excess_year_share": observed_year_share,
+        "required_positive_year_share": min_positive_year_share,
+        "positive_year_share_passed": year_share_ok,
+        "ex_top_1_excess_vs_spy": observed_ex_top_1_excess,
+        "ex_top_1_positive": ex_top_1_pos,
+        "failures": failures,
+    }
+
+
 def evaluate_cohort_acceptance_gates(
     *,
     cohort: str,
     time_block_slice: CohortEvaluationSlice,
     unseen_issuer_slice: CohortEvaluationSlice,
     portfolio_audit: PortfolioAuditOutcome | None,
+    walk_forward_slice: CohortEvaluationSlice | None = None,
+    stress_portfolio_audit: PortfolioAuditOutcome | None = None,
+    policy_key: str | None = None,
+    stress_policy_key: str | None = None,
     min_rank_lift_nw_t: float = DEFAULT_MIN_RANK_LIFT_NW_T,
     min_positive_year_share: float = DEFAULT_MIN_POSITIVE_YEAR_SHARE,
 ) -> dict[str, Any]:
@@ -266,77 +312,54 @@ def evaluate_cohort_acceptance_gates(
         min_rank_lift_nw_t=min_rank_lift_nw_t,
         min_positive_year_share=min_positive_year_share,
     )
-
-    funded_failures: list[str] = []
-    funded_complete = False
-    base_excess_pos = False
-    year_share_ok = False
-    ex_top_1_pos = False
-    observed_base_excess: float | None = None
-    observed_year_share: float | None = None
-    observed_ex_top_1_excess: float | None = None
-
-    if portfolio_audit is None:
-        funded_failures.append(f"Cohort '{cohort}' has no funded portfolio simulation result.")
-    elif not portfolio_audit.portfolio_complete or portfolio_audit.sensitivity is None:
-        funded_failures.append(
-            f"Cohort '{cohort}' funded portfolio simulation had {len(portfolio_audit.unresolved_exits)} "
-            "unresolved delisted exit(s) lacking documentary cash settlement."
+    wf_gate = (
+        check_cv_acceptance_gates(
+            walk_forward_slice,
+            min_rank_lift_nw_t=min_rank_lift_nw_t,
+            min_positive_year_share=min_positive_year_share,
         )
-    else:
-        funded_complete = True
-        sens = portfolio_audit.sensitivity
-        observed_base_excess = float(sens.base.excess_return_vs_spy)
-        observed_year_share = float(sens.base.positive_excess_year_share)
-        observed_ex_top_1_excess = float(sens.ex_top_1.excess_return_vs_spy)
+        if walk_forward_slice is not None
+        else None
+    )
 
-        base_excess_pos = observed_base_excess > 0.0
-        if not base_excess_pos:
-            funded_failures.append(
-                f"Cohort '{cohort}' funded net excess return vs SPY was {100.0 * observed_base_excess:.2f}%, "
-                "which is not positive."
-            )
+    funded_tier = _evaluate_single_funded_tier(
+        cohort,
+        portfolio_audit,
+        min_positive_year_share=min_positive_year_share,
+        policy_key=policy_key,
+    )
+    stress_tier = (
+        _evaluate_single_funded_tier(
+            cohort,
+            stress_portfolio_audit,
+            min_positive_year_share=min_positive_year_share,
+            policy_key=stress_policy_key,
+        )
+        if (stress_portfolio_audit is not None or stress_policy_key is not None)
+        else None
+    )
 
-        year_share_ok = observed_year_share >= min_positive_year_share
-        if not year_share_ok:
-            funded_failures.append(
-                f"Cohort '{cohort}' funded net excess return vs SPY was positive in "
-                f"{100.0 * observed_year_share:.1f}% of calendar years, below the required "
-                f"{100.0 * min_positive_year_share:.1f}% minimum."
-            )
-
-        ex_top_1_pos = observed_ex_top_1_excess > 0.0
-        if not ex_top_1_pos:
-            funded_failures.append(
-                f"Cohort '{cohort}' funded ex-top-1-winner excess return vs SPY was "
-                f"{100.0 * observed_ex_top_1_excess:.2f}%, which is not positive."
-            )
-
-    funded_passed = funded_complete and base_excess_pos and year_share_ok and ex_top_1_pos
+    funded_passed = bool(funded_tier["passed"]) and (True if stress_tier is None else bool(stress_tier["passed"]))
     overall_passed = bool(tb_gate["passed"]) and bool(iss_gate["passed"]) and funded_passed
 
-    all_failures = [*tb_gate["failures"], *iss_gate["failures"], *funded_failures]
-    return {
+    all_failures = [*tb_gate["failures"], *iss_gate["failures"], *funded_tier["failures"]]
+    if stress_tier is not None:
+        all_failures.extend(stress_tier["failures"])
+
+    out: dict[str, Any] = {
         "cohort": cohort,
         "passed": overall_passed,
         "actionable": False,
         "actionable_note": "Always false in research lane until prospective shadow tracking passes governance.",
         "time_block_cv": tb_gate,
         "unseen_issuer_cv": iss_gate,
-        "funded_portfolio": {
-            "passed": funded_passed,
-            "portfolio_complete": funded_complete,
-            "base_excess_vs_spy": observed_base_excess,
-            "base_excess_positive": base_excess_pos,
-            "positive_excess_year_share": observed_year_share,
-            "required_positive_year_share": min_positive_year_share,
-            "positive_year_share_passed": year_share_ok,
-            "ex_top_1_excess_vs_spy": observed_ex_top_1_excess,
-            "ex_top_1_positive": ex_top_1_pos,
-            "failures": funded_failures,
-        },
+        "expanding_walk_forward_cv": wf_gate,
+        "funded_portfolio": funded_tier,
         "failures": all_failures,
     }
+    if stress_tier is not None:
+        out["stress_25bps_funded_portfolio"] = stress_tier
+    return out
 
 
 __all__ = [

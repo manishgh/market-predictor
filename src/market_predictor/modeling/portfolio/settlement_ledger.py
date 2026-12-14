@@ -1,10 +1,11 @@
 """Documentary corporate-action settlement resolver for unresolved holding exits.
 
 Resolves missing terminal exit opens in continuous rebalance windows ONLY when a
-hash-bound documentary record (cash merger, redemption, or worthless removal)
-establishes exact cash consideration per share within ``(entry_date, exit_date]``.
-Unverified entries, stock-only mergers lacking verified cash valuation, and
-non-documentary fallbacks remain explicitly unresolved (``np.nan``).
+hash-bound documentary record (cash merger, cash-and-stock merger with verified
+acquirer pricing, redemption, or worthless removal) establishes exact per-share
+consideration within ``(entry_date, exit_date]``. Unverified entries, stock-only
+mergers lacking verified acquirer valuation, and non-documentary fallbacks remain
+explicitly unresolved (``np.nan``).
 """
 
 from __future__ import annotations
@@ -19,19 +20,25 @@ from typing import Any, Protocol, TypeVar
 import numpy as np
 
 ALLOWED_SETTLEMENT_ACTIONS: frozenset[str] = frozenset(
-    {"cash_merger", "redemption", "worthless_removal"}
+    {"cash_merger", "cash_and_stock_merger", "redemption", "worthless_removal"}
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 class _WindowsLike(Protocol):
-    decision_rows: np.ndarray[Any, Any]
-    entry_rows: np.ndarray[Any, Any]
-    exit_rows: np.ndarray[Any, Any]
-    tradable: np.ndarray[Any, Any]
-    stock_returns: np.ndarray[Any, Any]
-    missing_exit_fallbacks: int
+    @property
+    def decision_rows(self) -> np.ndarray[Any, Any]: ...
+    @property
+    def entry_rows(self) -> np.ndarray[Any, Any]: ...
+    @property
+    def exit_rows(self) -> np.ndarray[Any, Any]: ...
+    @property
+    def tradable(self) -> np.ndarray[Any, Any]: ...
+    @property
+    def stock_returns(self) -> np.ndarray[Any, Any]: ...
+    @property
+    def missing_exit_fallbacks(self) -> int: ...
 
 
 _W = TypeVar("_W", bound=_WindowsLike)
@@ -39,7 +46,7 @@ _W = TypeVar("_W", bound=_WindowsLike)
 
 @dataclass(frozen=True, slots=True)
 class DocumentarySettlement:
-    """One verified cash-out or worthless-removal settlement event."""
+    """One verified cash-out, cash-and-stock merger, or worthless-removal settlement event."""
 
     security_id: str
     ticker: str
@@ -49,6 +56,10 @@ class DocumentarySettlement:
     source_reference: str
     source_sha256: str
     payable_date: str | None = None
+    acquirer_security_id: str | None = None
+    acquirer_ticker: str | None = None
+    stock_per_share_ratio: float = 0.0
+    acquirer_unadjusted_price_usd: float | None = None
 
     def validate(self) -> None:
         if not self.security_id.strip():
@@ -66,14 +77,61 @@ class DocumentarySettlement:
             )
         if not np.isfinite(self.cash_per_share_usd) or self.cash_per_share_usd < 0.0:
             raise ValueError(f"cash_per_share_usd must be finite and >= 0: {self.cash_per_share_usd!r}")
-        if self.action_type == "worthless_removal" and self.cash_per_share_usd != 0.0:
-            raise ValueError("worthless_removal must have cash_per_share_usd == 0.0")
-        if self.action_type in {"cash_merger", "redemption"} and self.cash_per_share_usd <= 0.0:
-            raise ValueError(f"{self.action_type} requires cash_per_share_usd > 0.0")
+        if not np.isfinite(self.stock_per_share_ratio) or self.stock_per_share_ratio < 0.0:
+            raise ValueError(f"stock_per_share_ratio must be finite and >= 0: {self.stock_per_share_ratio!r}")
+        if self.action_type == "worthless_removal":
+            if self.cash_per_share_usd != 0.0 or self.stock_per_share_ratio != 0.0:
+                raise ValueError("worthless_removal must have zero cash and stock consideration")
+        elif self.action_type in {"cash_merger", "redemption"}:
+            if self.cash_per_share_usd <= 0.0:
+                raise ValueError(f"{self.action_type} requires cash_per_share_usd > 0.0")
+            if self.stock_per_share_ratio != 0.0 or self.acquirer_security_id is not None:
+                raise ValueError(f"{self.action_type} must not carry stock-leg consideration")
+        elif self.action_type == "cash_and_stock_merger":
+            if self.stock_per_share_ratio <= 0.0:
+                raise ValueError("cash_and_stock_merger requires stock_per_share_ratio > 0.0")
+            if not (self.acquirer_security_id and self.acquirer_security_id.strip()):
+                raise ValueError("cash_and_stock_merger requires non-empty acquirer_security_id")
+            if not (self.acquirer_ticker and self.acquirer_ticker.strip()):
+                raise ValueError("cash_and_stock_merger requires non-empty acquirer_ticker")
+            if self.acquirer_unadjusted_price_usd is not None and (
+                not np.isfinite(self.acquirer_unadjusted_price_usd)
+                or self.acquirer_unadjusted_price_usd <= 0.0
+            ):
+                raise ValueError("acquirer_unadjusted_price_usd must be finite and > 0.0 when provided")
         if not self.source_reference.strip():
             raise ValueError("source_reference must be non-empty")
         if not _SHA256_RE.match(self.source_sha256.lower()):
             raise ValueError(f"invalid 64-hex source_sha256: {self.source_sha256!r}")
+
+    def resolve_per_share_value_usd(
+        self,
+        *,
+        observed_acquirer_unadjusted_price_usd: float | None = None,
+        stock_liquidation_cost_rate: float = 0.0,
+    ) -> tuple[float, float, float] | None:
+        """Return ``(net_per_share_usd, stock_gross_per_share_usd, stock_sell_cost_per_share_usd)``."""
+        if self.action_type == "worthless_removal":
+            return 0.0, 0.0, 0.0
+        if self.action_type in {"cash_merger", "redemption"}:
+            return float(self.cash_per_share_usd), 0.0, 0.0
+        if self.action_type == "cash_and_stock_merger":
+            acq_px = (
+                float(observed_acquirer_unadjusted_price_usd)
+                if (
+                    observed_acquirer_unadjusted_price_usd is not None
+                    and np.isfinite(observed_acquirer_unadjusted_price_usd)
+                    and observed_acquirer_unadjusted_price_usd > 0.0
+                )
+                else self.acquirer_unadjusted_price_usd
+            )
+            if acq_px is None or not np.isfinite(acq_px) or acq_px <= 0.0:
+                return None
+            stock_gross = float(self.stock_per_share_ratio * acq_px)
+            stock_cost = float(stock_gross * max(0.0, stock_liquidation_cost_rate))
+            net_val = float(self.cash_per_share_usd + stock_gross - stock_cost)
+            return net_val, stock_gross, stock_cost
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +187,18 @@ def load_verified_settlement_ledger(path: Path) -> tuple[DocumentarySettlement, 
             source_reference=str(item["source_reference"]),
             source_sha256=str(item["source_sha256"]).lower(),
             payable_date=str(item["payable_date"]) if item.get("payable_date") is not None else None,
+            acquirer_security_id=(
+                str(item["acquirer_security_id"]) if item.get("acquirer_security_id") is not None else None
+            ),
+            acquirer_ticker=str(item["acquirer_ticker"]) if item.get("acquirer_ticker") is not None else None,
+            stock_per_share_ratio=(
+                float(item["stock_per_share_ratio"]) if item.get("stock_per_share_ratio") is not None else 0.0
+            ),
+            acquirer_unadjusted_price_usd=(
+                float(item["acquirer_unadjusted_price_usd"])
+                if item.get("acquirer_unadjusted_price_usd") is not None
+                else None
+            ),
         )
         rec.validate()
         key = (rec.security_id, rec.effective_date)
@@ -147,7 +217,7 @@ def apply_documentary_settlements_to_windows(
     entry_unadjusted_opens: np.ndarray[Any, Any],
     settlements: Sequence[DocumentarySettlement],
 ) -> tuple[_W, SettlementAuditSummary]:
-    """Resolve ONLY missing (``NaN``) tradable exit cells backed by verified cash settlements."""
+    """Resolve ONLY missing (``NaN``) tradable exit cells backed by verified settlements."""
     k_len, n_sec = windows.stock_returns.shape
     if len(security_ids) != n_sec:
         raise ValueError(f"security_ids length {len(security_ids)} != windows columns {n_sec}")
@@ -155,6 +225,9 @@ def apply_documentary_settlements_to_windows(
         raise ValueError(
             f"entry_unadjusted_opens shape {entry_unadjusted_opens.shape} != {(len(sessions), n_sec)}"
         )
+
+    session_to_row = {str(s): idx for idx, s in enumerate(sessions)}
+    sid_to_col = {str(s): idx for idx, s in enumerate(security_ids)}
 
     by_sid: dict[str, list[DocumentarySettlement]] = {}
     rejected = 0
@@ -191,7 +264,19 @@ def apply_documentary_settlements_to_windows(
             raw_entry = float(entry_unadjusted_opens[e_row, int(col_idx)])
             if not np.isfinite(raw_entry) or raw_entry <= 0.0:
                 continue
-            ret = float(rec.cash_per_share_usd / raw_entry - 1.0)
+            obs_acq_px: float | None = None
+            if rec.acquirer_security_id is not None:
+                acq_col = sid_to_col.get(rec.acquirer_security_id)
+                eff_row = session_to_row.get(rec.effective_date)
+                if acq_col is not None and eff_row is not None:
+                    cand_px = float(entry_unadjusted_opens[eff_row, acq_col])
+                    if np.isfinite(cand_px) and cand_px > 0.0:
+                        obs_acq_px = cand_px
+            resolved_val = rec.resolve_per_share_value_usd(observed_acquirer_unadjusted_price_usd=obs_acq_px)
+            if resolved_val is None:
+                continue
+            net_per_share, _, _ = resolved_val
+            ret = float(net_per_share / raw_entry - 1.0)
             updated_returns[k_idx, int(col_idx)] = ret
             resolved_details.append(
                 SettlementResolutionRecord(
@@ -204,7 +289,7 @@ def apply_documentary_settlements_to_windows(
                     action_type=rec.action_type,
                     effective_date=rec.effective_date,
                     entry_unadjusted_open_usd=raw_entry,
-                    cash_per_share_usd=rec.cash_per_share_usd,
+                    cash_per_share_usd=net_per_share,
                     settlement_return=ret,
                     source_reference=rec.source_reference,
                     source_sha256=rec.source_sha256,

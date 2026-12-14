@@ -5,14 +5,18 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+import numpy.typing as npt
 
 from market_predictor.modeling.purged_cv.contracts import (
     FloatArray,
     IntArray,
     NeweyWestSummary,
 )
+
+BoolArray = npt.NDArray[np.bool_]
 
 
 def newey_west(series: Sequence[float] | FloatArray, lag: int) -> dict[str, float | int | None]:
@@ -105,6 +109,11 @@ def _finite_mean(values: FloatArray) -> float | None:
 class _DailySeriesBundle:
     dates: tuple[str, ...]
     scored_rows: int
+    selected_top_picks: int
+    unresolved_top_picks_count: int
+    unresolved_top_baskets_count: int
+    unresolved_top_picks: tuple[dict[str, Any], ...]
+    basket_complete: BoolArray
     rank_ic: FloatArray
     top_basket: FloatArray
     peers: FloatArray
@@ -130,18 +139,15 @@ def _compute_daily_series(
     top_fraction: float,
     min_stocks_per_date: int,
 ) -> _DailySeriesBundle:
-    """Compute chronologically ordered daily cross-sectional series for a row subset."""
+    """Compute chronologically ordered daily cross-sectional series, freezing top-K picks BEFORE joining outcomes."""
     by_date: dict[str, list[int]] = {}
     for raw_idx in subset_indices:
         idx = int(raw_idx)
-        if (
-            np.isfinite(predictions[idx])
-            and np.isfinite(forward_returns[idx])
-            and np.isfinite(spy_returns[idx])
-        ):
+        if np.isfinite(predictions[idx]):
             by_date.setdefault(decision_dates[idx], []).append(idx)
 
     scored_dates_list: list[str] = []
+    basket_complete_list: list[bool] = []
     rank_ic_list: list[float] = []
     top_basket_list: list[float] = []
     peers_list: list[float] = []
@@ -153,30 +159,62 @@ def _compute_daily_series(
     top_minus_eq24_list: list[float] = []
     ic_minus_eq24_list: list[float] = []
     scored_rows = 0
+    selected_top_picks = 0
+    unresolved_top_picks_count = 0
+    unresolved_top_baskets_count = 0
+    unresolved_top_picks_list: list[dict[str, Any]] = []
 
     for decision_date in sorted(by_date.keys()):
-        day_indices = np.asarray(by_date[decision_date], dtype=np.int64)
-        if day_indices.size < min_stocks_per_date:
+        cand_indices = np.asarray(by_date[decision_date], dtype=np.int64)
+        if cand_indices.size < min_stocks_per_date:
             continue
 
-        scored_dates_list.append(decision_date)
-        scored_rows += int(day_indices.size)
-
-        day_preds = predictions[day_indices]
-        day_fwd = forward_returns[day_indices]
-
-        ic_val = _spearman_1d(day_preds, day_fwd)
+        # 1. Freeze top-K picks strictly from pre-outcome predictions (never backfill rank K+1).
         top_idx = _select_top_indices(
-            day_indices,
+            cand_indices,
             predictions,
             issuer_ids,
             top_k=top_k,
             top_fraction=top_fraction,
         )
-        top_ret = float(forward_returns[top_idx].mean())
-        peers_ret = float(day_fwd.mean())
+        selected_top_picks += int(top_idx.size)
+
+        top_outcome_valid = np.isfinite(forward_returns[top_idx]) & np.isfinite(spy_returns[top_idx])
+        day_has_unresolved_top = not bool(np.all(top_outcome_valid))
+        if day_has_unresolved_top:
+            unresolved_top_baskets_count += 1
+            for rank_pos, raw_i in enumerate(top_idx, start=1):
+                i_int = int(raw_i)
+                if not (np.isfinite(forward_returns[i_int]) and np.isfinite(spy_returns[i_int])):
+                    unresolved_top_picks_count += 1
+                    unresolved_top_picks_list.append(
+                        {
+                            "decision_date": decision_date,
+                            "rank": rank_pos,
+                            "issuer_id": issuer_ids[i_int],
+                            "prediction": float(predictions[i_int]),
+                        }
+                    )
+
+        # 2. Join matured outcomes onto frozen top-K picks and eligible peer pool.
+        obs_mask = np.isfinite(forward_returns[cand_indices]) & np.isfinite(spy_returns[cand_indices])
+        obs_indices = cand_indices[obs_mask]
+        resolved_top_idx = top_idx[top_outcome_valid]
+        if obs_indices.size < min_stocks_per_date or resolved_top_idx.size == 0:
+            continue
+
+        scored_dates_list.append(decision_date)
+        basket_complete_list.append(not day_has_unresolved_top)
+        scored_rows += int(obs_indices.size)
+
+        obs_preds = predictions[obs_indices]
+        obs_fwd = forward_returns[obs_indices]
+
+        ic_val = _spearman_1d(obs_preds, obs_fwd)
+        top_ret = float(forward_returns[resolved_top_idx].mean())
+        peers_ret = float(obs_fwd.mean())
         lift = top_ret - peers_ret
-        spy_ret = float(spy_returns[top_idx].mean())
+        spy_ret = float(spy_returns[resolved_top_idx].mean())
         excess_spy = top_ret - spy_ret
 
         rank_ic_list.append(ic_val)
@@ -187,30 +225,40 @@ def _compute_daily_series(
         excess_vs_spy_list.append(excess_spy)
 
         if equal_rank_24_scores is not None:
-            eq24_vals = equal_rank_24_scores[day_indices]
-            finite_eq24_mask = np.isfinite(eq24_vals)
-            eq24_indices = day_indices[finite_eq24_mask]
-            if eq24_indices.size >= min_stocks_per_date:
+            eq24_cand = cand_indices[np.isfinite(equal_rank_24_scores[cand_indices])]
+            if eq24_cand.size >= min_stocks_per_date:
                 eq24_top_idx = _select_top_indices(
-                    eq24_indices,
+                    eq24_cand,
                     equal_rank_24_scores,
                     issuer_ids,
                     top_k=top_k,
                     top_fraction=top_fraction,
                 )
-                eq24_top_ret = float(forward_returns[eq24_top_idx].mean())
-                eq24_ic_val = _spearman_1d(
-                    equal_rank_24_scores[eq24_indices],
-                    forward_returns[eq24_indices],
-                )
-                eq24_top_list.append(eq24_top_ret)
-                eq24_ic_list.append(eq24_ic_val)
-                top_minus_eq24_list.append(top_ret - eq24_top_ret)
-                ic_minus_eq24_list.append(
-                    ic_val - eq24_ic_val
-                    if np.isfinite(ic_val) and np.isfinite(eq24_ic_val)
-                    else float("nan")
-                )
+                eq24_top_resolved = eq24_top_idx[
+                    np.isfinite(forward_returns[eq24_top_idx]) & np.isfinite(spy_returns[eq24_top_idx])
+                ]
+                eq24_obs = eq24_cand[
+                    np.isfinite(forward_returns[eq24_cand]) & np.isfinite(spy_returns[eq24_cand])
+                ]
+                if eq24_top_resolved.size > 0 and eq24_obs.size >= min_stocks_per_date:
+                    eq24_top_ret = float(forward_returns[eq24_top_resolved].mean())
+                    eq24_ic_val = _spearman_1d(
+                        equal_rank_24_scores[eq24_obs],
+                        forward_returns[eq24_obs],
+                    )
+                    eq24_top_list.append(eq24_top_ret)
+                    eq24_ic_list.append(eq24_ic_val)
+                    top_minus_eq24_list.append(top_ret - eq24_top_ret)
+                    ic_minus_eq24_list.append(
+                        ic_val - eq24_ic_val
+                        if np.isfinite(ic_val) and np.isfinite(eq24_ic_val)
+                        else float("nan")
+                    )
+                else:
+                    eq24_top_list.append(float("nan"))
+                    eq24_ic_list.append(float("nan"))
+                    top_minus_eq24_list.append(float("nan"))
+                    ic_minus_eq24_list.append(float("nan"))
             else:
                 eq24_top_list.append(float("nan"))
                 eq24_ic_list.append(float("nan"))
@@ -221,6 +269,11 @@ def _compute_daily_series(
     return _DailySeriesBundle(
         dates=tuple(scored_dates_list),
         scored_rows=scored_rows,
+        selected_top_picks=selected_top_picks,
+        unresolved_top_picks_count=unresolved_top_picks_count,
+        unresolved_top_baskets_count=unresolved_top_baskets_count,
+        unresolved_top_picks=tuple(unresolved_top_picks_list),
+        basket_complete=np.asarray(basket_complete_list, dtype=np.bool_),
         rank_ic=np.asarray(rank_ic_list, dtype=np.float64),
         top_basket=np.asarray(top_basket_list, dtype=np.float64),
         peers=np.asarray(peers_list, dtype=np.float64),

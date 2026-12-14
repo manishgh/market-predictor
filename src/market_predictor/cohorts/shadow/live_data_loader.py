@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Final, cast
@@ -31,6 +31,7 @@ from market_predictor.cohorts.shadow.live_risk_guards_loader import (
 from market_predictor.core.calendar import get_xnys_calendar, resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.features.live_cohorts import LiveSecCorpus, load_local_causal_sec_corpus
 from market_predictor.universe.exclusions import SecurityExclusionRegistry
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
@@ -68,6 +69,8 @@ class LiveSnapshotInputs:
     bars_audit: dict[str, Any]
     news_source: str = "injected_or_empty"
     news_audit: dict[str, Any] | None = None
+    bars_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    sec_corpus: LiveSecCorpus | None = None
 
 
 def _find_latest_finviz_parquet(root: Path, decision_date: date) -> Path | None:
@@ -329,6 +332,7 @@ def load_live_snapshot_inputs(
     vix_parquet: Path | None = None,
     macro_override: LiveMacroState | None = None,
     news_articles: Sequence[NewsArticleRecord] = (),
+    sec_corpus: LiveSecCorpus | None = None,
 ) -> LiveSnapshotInputs:
     """Load all causal live data sources needed to score all 3 cohorts on ``decision_date``."""
     clock = resolve_xnys_session_clock(decision_date)
@@ -363,6 +367,11 @@ def load_live_snapshot_inputs(
         decision_date=decision_date, news_articles=news_articles,
         fetch_live_news=fetch_live_news, news_fetcher=news_fetcher, req_syms=req_syms,
     )
+    resolved_corpus = sec_corpus
+    if resolved_corpus is None and not resolved_bars.empty:
+        sym_col = "symbol" if "symbol" in resolved_bars.columns else ("ticker" if "ticker" in resolved_bars.columns else None)
+        bar_syms = set(resolved_bars[sym_col].astype(str).tolist()) if sym_col is not None else set()
+        resolved_corpus = load_local_causal_sec_corpus(root, decision_date, symbols=set(req_syms) | bar_syms)
 
     return LiveSnapshotInputs(
         decision_date, intended_entry, prior_session, session_after_entry,
@@ -371,6 +380,7 @@ def load_live_snapshot_inputs(
         compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date),
         summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=clock.session_close_utc.astimezone(UTC)),
         bars_source, bars_audit, news_source, news_audit,
+        resolved_bars, resolved_corpus,
     )
 
 

@@ -87,11 +87,18 @@ def _validate_inputs(
     close_prices: FloatArray,
     candidates: Sequence[ScheduledPosition],
     settlements: Sequence[DocumentarySettlement],
+    *,
+    open_prices: FloatArray | None = None,
+    spy_open: FloatArray | None = None,
+    unadjusted_prices: FloatArray | None = None,
 ) -> tuple[
     tuple[str, ...],
     FloatArray,
+    FloatArray,
     dict[str, int],
     FloatArray,
+    FloatArray,
+    FloatArray | None,
     dict[str, list[ScheduledPosition]],
     dict[str, list[DocumentarySettlement]],
 ]:
@@ -117,6 +124,17 @@ def _validate_inputs(
     if not np.all(np.isfinite(spy_arr)) or not np.all(spy_arr > 0.0):
         raise ValueError("spy_close must contain strictly finite positive prices")
 
+    if spy_open is not None:
+        spy_exec_arr = np.asarray(spy_open, dtype=np.float64)
+        if spy_exec_arr.ndim != 1 or spy_exec_arr.shape != (len(session_tuple),):
+            raise ValueError(
+                f"spy_open must be 1D of shape {(len(session_tuple),)}, got {spy_exec_arr.shape}"
+            )
+        if not np.all(np.isfinite(spy_exec_arr)) or not np.all(spy_exec_arr > 0.0):
+            raise ValueError("spy_open must contain strictly finite positive prices")
+    else:
+        spy_exec_arr = spy_arr
+
     sec_to_col: dict[str, int] = {}
     for col_idx, sid in enumerate(security_ids):
         if not sid.strip():
@@ -131,6 +149,23 @@ def _validate_inputs(
         raise ValueError(
             f"close_prices shape {close_arr.shape} != expected {expected_shape}"
         )
+
+    if open_prices is not None:
+        exec_arr = np.asarray(open_prices, dtype=np.float64)
+        if exec_arr.ndim != 2 or exec_arr.shape != expected_shape:
+            raise ValueError(
+                f"open_prices shape {exec_arr.shape} != expected {expected_shape}"
+            )
+    else:
+        exec_arr = close_arr
+
+    unadj_arr: FloatArray | None = None
+    if unadjusted_prices is not None:
+        unadj_arr = np.asarray(unadjusted_prices, dtype=np.float64)
+        if unadj_arr.ndim != 2 or unadj_arr.shape != expected_shape:
+            raise ValueError(
+                f"unadjusted_prices shape {unadj_arr.shape} != expected {expected_shape}"
+            )
 
     session_set = set(session_tuple)
     candidates_by_entry: dict[str, list[ScheduledPosition]] = {}
@@ -164,8 +199,11 @@ def _validate_inputs(
     return (
         session_tuple,
         spy_arr,
+        spy_exec_arr,
         sec_to_col,
         close_arr,
+        exec_arr,
+        unadj_arr,
         candidates_by_entry,
         settlements_by_sid,
     )
@@ -183,6 +221,7 @@ def _build_simulation_result(
     config: SleeveConfig,
     cost_model: CostModel,
     excluded_security_ids: frozenset[str],
+    spy_entry_px: float | None = None,
 ) -> PortfolioSimulationResult:
     """Finalize unrealized P&L attribution, SPY benchmark comparison, and summary metrics."""
     issuer_pnl_usd: dict[str, float] = dict(state.realized_pnl_by_sid)
@@ -213,13 +252,14 @@ def _build_simulation_result(
     elif n_sessions <= 1:
         annualized_return = total_return
     else:
-        years = float(n_sessions - 1) / SESSIONS_PER_YEAR
+        years = float(n_sessions) / SESSIONS_PER_YEAR if spy_entry_px is not None else float(n_sessions - 1) / SESSIONS_PER_YEAR
         annualized_return = float((final_nav / config.initial_capital_usd) ** (1.0 / years) - 1.0)
 
+    spy_base_px = float(spy_entry_px) if (spy_entry_px is not None and spy_entry_px > 0.0) else float(spy_arr[0])
     daily_close_max_drawdown = _compute_max_drawdown(daily_nav_usd)
-    spy_buy_hold_nav_usd = config.initial_capital_usd * (spy_arr / float(spy_arr[0]))
-    spy_buy_hold_gross_return = float(spy_arr[-1] / spy_arr[0] - 1.0)
-    spy_buy_hold_net_return = float((spy_arr[-1] / spy_arr[0]) / (1.0 + spy_rate) - 1.0)
+    spy_buy_hold_nav_usd = config.initial_capital_usd * (spy_arr / spy_base_px)
+    spy_buy_hold_gross_return = float(spy_arr[-1] / spy_base_px - 1.0)
+    spy_buy_hold_net_return = float((spy_arr[-1] / spy_base_px) / (1.0 + spy_rate) - 1.0)
     spy_buy_hold_max_drawdown = _compute_max_drawdown(spy_buy_hold_nav_usd)
     excess_return_vs_spy = float(total_return - spy_buy_hold_gross_return)
 

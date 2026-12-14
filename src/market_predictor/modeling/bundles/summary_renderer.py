@@ -30,8 +30,9 @@ def render_plain_english_summary(report: Mapping[str, Any]) -> str:
             "from a previous portfolio high to a subsequent low, measured at every trading day's market close."
         ),
         (
-            "- **Return labels:** Cross-sectional and earnings out-of-sample split scores use **research labels** "
-            "built from provider split- and dividend-adjusted daily prices."
+            "- **Return labels:** Cross-sectional out-of-sample split scores use **executable next-open** "
+            "(`open[r+1] -> open[r+1+21]`) research labels built from provider split- and dividend-adjusted "
+            "daily prices, and overnight earnings episodes use 10-session labels."
         ),
         (
             "- **Governance status:** Every saved model bundle is marked `research_only = true` and "
@@ -61,7 +62,7 @@ def render_plain_english_summary(report: Mapping[str, Any]) -> str:
         lines.extend(
             [
                 (
-                    "- **Primary cross-sectional sample (21-session non-overlapping close-to-close windows):** "
+                    "- **Primary cross-sectional sample (21-session non-overlapping executable next-open windows):** "
                     f"`{cs_audit.get('sampled_decision_dates_count', 0)}` decision dates from "
                     f"`{cs_audit.get('first_sampled_decision_date', 'n/a')}` to "
                     f"`{cs_audit.get('last_sampled_decision_date', 'n/a')}`."
@@ -137,15 +138,31 @@ def render_plain_english_summary(report: Mapping[str, Any]) -> str:
         )
         tb_g = g.get("time_block_cv", {}).get("gates", {})
         iss_g = g.get("unseen_issuer_cv", {}).get("gates", {})
+        wf_block = g.get("expanding_walk_forward_cv")
+        wf_g = wf_block.get("gates", {}) if isinstance(wf_block, Mapping) else {}
         fp_g = g.get("funded_portfolio", {})
+        stress_g = g.get("stress_25bps_funded_portfolio")
+        wf_clause = (
+            f"Expanding Walk-Forward CV rank-lift Newey-West t = {_fmt_num(wf_g.get('rank_lift_nw_t', {}).get('observed'))} "
+            f"(positive years = {_fmt_pct(wf_g.get('positive_year_share', {}).get('observed'))}); "
+            if wf_g
+            else ""
+        )
+        stress_clause = (
+            f"; conservative 25 bps/side stress net excess vs SPY = {_fmt_pct(stress_g.get('base_excess_vs_spy'))} "
+            f"(ex-top-1-winner excess = {_fmt_pct(stress_g.get('ex_top_1_excess_vs_spy'))})"
+            if isinstance(stress_g, Mapping)
+            else ""
+        )
         lines.append(
             f"- **{cohort_name}:** {status_txt}. "
             f"Purged Time-Block CV rank-lift Newey-West t = {_fmt_num(tb_g.get('rank_lift_nw_t', {}).get('observed'))} "
             f"(positive years = {_fmt_pct(tb_g.get('positive_year_share', {}).get('observed'))}); "
             f"Unseen-Issuer CV rank-lift Newey-West t = {_fmt_num(iss_g.get('rank_lift_nw_t', {}).get('observed'))} "
             f"(positive years = {_fmt_pct(iss_g.get('positive_year_share', {}).get('observed'))}); "
+            f"{wf_clause}"
             f"Funded portfolio net excess vs SPY = {_fmt_pct(fp_g.get('base_excess_vs_spy'))}, "
-            f"ex-top-1-winner excess vs SPY = {_fmt_pct(fp_g.get('ex_top_1_excess_vs_spy'))}."
+            f"ex-top-1-winner excess vs SPY = {_fmt_pct(fp_g.get('ex_top_1_excess_vs_spy'))}{stress_clause}."
         )
 
     lines.extend(["", "## Funded Portfolio Behavior and Outcomes", ""])

@@ -13,7 +13,9 @@ from market_predictor.cohorts.training.contracts import (
     COMMAND_NAME,
     EARNINGS_HORIZON_SESSIONS,
     PRIMARY_HORIZON_SESSIONS,
+    PRIMARY_MIDCAP_PORTFOLIO_KEY,
     SECONDARY_HORIZON_SESSIONS,
+    STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
     TRIAL_LOG_REL_PATH,
     BoolArray,
     CrossSectionalDataset,
@@ -35,6 +37,35 @@ from market_predictor.modeling.bundles import (
 from market_predictor.modeling.estimators import MODEL_RANDOM_STATE
 
 
+def _serialize_midcap_bundle_portfolio(
+    portfolios: Mapping[str, PortfolioAuditOutcome],
+    *,
+    primary_key: str,
+    stress_key: str | None,
+) -> dict[str, Any]:
+    if primary_key not in portfolios:
+        return {
+            "policy_key": primary_key,
+            "available": False,
+            "portfolio_complete": False,
+            "reason": "required_policy_evidence_unavailable",
+        }
+    summary = dict(portfolio_audit_to_dict(portfolios[primary_key]))
+    summary["policy_key"] = primary_key
+    if stress_key is not None:
+        summary["stress_25bps_cost_tier"] = (
+            portfolio_audit_to_dict(portfolios[stress_key])
+            if stress_key in portfolios
+            else {
+                "policy_key": stress_key,
+                "available": False,
+                "portfolio_complete": False,
+                "reason": "required_stress_policy_evidence_unavailable",
+            }
+        )
+    return summary
+
+
 def build_three_cohort_bundle_payloads(
     *,
     cs_21_dataset: CrossSectionalDataset,
@@ -48,7 +79,8 @@ def build_three_cohort_bundle_payloads(
     acceptance_gates: Mapping[str, dict[str, Any]],
     decision_start: date,
     development_end: date,
-    midcap_portfolio_key: str = "core_70_spy_30_midcap_buffered_vix_shield",
+    midcap_portfolio_key: str = PRIMARY_MIDCAP_PORTFOLIO_KEY,
+    midcap_stress_portfolio_key: str | None = STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
 ) -> dict[str, CohortBundlePayload]:
     """Assemble verified ``CohortBundlePayload`` objects for all three research cohorts."""
     sp500_rows = np.flatnonzero(sp500_mask)
@@ -103,6 +135,11 @@ def build_three_cohort_bundle_payloads(
             cv_summary={
                 "time_block_cv": best_sp500.time_block_report.get_slice("sp500").to_dict(),
                 "unseen_issuer_cv": best_sp500.unseen_issuer_report.get_slice("sp500").to_dict(),
+                "expanding_walk_forward_cv": (
+                    None
+                    if best_sp500.walk_forward_report is None
+                    else best_sp500.walk_forward_report.get_slice("sp500").to_dict()
+                ),
             },
             portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_sp500_buffered_vix_shield"]),
         ),
@@ -139,13 +176,27 @@ def build_three_cohort_bundle_payloads(
             cv_summary={
                 "time_block_cv": best_midcap.time_block_report.get_slice("midcap_liquid").to_dict(),
                 "unseen_issuer_cv": best_midcap.unseen_issuer_report.get_slice("midcap_liquid").to_dict(),
+                "expanding_walk_forward_cv": (
+                    None
+                    if best_midcap.walk_forward_report is None
+                    else best_midcap.walk_forward_report.get_slice("midcap_liquid").to_dict()
+                ),
                 "midcap_5b_time_block_cv": (
                     None
                     if best_midcap.midcap_5b_time_block_slice is None
                     else best_midcap.midcap_5b_time_block_slice.to_dict()
                 ),
+                "midcap_5b_expanding_walk_forward_cv": (
+                    None
+                    if best_midcap.midcap_5b_walk_forward_slice is None
+                    else best_midcap.midcap_5b_walk_forward_slice.to_dict()
+                ),
             },
-            portfolio_summary=portfolio_audit_to_dict(portfolios[midcap_portfolio_key]),
+            portfolio_summary=_serialize_midcap_bundle_portfolio(
+                portfolios,
+                primary_key=midcap_portfolio_key,
+                stress_key=midcap_stress_portfolio_key,
+            ),
         ),
         "catalyst_earnings": CohortBundlePayload(
             cohort="catalyst_earnings",
@@ -180,6 +231,11 @@ def build_three_cohort_bundle_payloads(
             cv_summary={
                 "time_block_cv": best_earnings.time_block_report.to_dict(),
                 "unseen_issuer_cv": best_earnings.unseen_issuer_report.to_dict(),
+                "expanding_walk_forward_cv": (
+                    None
+                    if best_earnings.walk_forward_report is None
+                    else best_earnings.walk_forward_report.to_dict()
+                ),
             },
             portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_earnings_sleeve"]),
         ),
@@ -218,7 +274,10 @@ def write_training_report_and_trial_log(
         "code": git_info,
         "research_only": True,
         "actionable": False,
-        "label_kind": "research label (provider split- and dividend-adjusted daily prices)",
+        "label_kind": (
+            "executable next-open (open[r+1] -> open[r+1+h]) research labels for cross-sectional cohorts "
+            "and 10-session overnight earnings labels (provider split- and dividend-adjusted daily prices)"
+        ),
         "window": {
             "decision_start": decision_start.isoformat(),
             "development_end": development_end.isoformat(),
@@ -237,11 +296,15 @@ def write_training_report_and_trial_log(
                 "feature_contract_sha256": out.feature_contract_sha256,
                 "time_block_cv": out.time_block_report.to_dict(),
                 "unseen_issuer_cv": out.unseen_issuer_report.to_dict(),
+                "expanding_walk_forward_cv": None if out.walk_forward_report is None else out.walk_forward_report.to_dict(),
                 "midcap_5b_time_block_cv": (
                     None if out.midcap_5b_time_block_slice is None else out.midcap_5b_time_block_slice.to_dict()
                 ),
                 "midcap_5b_unseen_issuer_cv": (
                     None if out.midcap_5b_unseen_issuer_slice is None else out.midcap_5b_unseen_issuer_slice.to_dict()
+                ),
+                "midcap_5b_expanding_walk_forward_cv": (
+                    None if out.midcap_5b_walk_forward_slice is None else out.midcap_5b_walk_forward_slice.to_dict()
                 ),
             }
             for name, out in cs_21_outcomes.items()
@@ -251,6 +314,7 @@ def write_training_report_and_trial_log(
                 "feature_contract_sha256": out.feature_contract_sha256,
                 "time_block_cv": out.time_block_report.to_dict(),
                 "unseen_issuer_cv": out.unseen_issuer_report.to_dict(),
+                "expanding_walk_forward_cv": None if out.walk_forward_report is None else out.walk_forward_report.to_dict(),
             }
             for name, out in cs_10_outcomes.items()
         },
@@ -259,6 +323,7 @@ def write_training_report_and_trial_log(
                 "feature_contract_sha256": out.feature_contract_sha256,
                 "time_block_cv": out.time_block_report.to_dict(),
                 "unseen_issuer_cv": out.unseen_issuer_report.to_dict(),
+                "expanding_walk_forward_cv": None if out.walk_forward_report is None else out.walk_forward_report.to_dict(),
             }
             for name, out in earn_outcomes.items()
         },

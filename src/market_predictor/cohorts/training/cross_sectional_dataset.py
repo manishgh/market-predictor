@@ -159,7 +159,9 @@ def build_cross_sectional_dataset_from_panel(
         min_realized_vol_20d=min_realized_vol_20d,
     )
 
+    open_f64 = panel.open.astype(np.float64)
     close_f64 = panel.close.astype(np.float64)
+    spy_open_f64 = panel.spy_open.astype(np.float64)
     spy_f64 = panel.spy_close.astype(np.float64)
     (
         ranked_base,
@@ -228,15 +230,17 @@ def build_cross_sectional_dataset_from_panel(
 
     for s_i, r_raw in enumerate(sample_rows):
         r = int(r_raw)
-        exit_r = r + horizon_sessions
+        entry_r = r + 1
+        exit_r = entry_r + horizon_sessions
         d_iso = session_isos[r]
+        e_iso = session_isos[entry_r]
         x_iso = session_isos[exit_r]
         d_day = session_dates[r]
         cutoff_utc = sample_cutoffs[s_i]
-        spy_r0 = float(spy_f64[r])
-        spy_r1 = float(spy_f64[exit_r])
-        spy_ok = math.isfinite(spy_r0) and spy_r0 > 0.0 and math.isfinite(spy_r1) and spy_r1 > 0.0
-        spy_ret = (spy_r1 / spy_r0 - 1.0) if spy_ok else math.nan
+        spy_o0 = float(spy_open_f64[entry_r])
+        spy_o1 = float(spy_open_f64[exit_r])
+        spy_ok = math.isfinite(spy_o0) and spy_o0 > 0.0 and math.isfinite(spy_o1) and spy_o1 > 0.0
+        spy_ret = (spy_o1 / spy_o0 - 1.0) if spy_ok else math.nan
 
         for col_i, sid in enumerate(panel.security_ids):
             if not bool(panel.eligible[r, col_i]):
@@ -273,14 +277,28 @@ def build_cross_sectional_dataset_from_panel(
             if is_biotech:
                 biotech_flagged_count += 1
 
-            c0 = float(close_f64[r, col_i])
-            c1 = float(close_f64[exit_r, col_i])
-            fwd_ret = (c1 / c0 - 1.0) if (math.isfinite(c0) and c0 > 0.0 and math.isfinite(c1) and c1 > 0.0) else math.nan
+            o0 = float(open_f64[entry_r, col_i])
+            o1 = float(open_f64[exit_r, col_i])
+            fwd_ret = (o1 / o0 - 1.0) if (math.isfinite(o0) and o0 > 0.0 and math.isfinite(o1) and o1 > 0.0) else math.nan
+            c_ent = float(close_f64[entry_r, col_i])
+            u_ent = float(unadjusted_close[entry_r, col_i])
+            unadj_entry_open = (
+                o0 * (u_ent / c_ent)
+                if (
+                    math.isfinite(o0)
+                    and o0 > 0.0
+                    and math.isfinite(c_ent)
+                    and c_ent > 0.0
+                    and math.isfinite(u_ent)
+                    and u_ent > 0.0
+                )
+                else math.nan
+            )
             mcap = float(market_cap_samp[s_i, col_i])
             lmc_val = math.log(mcap) if (math.isfinite(mcap) and mcap > 0.0) else math.nan
 
             dec_dates_out.append(d_iso)
-            ent_dates_out.append(d_iso)
+            ent_dates_out.append(e_iso)
             ext_dates_out.append(x_iso)
             sids_out.append(sid)
             tickers_out.append(ticker)
@@ -310,7 +328,7 @@ def build_cross_sectional_dataset_from_panel(
             ivol60_out.append(float(idio_vol_60d_mat[r, col_i]))
             fwd_out.append(fwd_ret)
             spy_out.append(spy_ret)
-            unadj_out.append(float(unadjusted_close[r, col_i]))
+            unadj_out.append(unadj_entry_open)
 
     dataset = CrossSectionalDataset(
         horizon_sessions=horizon_sessions,
@@ -344,11 +362,14 @@ def build_cross_sectional_dataset_from_panel(
 
     audit = {
         "horizon_sessions": horizon_sessions,
+        "label_interval_basis": "next_open_to_open (open[r+1] -> open[r+1+horizon])",
         "decision_start": decision_start.isoformat(),
         "development_end": panel.development_end.isoformat(),
         "sampled_decision_dates_count": int(sample_rows.size),
         "first_sampled_decision_date": session_isos[int(sample_rows[0])],
         "last_sampled_decision_date": session_isos[int(sample_rows[-1])],
+        "first_entry_date": session_isos[int(sample_rows[0]) + 1],
+        "last_exit_date": session_isos[int(sample_rows[-1]) + 1 + horizon_sessions],
         "adv_basis": adv_basis,
         "min_realized_vol_20d": min_realized_vol_20d,
         "excluded_pinned_low_vol": excluded_pinned_low_vol,

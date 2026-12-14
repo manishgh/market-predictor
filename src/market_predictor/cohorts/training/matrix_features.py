@@ -144,12 +144,12 @@ def _sample_non_overlapping_rows(
     decision_start: date,
     horizon_sessions: int,
 ) -> IntArray:
-    """Return strictly non-overlapping session indices ``r`` with ``r + horizon < len(sessions)``."""
+    """Return strictly non-overlapping decision indices ``r`` whose next-open exit ``r + 1 + horizon < len(sessions)``."""
     n_sess = len(sessions)
     first = int(np.searchsorted(sessions, np.datetime64(decision_start, "D"), side="left"))
     rows: list[int] = []
     cursor = first
-    while cursor + horizon_sessions < n_sess:
+    while cursor + 1 + horizon_sessions < n_sess:
         rows.append(cursor)
         cursor += horizon_sessions
     return np.asarray(rows, dtype=np.int64)

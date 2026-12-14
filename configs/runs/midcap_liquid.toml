@@ -1,6 +1,6 @@
 schema_version = "market_predictor.run_config.v1"
 run_type = "midcap_liquid"
-description = "Liquid US operating mid-caps outside S&P 500: factor-neutral Stage-2 SEC Ridge with hysteresis buffering and 2-of-3 macro stress shield."
+description = "100% Mid-Cap Standalone ($2B floor, ex-S&P 500): factor-neutral Stage-2 SEC Ridge with hysteresis buffering, 2-of-3 macro stress -> SPY shield, and fail-closed FINRA DTC <= 10d guard."
 
 cohort = "midcap_liquid"
 model_name = "stage2_bn_sec_ridge"
@@ -9,12 +9,13 @@ min_adv_20d_usd = 15000000.0
 min_close_price_usd = 5.0
 min_realized_vol_20d = 0.006
 exclude_binary_biotech = true
-top_k = 20
+top_k = 15
 hold_rank_buffer = 50
-core_spy_weight = 0.70
-sleeve_weight = 0.30
+core_spy_weight = 0.0
+sleeve_weight = 1.0
 enable_vix_panic_shield = true
 macro_stress_shield_mode = "macro_2of3"
 defensive_asset = "SPY"
 max_finra_days_to_cover = 10.0
-cost_bps_per_side = 25.0
+cost_bps_per_side = 5.0
+stress_cost_bps_per_side = 25.0

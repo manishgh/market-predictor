@@ -50,6 +50,10 @@ from market_predictor.features.panel import (
     check_development_end,
 )
 from market_predictor.process_memory import release_unused_process_memory
+from market_predictor.universe.operating_stocks import (
+    DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK,
+    apply_dated_roster_cik_overrides,
+)
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
 
@@ -83,13 +87,14 @@ def load_wider_universe_data(
         "wider_cik_sectors_sha256": file_sha256(sectors_path),
     }
 
-    selected_ciks = tuple(sorted(json.loads(selected_path.read_text(encoding="utf-8"))["selected_ciks"]))
+    raw_selected_ciks = tuple(sorted(json.loads(selected_path.read_text(encoding="utf-8"))["selected_ciks"]))
+    raw_roster_df = cast(Any, pq).read_table(roster_path, use_threads=False).to_pandas()
+    roster_df, selected_ciks, roster_override_audit = apply_dated_roster_cik_overrides(
+        raw_roster_df,
+        raw_selected_ciks,
+    )
     security_ids = tuple(f"cik:{c}" for c in selected_ciks)
     col_of_cik = {c: idx for idx, c in enumerate(selected_ciks)}
-
-    roster_df = cast(Any, pq).read_table(roster_path, use_threads=False).to_pandas()
-    roster_df["valid_from"] = pd.to_datetime(roster_df["valid_from"]).dt.date
-    roster_df["valid_to"] = pd.to_datetime(roster_df["valid_to"]).dt.date
 
     sessions, spy_open, spy_close, qqq_open, qqq_close, warm_stitch, _ = _load_sessions_and_benchmarks(
         panel_dir, sp500_bf_dir, development_end
@@ -232,6 +237,8 @@ def load_wider_universe_data(
     release_unused_process_memory()
 
     cik_sectors = json.loads(sectors_path.read_text(encoding="utf-8"))
+    for ov_cik, ov in DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK.items():
+        cik_sectors.setdefault(ov_cik, ov.sector)
     sec_per_col = [str(cik_sectors.get(c, UNKNOWN_SECTOR)) for c in selected_ciks]
     sector_names = tuple(sorted(set(sec_per_col)))
     sec_codes_1d = pd.Index(sector_names).get_indexer(sec_per_col).astype(np.int16)
@@ -265,6 +272,7 @@ def load_wider_universe_data(
             "eligible_cells_pre_20190709": int(
                 eligible[: int(np.searchsorted(sessions, np.datetime64(NEWS_DECISION_START, "D")))].sum()
             ),
+            "roster_identity_overrides": roster_override_audit,
         },
         input_sha256=hashes,
     )

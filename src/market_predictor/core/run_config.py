@@ -118,15 +118,16 @@ class MidcapLiquidRunConfig(BaseRunConfig):
     min_close_price_usd: float = Field(default=5.0, gt=0.0)
     min_realized_vol_20d: float = Field(default=0.006, ge=0.0)
     exclude_binary_biotech: bool = True
-    top_k: int = Field(default=20, ge=1, le=100)
+    top_k: int = Field(default=15, ge=1, le=100)
     hold_rank_buffer: int = Field(default=50, ge=0, le=500)
-    core_spy_weight: float = Field(default=0.70, ge=0.0, le=1.0)
-    sleeve_weight: float = Field(default=0.30, ge=0.0, le=1.0)
+    core_spy_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    sleeve_weight: float = Field(default=1.0, ge=0.0, le=1.0)
     enable_vix_panic_shield: bool = True
     macro_stress_shield_mode: MacroStressShieldMode = "macro_2of3"
     defensive_asset: DefensiveAsset = "SPY"
     max_finra_days_to_cover: float | None = 10.0
-    cost_bps_per_side: float = Field(default=25.0, ge=0.0, le=200.0)
+    cost_bps_per_side: float = Field(default=5.0, ge=0.0, le=200.0)
+    stress_cost_bps_per_side: float = Field(default=25.0, ge=0.0, le=200.0)
 
     @field_validator("max_finra_days_to_cover", mode="before")
     @classmethod

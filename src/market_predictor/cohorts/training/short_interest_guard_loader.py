@@ -1,4 +1,4 @@
-"""Strictly causal FINRA short-interest days-to-cover (DTC) veto loader for mid-cap portfolios."""
+"""Strictly causal FINRA short-interest days-to-cover (DTC) guard loader for mid-cap portfolios."""
 
 from __future__ import annotations
 
@@ -23,19 +23,28 @@ CONSOLIDATED_SI_GLOB: Final[str] = "midcap_consolidated_si_*.parquet"
 DEFAULT_CONSOLIDATED_SI_REL_PATH: Final[Path] = CONSOLIDATED_SI_DIR / "midcap_consolidated_si_2019_2026.parquet"
 COLLECTOR_SI_GLOB: Final[str] = "short_interest/*/equity_short_interest.parquet"
 FALLBACK_SI_GLOB: Final[str] = "short_interest_*.parquet"
+DEFAULT_MAX_FINRA_SI_STALENESS_DAYS: Final[int] = 60
 UNAVAILABLE_REASON_MISSING: Final[str] = "free_feeds_finra_si_missing"
 UNAVAILABLE_REASON_CORRUPT: Final[str] = "free_feeds_finra_si_corrupt_or_invalid"
 UNAVAILABLE_REASON_NO_COVERAGE: Final[str] = "free_feeds_finra_si_no_coverage"
 
 
-def _unavailable_audit(*, max_days_to_cover: float, reason: str = UNAVAILABLE_REASON_MISSING) -> dict[str, Any]:
+def _unavailable_audit(
+    *,
+    max_days_to_cover: float,
+    max_staleness_days: int | None = DEFAULT_MAX_FINRA_SI_STALENESS_DAYS,
+    reason: str = UNAVAILABLE_REASON_MISSING,
+) -> dict[str, Any]:
     return {
         "available": False,
         "reason": reason,
         "max_days_to_cover": float(max_days_to_cover),
+        "max_staleness_days": None if max_staleness_days is None else int(max_staleness_days),
         "input_sha256": {},
         "row_count": 0,
+        "allowed_pair_count": 0,
         "veto_pair_count": 0,
+        "stale_dropped_count": 0,
         "covered_decision_date_count": 0,
         "source_paths": [],
     }
@@ -114,30 +123,55 @@ def _hash_key_for_path(path: Path, used_keys: set[str]) -> str:
     return key
 
 
-def load_causal_midcap_dtc_veto_keys(
+def _parse_date_opt(raw: object) -> date | None:
+    if isinstance(raw, pd.Timestamp):
+        return None if pd.isna(raw) else date(int(raw.year), int(raw.month), int(raw.day))
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
+    if len(text) < 10:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def load_causal_midcap_dtc_guard_sets(
     root: Path,
     *,
     decision_dates: Sequence[date],
     max_days_to_cover: float = 10.0,
+    max_staleness_days: int | None = DEFAULT_MAX_FINRA_SI_STALENESS_DAYS,
     short_interest_parquet: Path | None = None,
-) -> tuple[frozenset[tuple[str, str]], dict[str, Any]]:
-    """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA high-DTC veto keys.
+) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]], dict[str, Any]]:
+    """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA allowed (``<= threshold``) and veto sets.
 
-    Alignment strictly enforces ``dissemination_date <= decision_date`` via
-    ``build_causal_finra_short_interest_features`` (never ``settlement_date``). Fails closed with
-    ``available=False`` when source parquets are missing (``free_feeds_finra_si_missing``), when
-    any candidate parquet is unreadable/corrupt/schema-invalid (``free_feeds_finra_si_corrupt_or_invalid``),
-    or when zero requested decision dates have finite DTC coverage (``free_feeds_finra_si_no_coverage``).
+    Enforces identical freshness (``0 <= (decision_date - dissemination_date).days <= max_staleness_days``)
+    and fail-closed missingness semantics between historical training and live shadow scoring:
+    a symbol is in ``allowed_keys`` iff it has a fresh, finite causal ``0 <= days_to_cover <= max_days_to_cover``.
     """
     if isinstance(max_days_to_cover, bool) or not isinstance(max_days_to_cover, (int, float)):
         raise ValueError(f"max_days_to_cover must be a positive finite float, got {max_days_to_cover!r}")
     threshold = float(max_days_to_cover)
     if not math.isfinite(threshold) or threshold <= 0.0:
         raise ValueError(f"max_days_to_cover must be finite and > 0.0, got {max_days_to_cover!r}")
+    if max_staleness_days is not None and (
+        isinstance(max_staleness_days, bool) or not isinstance(max_staleness_days, int) or max_staleness_days < 1
+    ):
+        raise ValueError(f"max_staleness_days must be None or a positive int, got {max_staleness_days!r}")
 
     candidate_paths = _resolve_candidate_paths(root, short_interest_parquet)
     if not candidate_paths:
-        return frozenset(), _unavailable_audit(max_days_to_cover=threshold, reason=UNAVAILABLE_REASON_MISSING)
+        return (
+            frozenset(),
+            frozenset(),
+            _unavailable_audit(
+                max_days_to_cover=threshold,
+                max_staleness_days=max_staleness_days,
+                reason=UNAVAILABLE_REASON_MISSING,
+            ),
+        )
 
     loaded_frames: list[pd.DataFrame] = []
     loaded_paths: list[Path] = []
@@ -146,15 +180,25 @@ def load_causal_midcap_dtc_veto_keys(
     for path in candidate_paths:
         frame = _read_and_normalize_si_frame(path)
         if frame is None:
-            return frozenset(), _unavailable_audit(max_days_to_cover=threshold, reason=UNAVAILABLE_REASON_CORRUPT)
+            return (
+                frozenset(),
+                frozenset(),
+                _unavailable_audit(
+                    max_days_to_cover=threshold,
+                    max_staleness_days=max_staleness_days,
+                    reason=UNAVAILABLE_REASON_CORRUPT,
+                ),
+            )
         loaded_frames.append(frame)
         loaded_paths.append(path)
         input_hashes[_hash_key_for_path(path, used_hash_keys)] = file_sha256(path)
 
     combined_df = loaded_frames[0] if len(loaded_frames) == 1 else pd.concat(loaded_frames, ignore_index=True)
     ordered_dates = sorted(dict.fromkeys(decision_dates))
+    allowed_pairs: set[tuple[str, str]] = set()
     veto_pairs: set[tuple[str, str]] = set()
     covered_dates: set[str] = set()
+    stale_dropped = 0
 
     if ordered_dates:
         try:
@@ -163,48 +207,101 @@ def load_causal_midcap_dtc_veto_keys(
                 decision_dates=ordered_dates,
             )
         except DataReadinessError:
-            return frozenset(), _unavailable_audit(max_days_to_cover=threshold, reason=UNAVAILABLE_REASON_CORRUPT)
-
-        if not features_df.empty:
-            dtc_numeric = pd.to_numeric(features_df["days_to_cover"], errors="coerce")
-            dtc_arr = dtc_numeric.to_numpy(dtype=np.float64, copy=False)
-            finite_mask = np.isfinite(dtc_arr)
-            if bool(finite_mask.any()):
-                finite_df = features_df.loc[finite_mask]
-                covered_dates = {
-                    item.isoformat() if isinstance(item, date) else str(item)[:10]
-                    for item in finite_df["decision_date"].tolist()
-                }
-                veto_mask = finite_mask & (dtc_arr > threshold)
-                if bool(veto_mask.any()):
-                    veto_df = features_df.loc[veto_mask]
-                    for raw_dec, raw_sym in zip(
-                        veto_df["decision_date"].tolist(),
-                        veto_df["symbol"].tolist(),
-                        strict=True,
-                    ):
-                        sym = str(raw_sym).strip().upper()
-                        if sym:
-                            dec_iso = raw_dec.isoformat() if isinstance(raw_dec, date) else str(raw_dec)[:10]
-                            veto_pairs.add((dec_iso, sym))
-
-        if not covered_dates:
-            return frozenset(), _unavailable_audit(
-                max_days_to_cover=threshold,
-                reason=UNAVAILABLE_REASON_NO_COVERAGE,
+            return (
+                frozenset(),
+                frozenset(),
+                _unavailable_audit(
+                    max_days_to_cover=threshold,
+                    max_staleness_days=max_staleness_days,
+                    reason=UNAVAILABLE_REASON_CORRUPT,
+                ),
             )
 
+        if not features_df.empty:
+            dtc_arr = pd.to_numeric(features_df["days_to_cover"], errors="coerce").to_numpy(
+                dtype=np.float64, copy=False
+            )
+            finite_mask = np.isfinite(dtc_arr) & (dtc_arr >= 0.0)
+            if bool(finite_mask.any()):
+                sub_df = features_df.loc[finite_mask]
+                sub_dtc = dtc_arr[finite_mask]
+                dissem_col = (
+                    sub_df["short_interest_dissemination_date"].tolist()
+                    if "short_interest_dissemination_date" in sub_df.columns
+                    else [None] * len(sub_df)
+                )
+                for raw_dec, raw_sym, raw_dissem, dtc_val in zip(
+                    sub_df["decision_date"].tolist(),
+                    sub_df["symbol"].tolist(),
+                    dissem_col,
+                    sub_dtc.tolist(),
+                    strict=True,
+                ):
+                    sym = str(raw_sym).strip().upper()
+                    dec_day = _parse_date_opt(raw_dec)
+                    if not sym or dec_day is None:
+                        continue
+                    dissem_day = _parse_date_opt(raw_dissem)
+                    if (
+                        max_staleness_days is not None
+                        and dissem_day is not None
+                        and (dec_day - dissem_day).days > max_staleness_days
+                    ):
+                        stale_dropped += 1
+                        continue
+                    dec_iso = dec_day.isoformat()
+                    covered_dates.add(dec_iso)
+                    if float(dtc_val) > threshold:
+                        veto_pairs.add((dec_iso, sym))
+                    else:
+                        allowed_pairs.add((dec_iso, sym))
+
+        if not covered_dates:
+            return (
+                frozenset(),
+                frozenset(),
+                _unavailable_audit(
+                    max_days_to_cover=threshold,
+                    max_staleness_days=max_staleness_days,
+                    reason=UNAVAILABLE_REASON_NO_COVERAGE,
+                ),
+            )
+
+    allowed_keys = frozenset(allowed_pairs)
     veto_keys = frozenset(veto_pairs)
-    return veto_keys, {
+    return allowed_keys, veto_keys, {
         "available": True,
         "reason": None,
         "max_days_to_cover": threshold,
+        "max_staleness_days": max_staleness_days,
+        "missing_dtc_policy": "fail_closed_withhold_entry",
         "input_sha256": input_hashes,
         "row_count": int(len(combined_df)),
+        "allowed_pair_count": len(allowed_keys),
         "veto_pair_count": len(veto_keys),
+        "stale_dropped_count": stale_dropped,
         "covered_decision_date_count": len(covered_dates),
         "source_paths": [p.as_posix() for p in loaded_paths],
     }
+
+
+def load_causal_midcap_dtc_veto_keys(
+    root: Path,
+    *,
+    decision_dates: Sequence[date],
+    max_days_to_cover: float = 10.0,
+    max_staleness_days: int | None = None,
+    short_interest_parquet: Path | None = None,
+) -> tuple[frozenset[tuple[str, str]], dict[str, Any]]:
+    """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA high-DTC veto keys."""
+    _, veto_keys, audit = load_causal_midcap_dtc_guard_sets(
+        root,
+        decision_dates=decision_dates,
+        max_days_to_cover=max_days_to_cover,
+        max_staleness_days=max_staleness_days,
+        short_interest_parquet=short_interest_parquet,
+    )
+    return veto_keys, audit
 
 
 __all__ = [
@@ -212,10 +309,12 @@ __all__ = [
     "CONSOLIDATED_SI_DIR",
     "CONSOLIDATED_SI_GLOB",
     "DEFAULT_CONSOLIDATED_SI_REL_PATH",
+    "DEFAULT_MAX_FINRA_SI_STALENESS_DAYS",
     "FALLBACK_SI_GLOB",
     "FREE_FEEDS_FINRA_SHORT_DIR",
     "UNAVAILABLE_REASON_CORRUPT",
     "UNAVAILABLE_REASON_MISSING",
     "UNAVAILABLE_REASON_NO_COVERAGE",
+    "load_causal_midcap_dtc_guard_sets",
     "load_causal_midcap_dtc_veto_keys",
 ]
