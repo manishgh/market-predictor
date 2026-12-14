@@ -90,7 +90,11 @@ def test_sec_documentary_settlements_ledger_verifies_archived_8k_sha256() -> Non
     by_ticker = {r.ticker: r for r in records}
     assert {"CTB", "PLAN", "ONEM", "IAA", "CERN", "NLSN", "ABMD"}.issubset(by_ticker.keys())
     for rec in records:
-        archived_doc = REPO_ROOT / rec.source_reference
+        if rec.source_reference.startswith(("http://", "https://")):
+            continue
+        from market_predictor.evidence.paths import resolve_relocatable_path
+
+        archived_doc = resolve_relocatable_path(REPO_ROOT, rec.source_reference)
         if archived_doc.is_file():
             from market_predictor.evidence.hashing import file_sha256
 

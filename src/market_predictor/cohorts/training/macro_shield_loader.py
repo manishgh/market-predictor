@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 
 from market_predictor.cohorts.training.contracts import CBOE_VOL_INDICES_PATH
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.macro_regime import (
     MacroStressConfig,
     build_causal_macro_regime_features,
@@ -45,14 +46,16 @@ def _has_valid_etf_columns(df: pd.DataFrame) -> bool:
     return "close" in df.columns and any(col in df.columns for col in _ETF_DATE_COLUMNS)
 
 
-def resolve_vix_parquet_path(root: Path, vix_parquet: Path | None = None) -> Path:
+def resolve_vix_parquet_path(
+    root: Path, vix_parquet: Path | None = None, *, data_root: Path | None = None
+) -> Path:
     """Resolve CBOE VIX/VIX3M parquet, preferring fresh free-feed output over legacy archive."""
     if vix_parquet is not None:
-        return vix_parquet if vix_parquet.is_absolute() else root / vix_parquet
-    fresh = root / FREE_FEEDS_MACRO_CBOE_PATH
+        return vix_parquet if vix_parquet.is_absolute() else resolve_relocatable_path(root, vix_parquet, data_root=data_root)
+    fresh = resolve_relocatable_path(root, FREE_FEEDS_MACRO_CBOE_PATH, data_root=data_root)
     if fresh.is_file():
         return fresh
-    return root / CBOE_VOL_INDICES_PATH
+    return resolve_relocatable_path(root, CBOE_VOL_INDICES_PATH, data_root=data_root)
 
 
 def _normalize_vix_frame(raw_df: pd.DataFrame | None) -> pd.DataFrame | None:
@@ -173,6 +176,7 @@ def load_macro_2of3_stress_dates(
     *,
     vix_parquet: Path | None = None,
     config: MacroStressConfig = MacroStressConfig(),
+    data_root: Path | None = None,
 ) -> tuple[frozenset[str], dict[str, Any]]:
     """Load strictly causal 2-of-3 macro stress dates from retained free-feed ETF, FRED, and VIX files.
 
@@ -180,8 +184,8 @@ def load_macro_2of3_stress_dates(
     with ``available=False`` when the free-feed ETF directory is absent (``free_feeds_etfs_missing``)
     or missing any of the 4 required ETFs ``HYG, IEF, RSP, SPY`` (``free_feeds_etfs_incomplete``).
     """
-    etfs_dir = root / FREE_FEEDS_MACRO_ETFS_DIR
-    fred_dir = root / FREE_FEEDS_MACRO_FRED_DIR
+    etfs_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_ETFS_DIR, data_root=data_root)
+    fred_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_FRED_DIR, data_root=data_root)
     if not etfs_dir.is_dir():
         return frozenset(), _unavailable_metadata(
             reason="free_feeds_etfs_missing",
@@ -220,7 +224,7 @@ def load_macro_2of3_stress_dates(
         name for name, frame in (("BAMLH0A0HYM2", fred_hy_oas), ("T10Y2Y", fred_t10y2y)) if frame is not None
     ]
 
-    resolved_vix = resolve_vix_parquet_path(root, vix_parquet)
+    resolved_vix = resolve_vix_parquet_path(root, vix_parquet, data_root=data_root)
     vix_df = _normalize_vix_frame(_read_parquet_frame(resolved_vix))
     if vix_df is not None:
         input_hashes["cboe_vol_indices_sha256"] = file_sha256(resolved_vix)

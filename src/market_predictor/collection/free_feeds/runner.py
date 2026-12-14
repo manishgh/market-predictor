@@ -34,6 +34,7 @@ from market_predictor.collection.free_feeds.opra_snapshot_collector import (
 from market_predictor.core.calendar import latest_settled_xnys_session
 from market_predictor.core.run_config import FreeDataCollectorsRunConfig
 from market_predictor.core.runtime_memory import guard as default_memory_guard
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.heavy_jobs import heavy_job_lease
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.alpaca_opra_snapshots import AlpacaOpraSnapshotSource
@@ -105,6 +106,11 @@ def run_free_data_collectors(
     resolved_opra_tickers = (
         tuple(opra_tickers) if opra_tickers is not None else config.macro_etf_tickers
     )
+    eff_output_root = (
+        config.output_root
+        if config.output_root.is_absolute()
+        else resolve_relocatable_path(Path(".").resolve(), config.output_root)
+    )
 
     lease_ctx = (
         heavy_job_lease("collect-free-data-feeds", config_path=config_path)
@@ -120,7 +126,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "fred_macro",
                     lambda: collect_fred_macro_series(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         series_ids=config.fred_series,
                         start_date=config.macro_history_start,
                         end_date=resolved_session,
@@ -137,7 +143,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "macro_etfs",
                     lambda: collect_macro_etf_bars(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         tickers=config.macro_etf_tickers,
                         start_date=config.macro_history_start,
                         end_date=resolved_session,
@@ -154,7 +160,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "cboe_vix",
                     lambda: collect_cboe_vix(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         start_date=config.macro_history_start,
                         end_date=resolved_session,
                         source=cboe_vix_source,
@@ -170,7 +176,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "finra_short_volume",
                     lambda: collect_finra_daily_short_volume(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         source=finra_source,
                     ),
@@ -185,7 +191,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "finra_short_interest",
                     lambda: collect_finra_short_interest(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         source=finra_source,
                     ),
@@ -200,7 +206,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "finviz_screener",
                     lambda: collect_finviz_screener_snapshot(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         view=config.finviz_screener_view,
                         source=finviz_source,
@@ -216,7 +222,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "ibkr_short_borrow",
                     lambda: collect_ibkr_short_borrow(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         source=ibkr_borrow_source,
                     ),
@@ -231,7 +237,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "ibkr_wsh_events",
                     lambda: collect_ibkr_wsh_events(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         source=ibkr_wsh_source,
                     ),
@@ -246,7 +252,7 @@ def run_free_data_collectors(
                 _run_isolated(
                     "alpaca_opra_snapshots",
                     lambda: collect_alpaca_opra_snapshots(
-                        output_root=config.output_root,
+                        output_root=eff_output_root,
                         session_date=resolved_session,
                         tickers=resolved_opra_tickers,
                         max_tickers=config.opra_max_tickers,
@@ -261,12 +267,12 @@ def run_free_data_collectors(
     summary = FreeFeedsRunSummary(
         session_date=resolved_session,
         config_sha256=config.config_sha256(),
-        output_root=config.output_root,
+        output_root=eff_output_root,
         started_at_utc=started_at,
         completed_at_utc=completed_at,
         results=tuple(results),
     )
-    run_manifest_path = config.output_root / "_runs" / f"{resolved_session.isoformat()}_summary.json"
+    run_manifest_path = eff_output_root / "_runs" / f"{resolved_session.isoformat()}_summary.json"
     write_manifest_atomic(run_manifest_path, summary.to_dict())
     return summary
 

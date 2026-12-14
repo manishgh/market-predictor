@@ -6,6 +6,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -42,6 +43,7 @@ from market_predictor.cohorts.training.panel_sector_enrichment import (
     _extract_issuer_company_facts_features,
     _prepare_verified_panel_and_liquidity,
 )
+from market_predictor.features.macro_regime import RATE_TRANSMISSION_FEATURE_NAMES
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.universe.operating_stocks import (
     DEFAULT_MIN_ADV_USD,
@@ -75,6 +77,7 @@ def build_cross_sectional_dataset_from_panel(
     sec_queried_sids: frozenset[str] | None = None,
     unadjusted_volume: FloatArray | None = None,
     precomputed_panel_cache: dict[str, Any] | None = None,
+    fred_dir: Path | None = None,
 ) -> tuple[CrossSectionalDataset, dict[str, Any]]:
     """Build strictly causal ``sp500`` and ``midcap_liquid`` rows, masks, and audit counts."""
     n_sess, n_sec = len(panel.sessions), len(panel.security_ids)
@@ -114,25 +117,13 @@ def build_cross_sectional_dataset_from_panel(
     )
 
     (
-        causal_shares_samp,
-        sue_samp,
-        rev_acc_samp,
-        gm_delta_samp,
-        is_us_common_samp,
-        class_reason_samp,
-        quality_slow_mat,
+        causal_shares_samp, sue_samp, rev_acc_samp, gm_delta_samp,
+        is_us_common_samp, class_reason_samp, quality_slow_mat, rate_samp,
     ) = _extract_issuer_company_facts_features(
-        panel,
-        verified_panel,
-        sample_rows=sample_rows,
-        session_dates=session_dates,
-        unadjusted_close=unadjusted_close,
-        cik_per_col=cik_per_col,
-        sic_per_col=sic_per_col,
-        name_per_col=name_per_col,
-        sec_filings_by_sid=sec_filings_by_sid,
-        company_facts_loader=company_facts_loader,
-        precomputed_panel_cache=precomputed_panel_cache,
+        panel, verified_panel, sample_rows=sample_rows, session_dates=session_dates,
+        unadjusted_close=unadjusted_close, cik_per_col=cik_per_col, sic_per_col=sic_per_col,
+        name_per_col=name_per_col, sec_filings_by_sid=sec_filings_by_sid,
+        company_facts_loader=company_facts_loader, precomputed_panel_cache=precomputed_panel_cache, fred_dir=fred_dir,
     )
 
     (
@@ -213,6 +204,7 @@ def build_cross_sectional_dataset_from_panel(
     m5b_out: list[bool] = []
     base_rows_out: list[list[float]] = []
     sec_rows_out: list[list[float]] = []
+    rate_rows_out: list[list[float]] = []
     lmc_out: list[float] = []
     eq24_out: list[float] = []
     stage1_bn_out: list[float] = []
@@ -321,6 +313,8 @@ def build_cross_sectional_dataset_from_panel(
                     float(sec_8k_202_rx_samp[s_i, col_i]),
                 ]
             )
+            if rate_samp is not None:
+                rate_rows_out.append([float(rate_samp[s_i, col_i, k]) for k in range(rate_samp.shape[2])])
             lmc_out.append(lmc_val)
             eq24_out.append(float(equal_rank_24_mat[r, col_i]))
             stage1_bn_out.append(float(stage1_beta_neutral_mat[r, col_i]))
@@ -358,6 +352,12 @@ def build_cross_sectional_dataset_from_panel(
         stage1_beta_neutral=np.asarray(stage1_bn_out, dtype=np.float64),
         beta_252d=np.asarray(beta252_out, dtype=np.float64),
         idio_vol_60d=np.asarray(ivol60_out, dtype=np.float64),
+        rate_features=(
+            np.asarray(rate_rows_out, dtype=np.float64).reshape(len(dec_dates_out), len(RATE_TRANSMISSION_FEATURE_NAMES))
+            if rate_samp is not None
+            else None
+        ),
+        rate_feature_names=RATE_TRANSMISSION_FEATURE_NAMES,
     )
 
     audit = {

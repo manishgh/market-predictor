@@ -104,7 +104,10 @@ class Settings(BaseSettings):
         ge=1,
     )
     api_replay_enabled: bool = Field(default=False, alias="API_REPLAY_ENABLED")
-    data_dir: Path = Path("data")
+    data_dir: Path = Field(
+        default=Path("data"),
+        validation_alias=AliasChoices("MARKET_PREDICTOR_DATA_DIR", "DATA_DIR", "data_dir"),
+    )
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

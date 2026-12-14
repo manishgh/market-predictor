@@ -9,6 +9,7 @@ from typing import Any, Final, Protocol
 import numpy as np
 import numpy.typing as npt
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import Ridge
 
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
@@ -97,11 +98,11 @@ class NanSafeHistGradientBoostingRegressor:
 
 
 class Stage2ResidualEstimator:
-    """Picklable Two-Stage residual estimator: ``X[:, stage1_col] + residual_estimator.predict(X[:, residual_cols])``.
+    """Picklable Two-Stage residual estimator with optional structural rate-transmission block.
 
-    Fits ``residual_estimator`` strictly on ``y - X[:, stage1_col]`` using only the causal residual
-    feature columns (e.g. ``SEC_CROSS_SECTIONAL_FEATURE_NAMES``), preserving Stage-1 factor neutrality
-    while learning idiosyncratic catalyst adjustments.
+    Fits ``residual_estimator`` strictly on ``y - X[:, stage1_col]`` using the causal SEC catalyst
+    columns, and optionally adds a low-dimensional structural rate-transmission Ridge adjustment
+    fit across multi-cycle ``2017+`` rate/balance-sheet interactions.
     """
 
     def __init__(
@@ -110,19 +111,56 @@ class Stage2ResidualEstimator:
         residual_estimator: Any,
         stage1_feature_index: int = 0,
         residual_feature_indices: tuple[int, ...] | None = None,
+        rate_feature_indices: tuple[int, ...] = (),
+        rate_ridge_alpha: float = 50.0,
+        rate_blend: float = 1.0,
         feature_names: tuple[str, ...] = (),
     ) -> None:
         self.residual_estimator = residual_estimator
         self.stage1_feature_index = int(stage1_feature_index)
         self.residual_feature_indices = residual_feature_indices
+        self.rate_feature_indices = tuple(rate_feature_indices)
+        self.rate_ridge_alpha = float(rate_ridge_alpha)
+        self.rate_blend = float(rate_blend)
         self.feature_names = tuple(feature_names)
         self.is_fitted_: bool = False
+        self.rate_coef_: FloatArray | None = None
+        self.rate_intercept_: float = 0.0
 
     def _residual_slice(self, x_arr: FloatArray) -> FloatArray:
         if self.residual_feature_indices is not None:
             return x_arr[:, list(self.residual_feature_indices)]
-        cols = [i for i in range(x_arr.shape[1]) if i != self.stage1_feature_index]
+        rate_set = set(self.rate_feature_indices)
+        cols = [i for i in range(x_arr.shape[1]) if i != self.stage1_feature_index and i not in rate_set]
         return x_arr[:, cols]
+
+    def fit_auxiliary_rate_panel(
+        self,
+        x_rate: npt.ArrayLike,
+        y_target: npt.ArrayLike,
+        *,
+        sample_weight: npt.ArrayLike | None = None,
+    ) -> Stage2ResidualEstimator:
+        """Fit the low-dimensional structural rate-transmission Ridge coefficients on purged rate history."""
+        xr = np.asarray(x_rate, dtype=np.float64)
+        yr = np.asarray(y_target, dtype=np.float64)
+        if xr.ndim != 2 or xr.shape[1] == 0:
+            self.rate_coef_ = None
+            self.rate_intercept_ = 0.0
+            return self
+        valid = np.isfinite(yr) & np.any(np.isfinite(xr), axis=1)
+        if int(valid.sum()) < 10:
+            self.rate_coef_ = None
+            self.rate_intercept_ = 0.0
+            return self
+        x_clean = np.nan_to_num(xr[valid], nan=0.0)
+        y_clean = yr[valid]
+        w_clean = np.asarray(sample_weight, dtype=np.float64)[valid] if sample_weight is not None else None
+        reg = Ridge(alpha=self.rate_ridge_alpha, fit_intercept=True)
+        reg.fit(x_clean, y_clean, sample_weight=w_clean)
+        self.rate_coef_ = np.asarray(reg.coef_, dtype=np.float64).ravel()
+        self.rate_intercept_ = float(reg.intercept_)
+        return self
 
     def fit(self, x: npt.ArrayLike, y: npt.ArrayLike) -> Stage2ResidualEstimator:
         x_arr = np.asarray(x, dtype=np.float64)
@@ -134,6 +172,8 @@ class Stage2ResidualEstimator:
         if int(valid.sum()) >= 2:
             resid_y = y_arr[valid] - base[valid]
             self.residual_estimator.fit(self._residual_slice(x_arr[valid]), resid_y)
+            if self.rate_feature_indices and self.rate_coef_ is None:
+                self.fit_auxiliary_rate_panel(x_arr[valid][:, list(self.rate_feature_indices)], resid_y)
             self.is_fitted_ = True
         else:
             self.is_fitted_ = False
@@ -150,6 +190,13 @@ class Stage2ResidualEstimator:
             self.residual_estimator.predict(self._residual_slice(x_arr)),
             dtype=np.float64,
         )
+        rate_coef = getattr(self, "rate_coef_", None)
+        rate_indices = getattr(self, "rate_feature_indices", ())
+        if rate_coef is not None and len(rate_indices) == rate_coef.size and rate_coef.size > 0:
+            r_slice = x_arr[:, list(rate_indices)]
+            has_rate = np.any(np.isfinite(r_slice), axis=1)
+            raw_rate = np.nan_to_num(r_slice, nan=0.0) @ rate_coef + float(getattr(self, "rate_intercept_", 0.0))
+            resid_pred = resid_pred + np.where(has_rate, float(getattr(self, "rate_blend", 1.0)) * raw_rate, 0.0)
         return np.where(np.isfinite(base), base + resid_pred, np.nan).astype(np.float64)
 
 

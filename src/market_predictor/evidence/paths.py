@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+
+from dotenv import load_dotenv
 
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.core.path_integrity import (
@@ -11,6 +14,10 @@ from market_predictor.core.path_integrity import (
     resolve_write_path_inside,
     verify_no_reparse_ancestry,
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+load_dotenv(_REPO_ROOT / ".env", override=False)
+_DATA_DIR_ENV_VAR = "MARKET_PREDICTOR_DATA_DIR"
 
 _WINDOWS_DEVICES = frozenset({
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
@@ -60,6 +67,41 @@ def _relocatable(path: Path) -> bool:
     )
 
 
+def resolve_default_data_root(project_root: Path, data_root: Path | None = None) -> Path:
+    """Resolve configured external data root (e.g. ``V:\\market-predictor\\data``) for the main repo checkout only."""
+    if data_root is not None:
+        return data_root
+    try:
+        is_main_repo = project_root.resolve() == _REPO_ROOT
+    except OSError:
+        is_main_repo = False
+    if is_main_repo:
+        configured = os.environ.get(_DATA_DIR_ENV_VAR, "").strip()
+        if configured:
+            return Path(configured)
+    return project_root / _DATA
+
+
+def resolve_relocatable_path(
+    project_root: Path,
+    raw: str | Path,
+    *,
+    data_root: Path | None = None,
+) -> Path:
+    """Resolve ``data/<relocatable_namespace>/...`` onto the active data root while keeping other paths project-local."""
+    raw_path = Path(raw)
+    if raw_path.is_absolute():
+        return raw_path
+    rel = _path(raw)
+    if rel != _DATA and rel.is_relative_to(_DATA):
+        data_rel = rel.relative_to(_DATA)
+        if _relocatable(data_rel):
+            eff_data = resolve_default_data_root(project_root, data_root)
+            if eff_data != project_root / _DATA:
+                return verify_no_reparse_ancestry(_path(eff_data), label="data root") / data_rel
+    return project_root / rel
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class EvidencePaths:
     """Map the dataset namespaces to a selected data directory.
@@ -75,7 +117,8 @@ class EvidencePaths:
     def __init__(self, project_root: Path, data_root: Path | None = None) -> None:
         project = _directory(project_root, label="project root")
         logical_data = project / _DATA
-        storage = logical_data if data_root is None else _directory(data_root, label="data root")
+        eff_root = resolve_default_data_root(project, data_root)
+        storage = logical_data if eff_root == logical_data else _directory(eff_root, label="data root")
         if storage != logical_data and (storage.is_relative_to(project) or project.is_relative_to(storage)):
             raise DataReadinessError("custom data root must be outside the project root and its ancestors")
         object.__setattr__(self, "project_root", project)

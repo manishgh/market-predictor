@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
 
 from market_predictor.catalysts.sec_filings.content_features import SecFilingRecord
+from market_predictor.features.macro_regime import RATE_TRANSMISSION_FEATURE_NAMES
 from market_predictor.features.technical import predictors
 
 FloatArray = npt.NDArray[np.float64]
@@ -53,12 +55,14 @@ LIVE_SEC_CROSS_SECTIONAL_FEATURES: Final[tuple[str, ...]] = (
 LIVE_STAGE2_FEATURE_NAMES: Final[tuple[str, ...]] = (
     "stage1_beta_neutral",
     *LIVE_SEC_CROSS_SECTIONAL_FEATURES,
+    *RATE_TRANSMISSION_FEATURE_NAMES,
 )
 
 LIVE_SUPPORTED_FEATURE_NAMES: Final[frozenset[str]] = frozenset(
     (
         *LIVE_BASE_CROSS_SECTIONAL_FEATURES,
         *LIVE_SEC_CROSS_SECTIONAL_FEATURES,
+        *RATE_TRANSMISSION_FEATURE_NAMES,
         "stage1_beta_neutral",
         "equal_rank_24",
         "log_market_cap",
@@ -78,6 +82,7 @@ class LiveSecCorpus:
     company_facts_loader: Callable[[str], Mapping[str, Any] | None] = lambda _cik: None
     ticker_to_cik: Mapping[str, str] = field(default_factory=dict)
     sec_queried_sids: frozenset[str] = field(default_factory=frozenset)
+    fred_dir: Path | None = None
 
 
 @dataclass(frozen=True)

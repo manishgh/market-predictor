@@ -155,7 +155,7 @@ def test_free_data_collectors_toml_validates_and_hashes() -> None:
     cfg = load_run_config(toml_path, FreeDataCollectorsRunConfig)
     any_cfg = load_any_run_config(toml_path)
     assert cfg == any_cfg
-    assert cfg.fred_series == ("BAMLH0A0HYM2", "T10Y2Y")
+    assert cfg.fred_series == ("BAMLH0A0HYM2", "T10Y2Y", "DFII10", "T10YIE", "DGS10", "DGS2", "DFF")
     assert cfg.macro_etf_tickers == ("HYG", "IEF", "RSP", "SPY", "SGOV")
     assert cfg.enable_cboe_vix is True
     assert cfg.enable_ibkr_wsh_events is False

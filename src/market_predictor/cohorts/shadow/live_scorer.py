@@ -40,6 +40,7 @@ from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapsh
 from market_predictor.cohorts.shadow.snapshot_writer import record_three_cohort_shadow_snapshot
 from market_predictor.core.calendar import latest_settled_xnys_session, resolve_xnys_session_clock
 from market_predictor.core.run_config import MidcapLiquidRunConfig, Sp500TwoSignalRunConfig
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.live_cohorts import LiveCrossSectionalSlice, LiveSecCorpus
 from market_predictor.modeling.bundles.contracts import DEFAULT_BUNDLE_DIR
 
@@ -103,8 +104,16 @@ def run_live_three_cohort_shadow(
     """Score today's settled XNYS session across all 3 cohorts with verified bundle ``.joblib`` estimators."""
     mid_cfg = midcap_config or MidcapLiquidRunConfig()
     sp_cfg = sp500_config or Sp500TwoSignalRunConfig()
-    resolved_bundle = bundle_dir if bundle_dir is not None else root / DEFAULT_BUNDLE_DIR
-    resolved_output = output_dir if output_dir is not None else root / DEFAULT_SHADOW_DIR
+    resolved_bundle = (
+        (bundle_dir if bundle_dir.is_absolute() else resolve_relocatable_path(root, bundle_dir))
+        if bundle_dir is not None
+        else resolve_relocatable_path(root, DEFAULT_BUNDLE_DIR)
+    )
+    resolved_output = (
+        (output_dir if output_dir.is_absolute() else resolve_relocatable_path(root, output_dir))
+        if output_dir is not None
+        else resolve_relocatable_path(root, DEFAULT_SHADOW_DIR)
+    )
 
     now_or_recorded = datetime.now(UTC) if recorded_at_utc is None else _require_aware_utc(recorded_at_utc, field_name="recorded_at_utc")
     if decision_date is None:

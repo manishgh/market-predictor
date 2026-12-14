@@ -32,6 +32,7 @@ from market_predictor.cohorts.training.short_interest_guard_loader import (
 )
 from market_predictor.core.calendar import get_xnys_calendar
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.macro_regime import build_causal_macro_regime_features
 from market_predictor.features.short_interest import build_causal_finra_short_interest_features
 
@@ -90,8 +91,8 @@ def _resolve_vix_backwardation_1d(root: Path, decision_date: date, vix_parquet: 
 
 def _macro_etf_fresh_and_has_signals(root: Path, trailing_dates: Sequence[date], vix_parquet: Path | None) -> bool:
     decision_date = trailing_dates[-1]
-    etfs_dir = root / FREE_FEEDS_MACRO_ETFS_DIR
-    fred_dir = root / FREE_FEEDS_MACRO_FRED_DIR
+    etfs_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_ETFS_DIR)
+    fred_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_FRED_DIR)
     etf_frames = _load_macro_etf_frames(etfs_dir, {})
     if len(etf_frames) < 4:
         return False
@@ -177,15 +178,21 @@ def load_live_finra_dtc(
     else:
         paths: list[Path] = []
         if short_interest_parquet is not None:
-            resolved = short_interest_parquet if short_interest_parquet.is_absolute() else root / short_interest_parquet
+            resolved = (
+                short_interest_parquet
+                if short_interest_parquet.is_absolute()
+                else resolve_relocatable_path(root, short_interest_parquet)
+            )
             if resolved.is_file():
                 paths.append(resolved)
         else:
-            if (root / CONSOLIDATED_SI_DIR).is_dir():
-                paths.extend(sorted(p for p in (root / CONSOLIDATED_SI_DIR).glob(CONSOLIDATED_SI_GLOB) if p.is_file()))
-            if (root / FREE_FEEDS_FINRA_SHORT_DIR).is_dir():
-                extra = {p for p in (root / FREE_FEEDS_FINRA_SHORT_DIR).glob(COLLECTOR_SI_GLOB) if p.is_file()} | {
-                    p for p in (root / FREE_FEEDS_FINRA_SHORT_DIR).rglob(FALLBACK_SI_GLOB) if p.is_file()
+            cons_dir = resolve_relocatable_path(root, CONSOLIDATED_SI_DIR)
+            finra_dir = resolve_relocatable_path(root, FREE_FEEDS_FINRA_SHORT_DIR)
+            if cons_dir.is_dir():
+                paths.extend(sorted(p for p in cons_dir.glob(CONSOLIDATED_SI_GLOB) if p.is_file()))
+            if finra_dir.is_dir():
+                extra = {p for p in finra_dir.glob(COLLECTOR_SI_GLOB) if p.is_file()} | {
+                    p for p in finra_dir.rglob(FALLBACK_SI_GLOB) if p.is_file()
                 }
                 paths.extend(sorted(extra - set(paths)))
         for idx, path in enumerate(paths):

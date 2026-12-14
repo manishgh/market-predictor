@@ -16,6 +16,7 @@ from market_predictor.cohorts.shadow.live_scorer import run_live_three_cohort_sh
 from market_predictor.cohorts.training.midcap_risk_overlays import build_causal_adverse_filing_exit_keys
 from market_predictor.core.run_config import MidcapLiquidRunConfig, load_run_config
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.live_cohorts import LiveSecCorpus
 from market_predictor.modeling.portfolio import (
     CostModel,
@@ -36,7 +37,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_ncr_spinoff_adjustment_strict_causality_idempotency_and_dv_invariance() -> None:
     rec = VERIFIED_SPINOFF_ADJUSTMENTS[0]
     assert rec.cik == "0000070866"
-    archived_path = REPO_ROOT / rec.source_reference
+    archived_path = resolve_relocatable_path(REPO_ROOT, rec.source_reference)
     if archived_path.is_file():
         assert file_sha256(archived_path) == rec.source_sha256
 

@@ -18,6 +18,7 @@ from market_predictor.features.intraday import (
     DAY1_CONFIRMATION_FEATURE_NAMES,
     resolve_decision_cutoff_utc,
 )
+from market_predictor.features.macro_regime import RATE_TRANSMISSION_FEATURE_NAMES
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.features.technical import predictors
 from market_predictor.modeling.portfolio import (
@@ -190,10 +191,25 @@ class CrossSectionalDataset:
     stage1_beta_neutral: FloatArray | None = None
     beta_252d: FloatArray | None = None
     idio_vol_60d: FloatArray | None = None
+    rate_features: FloatArray | None = None
+    rate_feature_names: tuple[str, ...] = RATE_TRANSMISSION_FEATURE_NAMES
 
     @property
     def n_rows(self) -> int:
         return len(self.decision_dates)
+
+
+@dataclass(frozen=True)
+class AuxiliaryRatePanel:
+    """Multi-cycle (2017+) weekly causal rate-transmission training rows for fold-purged Stage-2 fitting."""
+
+    decision_dates: npt.NDArray[np.str_]
+    entry_dates: npt.NDArray[np.str_]
+    exit_dates: npt.NDArray[np.str_]
+    security_ids: npt.NDArray[np.str_]
+    rate_features: FloatArray
+    y_bn_rank: FloatArray
+    sample_weights: FloatArray
 
 
 @dataclass(frozen=True)
@@ -265,6 +281,7 @@ class PortfolioAuditOutcome:
 
 
 __all__ = [
+    "AuxiliaryRatePanel",
     "BASE_CROSS_SECTIONAL_FEATURE_NAMES",
     "CBOE_VOL_INDICES_PATH",
     "COMMAND_NAME",

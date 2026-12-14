@@ -13,6 +13,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from market_predictor.catalysts.sec_filings.content_features import SecFilingRecord
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.fundamentals import COMPANY_FACTS_DIRECTORY, COMPANY_FACTS_FILE, COMPANY_FACTS_SOURCES
 from market_predictor.features.live_cohorts.contracts import (
     BoolArray,
@@ -38,19 +39,20 @@ from market_predictor.universe.sectors import UNKNOWN_SECTOR, normalize_cik
 _WIDER_DIR: Final[Path] = Path("data/research/research_lane/wider_us_universe")
 _BACKFILL_DIR: Final[Path] = Path("data/research/research_lane/sp500_pre2019_backfill")
 _CANONICAL_FILINGS_PATH: Final[Path] = Path("data/canonical/sec_filings/filings.parquet")
+_FRED_MACRO_DIR: Final[Path] = Path("data/raw/free_feeds/macro_regime/fred")
 
 
 def _find_company_facts_file(root: Path, cik: str) -> Path | None:
-    p1 = root / COMPANY_FACTS_DIRECTORY / COMPANY_FACTS_SOURCES / cik / COMPANY_FACTS_FILE
+    p1 = resolve_relocatable_path(root, COMPANY_FACTS_DIRECTORY) / COMPANY_FACTS_SOURCES / cik / COMPANY_FACTS_FILE
     if p1.is_file():
         return p1
-    extra_dir = root / _WIDER_DIR / "company_facts_extra" / cik
+    extra_dir = resolve_relocatable_path(root, _WIDER_DIR) / "company_facts_extra" / cik
     if extra_dir.is_dir():
         for child in sorted(extra_dir.iterdir()):
             cand = child / COMPANY_FACTS_FILE
             if cand.is_file():
                 return cand
-    p3 = root / _BACKFILL_DIR / "company_facts" / "sources" / cik / COMPANY_FACTS_FILE
+    p3 = resolve_relocatable_path(root, _BACKFILL_DIR) / "company_facts" / "sources" / cik / COMPANY_FACTS_FILE
     return p3 if p3.is_file() else None
 
 
@@ -62,7 +64,7 @@ def load_local_causal_sec_corpus(
 ) -> LiveSecCorpus:
     """Load strictly causal local SEC metadata, filings, 8-Ks, and company-facts loader up to ``decision_date``."""
     cutoff_utc = resolve_session_close_cutoff_utc(decision_date)
-    wider_dir = root / _WIDER_DIR
+    wider_dir = resolve_relocatable_path(root, _WIDER_DIR)
     meta_path = wider_dir / "submissions_meta.jsonl"
     roster_path = wider_dir / "roster_spans.parquet"
 
@@ -117,8 +119,8 @@ def load_local_causal_sec_corpus(
 
     for ev_path, has_sec_form in (
         (wider_dir / "wider_8k_events.parquet", False),
-        (root / _CANONICAL_FILINGS_PATH, True),
-        (root / _BACKFILL_DIR / "pre2019_8k_releases.parquet", True),
+        (resolve_relocatable_path(root, _CANONICAL_FILINGS_PATH), True),
+        (resolve_relocatable_path(root, _BACKFILL_DIR) / "pre2019_8k_releases.parquet", True),
     ):
         if not ev_path.is_file():
             continue
@@ -191,6 +193,7 @@ def load_local_causal_sec_corpus(
     queried_sids = frozenset(
         f"cik:{c}" for c in target_ciks if (c in facts_paths or c in meta_map or f"cik:{c}" in ev_8k_by_sid or f"cik:{c}" in filings_by_sid)
     )
+    cand_fred = resolve_relocatable_path(root, _FRED_MACRO_DIR)
     return LiveSecCorpus(
         submissions_meta=meta_map,
         sec_filings_by_sid=filings_by_sid,
@@ -198,6 +201,7 @@ def load_local_causal_sec_corpus(
         company_facts_loader=_load_facts,
         ticker_to_cik=ticker_to_cik,
         sec_queried_sids=queried_sids,
+        fred_dir=cand_fred if cand_fred.is_dir() else None,
     )
 
 
@@ -373,6 +377,7 @@ def build_live_cross_sectional_slice_from_bars(
         min_market_cap_5b_usd=min_market_cap_5b_usd,
         min_realized_vol_20d=min_realized_vol_20d,
         exclude_binary_biotech_from_midcap=exclude_binary_biotech_from_midcap,
+        fred_dir=corpus.fred_dir,
     )
 
 

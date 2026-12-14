@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.short_interest import build_causal_finra_short_interest_features
 
 FREE_FEEDS_FINRA_SHORT_DIR: Final[Path] = Path("data/raw/free_feeds/finra_short")
@@ -50,18 +51,24 @@ def _unavailable_audit(
     }
 
 
-def _resolve_candidate_paths(root: Path, short_interest_parquet: Path | None) -> list[Path]:
+def _resolve_candidate_paths(
+    root: Path, short_interest_parquet: Path | None, *, data_root: Path | None = None
+) -> list[Path]:
     if short_interest_parquet is not None:
-        resolved = short_interest_parquet if short_interest_parquet.is_absolute() else root / short_interest_parquet
+        resolved = (
+            short_interest_parquet
+            if short_interest_parquet.is_absolute()
+            else resolve_relocatable_path(root, short_interest_parquet, data_root=data_root)
+        )
         return [resolved] if resolved.is_file() else []
 
-    consolidated_dir = root / CONSOLIDATED_SI_DIR
+    consolidated_dir = resolve_relocatable_path(root, CONSOLIDATED_SI_DIR, data_root=data_root)
     if consolidated_dir.is_dir():
         consolidated = sorted(p for p in consolidated_dir.glob(CONSOLIDATED_SI_GLOB) if p.is_file())
         if consolidated:
             return consolidated
 
-    finra_dir = root / FREE_FEEDS_FINRA_SHORT_DIR
+    finra_dir = resolve_relocatable_path(root, FREE_FEEDS_FINRA_SHORT_DIR, data_root=data_root)
     if not finra_dir.is_dir():
         return []
     fallback_paths = {p for p in finra_dir.glob(COLLECTOR_SI_GLOB) if p.is_file()} | {
@@ -144,6 +151,7 @@ def load_causal_midcap_dtc_guard_sets(
     max_days_to_cover: float = 10.0,
     max_staleness_days: int | None = DEFAULT_MAX_FINRA_SI_STALENESS_DAYS,
     short_interest_parquet: Path | None = None,
+    data_root: Path | None = None,
 ) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]], dict[str, Any]]:
     """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA allowed (``<= threshold``) and veto sets.
 
@@ -161,7 +169,7 @@ def load_causal_midcap_dtc_guard_sets(
     ):
         raise ValueError(f"max_staleness_days must be None or a positive int, got {max_staleness_days!r}")
 
-    candidate_paths = _resolve_candidate_paths(root, short_interest_parquet)
+    candidate_paths = _resolve_candidate_paths(root, short_interest_parquet, data_root=data_root)
     if not candidate_paths:
         return (
             frozenset(),
@@ -292,6 +300,7 @@ def load_causal_midcap_dtc_veto_keys(
     max_days_to_cover: float = 10.0,
     max_staleness_days: int | None = None,
     short_interest_parquet: Path | None = None,
+    data_root: Path | None = None,
 ) -> tuple[frozenset[tuple[str, str]], dict[str, Any]]:
     """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA high-DTC veto keys."""
     _, veto_keys, audit = load_causal_midcap_dtc_guard_sets(
@@ -300,6 +309,7 @@ def load_causal_midcap_dtc_veto_keys(
         max_days_to_cover=max_days_to_cover,
         max_staleness_days=max_staleness_days,
         short_interest_parquet=short_interest_parquet,
+        data_root=data_root,
     )
     return veto_keys, audit
 

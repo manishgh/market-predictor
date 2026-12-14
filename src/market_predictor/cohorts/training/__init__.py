@@ -13,6 +13,7 @@ from market_predictor.cohorts.training.contracts import (
     PRIMARY_MIDCAP_PORTFOLIO_KEY,
     SEC_CROSS_SECTIONAL_FEATURE_NAMES,
     STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
+    AuxiliaryRatePanel,
     CrossSectionalDataset,
     EarningsDataset,
     ModelCVOutcome,
@@ -31,6 +32,7 @@ from market_predictor.cohorts.training.portfolio_evaluation import (
     portfolio_audit_to_dict,
     run_audited_portfolio_simulation,
 )
+from market_predictor.cohorts.training.rate_panel_builder import build_auxiliary_rate_transmission_panel
 from market_predictor.cohorts.training.runner import run_three_cohort_training
 from market_predictor.cohorts.training.short_interest_guard_loader import (
     load_causal_midcap_dtc_guard_sets,
@@ -73,6 +75,7 @@ __all__ = [
     "THREE_COHORT_BUNDLE_SCHEMA",
     "THREE_COHORT_NAMES",
     "WIDER_UNIVERSE_DIRECTORY",
+    "AuxiliaryRatePanel",
     "CohortBundlePayload",
     "CrossSectionalDataset",
     "EarningsDataset",
@@ -82,6 +85,7 @@ __all__ = [
     "Stage2ResidualEstimator",
     "WiderUniverseData",
     "ZeroFitBaselineEstimator",
+    "build_auxiliary_rate_transmission_panel",
     "build_cross_sectional_dataset_from_panel",
     "build_earnings_dataset_from_sources",
     "compute_cross_sectional_rank_target",

@@ -6,6 +6,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, Final
 
 import numpy as np
@@ -36,6 +37,7 @@ from market_predictor.features.live_cohorts.sec_helpers import (
     compute_8k_features_at_decision,
     resolve_session_close_cutoff_utc,
 )
+from market_predictor.features.macro_regime import RATE_TRANSMISSION_FEATURE_NAMES
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.features.technical import cross_sectional_neutralize, indicators, predictors
 from market_predictor.universe.operating_stocks import (
@@ -48,12 +50,7 @@ from market_predictor.universe.operating_stocks import (
     evaluate_midcap_liquid_eligibility,
     latest_causal_common_shares,
 )
-from market_predictor.universe.sectors import (
-    UNKNOWN_SECTOR,
-    classify_issuer_sector,
-    normalize_cik,
-    parse_sic_code,
-)
+from market_predictor.universe.sectors import UNKNOWN_SECTOR, classify_issuer_sector, normalize_cik, parse_sic_code
 
 _BIOTECH_TOKENS: Final[tuple[str, ...]] = ("biotech", "biotechnology", "pharmaceutical", "drug manufacturers")
 
@@ -90,6 +87,7 @@ def compute_live_cross_sectional_slice_from_panel(
     min_market_cap_5b_usd: float = SENSITIVITY_MIN_MARKET_CAP_USD,
     min_realized_vol_20d: float = 0.006,
     exclude_binary_biotech_from_midcap: bool = False,
+    fred_dir: Path | None = None,
 ) -> LiveCrossSectionalSlice:
     """Compute strictly causal ``sp500`` and ``midcap_liquid`` feature rows on ``decision_date``."""
     cutoff_utc = resolve_session_close_cutoff_utc(decision_date)
@@ -97,8 +95,7 @@ def compute_live_cross_sectional_slice_from_panel(
     dec_idx = int(np.searchsorted(panel.sessions, target_d64, side="left"))
     if dec_idx >= len(panel.sessions) or panel.sessions[dec_idx] != target_d64:
         return LiveCrossSectionalSlice(
-            decision_date=decision_date, cutoff_utc=cutoff_utc,
-            rows_by_cohort={"sp500": (), "midcap_liquid": ()},
+            decision_date=decision_date, cutoff_utc=cutoff_utc, rows_by_cohort={"sp500": (), "midcap_liquid": ()},
             exclusion_counts={"decision_date_missing_from_panel": 1},
             audit={"available": False, "reason": "decision_date_missing_from_panel"},
         )
@@ -178,9 +175,9 @@ def compute_live_cross_sectional_slice_from_panel(
     spy_f64 = verified_panel.spy_close.astype(np.float64)
     active_mask = verified_panel.eligible.copy()
     active_dec = active_mask[r_dec : r_dec + 1, :]
-    q_row, slim_by_col = build_decision_row_quality_and_slim_facts(
-        verified_panel, r_dec=r_dec, decision_date=decision_date,
-        sub_unadj=sub_unadj, active_dec=active_dec, cik_per_col=cik_per_col, facts_fn=facts_fn,
+    q_row, slim_by_col, rate_row = build_decision_row_quality_and_slim_facts(
+        verified_panel, r_dec=r_dec, decision_date=decision_date, sub_unadj=sub_unadj,
+        active_dec=active_dec, cik_per_col=cik_per_col, facts_fn=facts_fn, fred_dir=fred_dir,
     )
 
     raw_px = predictors.compute_predictors(verified_panel)
@@ -360,6 +357,7 @@ def compute_live_cross_sectional_slice_from_panel(
             "revenue_acceleration_yoy": _nan_or_float(fund_s["revenue_acceleration_yoy"]),
             "gross_margin_delta_yoy": _nan_or_float(fund_s["gross_margin_delta_yoy"]),
             "sec_8k_count_21d": c8k, "sec_8k_recency_21d": r8k, "sec_8k_202_reaction_21d": rx202,
+            **{nm: float(rate_row[col_i, k]) for k, nm in enumerate(RATE_TRANSMISSION_FEATURE_NAMES)},
             "stage1_beta_neutral": float(s1_bn_row[col_i]), "equal_rank_24": float(eq24_row[0, col_i]),
             "log_market_cap": math.log(mcap_opt) if (mcap_opt is not None and mcap_opt > 0.0) else math.nan,
             "beta_252d": float(beta_row[0, col_i]), "idio_vol_60d": float(ivol_row[0, col_i]),

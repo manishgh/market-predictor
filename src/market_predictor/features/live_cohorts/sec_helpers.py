@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any, Final, cast
 
 import numpy as np
@@ -24,11 +25,23 @@ from market_predictor.features.fundamentals import (
 )
 from market_predictor.features.intraday import resolve_decision_cutoff_utc
 from market_predictor.features.live_cohorts.contracts import BoolArray, FloatArray
+from market_predictor.features.macro_regime import (
+    RATE_BALANCE_SHEET_TAGS,
+    compute_rate_transmission_matrix_for_rows,
+    extract_issuer_rate_balance_sheet_timeline,
+    load_causal_fred_rate_panel,
+)
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.universe.operating_stocks import FALLBACK_SHARE_TAGS, PRIMARY_SHARE_TAGS
 
 _SLIM_FACT_TAGS: Final[frozenset[tuple[str, str]]] = frozenset(
-    PRIMARY_SHARE_TAGS + FALLBACK_SHARE_TAGS + EPS_TAGS + REVENUE_TAGS + GROSS_PROFIT_TAGS + COST_OF_REVENUE_TAGS
+    PRIMARY_SHARE_TAGS
+    + FALLBACK_SHARE_TAGS
+    + EPS_TAGS
+    + REVENUE_TAGS
+    + GROSS_PROFIT_TAGS
+    + COST_OF_REVENUE_TAGS
+    + RATE_BALANCE_SHEET_TAGS
 )
 
 
@@ -166,8 +179,9 @@ def build_decision_row_quality_and_slim_facts(
     active_dec: BoolArray,
     cik_per_col: Sequence[str | None],
     facts_fn: Callable[[str], Mapping[str, Any] | None],
-) -> tuple[FloatArray, dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None]]]:
-    """Compute 1-row causal ``quality_slow`` and slimmed ``company_facts`` maps at ``r_dec``."""
+    fred_dir: Path | None = None,
+) -> tuple[FloatArray, dict[int, tuple[dict[str, Any] | None, dict[str, Any] | None]], FloatArray]:
+    """Compute 1-row causal ``quality_slow``, slimmed ``company_facts``, and rate-transmission row at ``r_dec``."""
     n_sec = len(verified_panel.security_ids)
     filed_iso = decision_date.isoformat()
     sec_issuer_map: dict[str, str] = {}
@@ -211,7 +225,22 @@ def build_decision_row_quality_and_slim_facts(
     else:
         q_row = np.full((1, n_sec), np.nan, dtype=np.float64)
     issuer_facts_cache.clear()
-    return q_row, slim_by_col
+
+    session_isos = tuple(str(np.datetime_as_string(s, unit="D")) for s in verified_panel.sessions)
+    fred_panel = load_causal_fred_rate_panel(fred_dir, session_isos, max_cutoff_iso=filed_iso)
+    timelines = {
+        col_i: extract_issuer_rate_balance_sheet_timeline(slim_num, max_filed_iso=filed_iso)
+        for col_i, (_cls, slim_num) in slim_by_col.items()
+        if slim_num is not None
+    }
+    rate_row = compute_rate_transmission_matrix_for_rows(
+        verified_panel,
+        sample_rows=np.asarray([r_dec], dtype=np.int64),
+        session_isos=session_isos,
+        fred_panel=fred_panel,
+        timelines_by_col=timelines,
+    )[0]
+    return q_row, slim_by_col, rate_row
 
 
 __all__ = [

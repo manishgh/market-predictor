@@ -31,6 +31,7 @@ from market_predictor.cohorts.shadow.live_risk_guards_loader import (
 from market_predictor.core.calendar import get_xnys_calendar, resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import file_sha256
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.live_cohorts import LiveSecCorpus, load_local_causal_sec_corpus
 from market_predictor.universe.exclusions import SecurityExclusionRegistry
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
@@ -74,7 +75,7 @@ class LiveSnapshotInputs:
 
 
 def _find_latest_finviz_parquet(root: Path, decision_date: date) -> Path | None:
-    base = root / FREE_FEEDS_FINVIZ_DIR
+    base = resolve_relocatable_path(root, FREE_FEEDS_FINVIZ_DIR)
     if not base.is_dir():
         return None
     cutoff_iso = decision_date.isoformat()
@@ -103,7 +104,9 @@ def load_finviz_screener(
         raw_df = finviz_df.copy()
     else:
         if finviz_parquet is not None:
-            source_path = finviz_parquet if finviz_parquet.is_absolute() else root / finviz_parquet
+            source_path = (
+                finviz_parquet if finviz_parquet.is_absolute() else resolve_relocatable_path(root, finviz_parquet)
+            )
             if not source_path.is_file():
                 raise DataReadinessError(f"Finviz screener parquet not found: {source_path}")
         else:
@@ -167,14 +170,14 @@ def load_active_exclusions(
 
 def _resolve_sp500_membership_path(root: Path, explicit: Path | None) -> Path | None:
     if explicit is not None:
-        resolved = explicit if explicit.is_absolute() else root / explicit
+        resolved = explicit if explicit.is_absolute() else resolve_relocatable_path(root, explicit)
         if not resolved.is_file():
             raise DataReadinessError(f"S&P 500 membership parquet not found: {resolved}")
         return resolved
     if (root / DEFAULT_SP500_SPANS_PATH).is_file():
         return root / DEFAULT_SP500_SPANS_PATH
     for base, pat in (
-        (root / CANONICAL_SP500_ROOT, "sp500_memberships_*/memberships.parquet"),
+        (resolve_relocatable_path(root, CANONICAL_SP500_ROOT), "sp500_memberships_*/memberships.parquet"),
         (root / UNIVERSE_DIR, "sp500_point_in_time_*.parquet"),
     ):
         if base.is_dir() and (hits := sorted(base.glob(pat))):

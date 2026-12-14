@@ -8,6 +8,7 @@ import numpy as np
 
 from market_predictor.cohorts.training.contracts import (
     STAGE2_RIDGE_ALPHA,
+    AuxiliaryRatePanel,
     CrossSectionalDataset,
     FloatArray,
     IntArray,
@@ -15,6 +16,7 @@ from market_predictor.cohorts.training.contracts import (
 )
 from market_predictor.cohorts.training.estimator_factories import (
     _fit_predict_folds,
+    _fit_predict_stage2_folds,
     _make_hgbr_estimator,
     _make_ridge_pipeline,
     _select_best_model_for_cohort,
@@ -64,13 +66,9 @@ def _evaluate_midcap_5b_slice(
         decision_dates=[dataset.decision_dates[int(i)] for i in idx_5b],
         cohort_ids=["midcap_liquid_5b"] * int(idx_5b.size),
         issuer_ids=[dataset.security_ids[int(i)] for i in idx_5b],
-        predictions=scores[idx_5b],
-        forward_returns=dataset.forward_returns[idx_5b],
-        spy_returns=dataset.spy_returns[idx_5b],
-        equal_rank_24_scores=dataset.equal_rank_24[idx_5b],
-        top_k=top_k,
-        min_stocks_per_date=min_stocks_per_date,
-        newey_west_lag=newey_west_lag,
+        predictions=scores[idx_5b], forward_returns=dataset.forward_returns[idx_5b],
+        spy_returns=dataset.spy_returns[idx_5b], equal_rank_24_scores=dataset.equal_rank_24[idx_5b],
+        top_k=top_k, min_stocks_per_date=min_stocks_per_date, newey_west_lag=newey_west_lag,
         fold_labels=[int(fold_labels[int(i)]) for i in idx_5b],
     )
     return rep.get_slice("midcap_liquid_5b")
@@ -86,6 +84,7 @@ def run_cross_sectional_ablation(
     newey_west_lag: int = 3,
     hgbr_min_samples_leaf: int = DEFAULT_HGBR_MIN_SAMPLES_LEAF,
     random_state: int = MODEL_RANDOM_STATE,
+    auxiliary_rate_panel: AuxiliaryRatePanel | None = None,
 ) -> dict[str, ModelCVOutcome]:
     """Run controlled cross-sectional ablation on Purged Time-Block, Unseen-Issuer, and Expanding Walk-Forward CV."""
     if dataset.n_rows == 0:
@@ -150,64 +149,29 @@ def run_cross_sectional_ablation(
 
     def _eval_rep(scores: FloatArray, lbls: IntArray) -> Any:
         return evaluate_cv_predictions(
-            decision_dates=dataset.decision_dates,
-            cohort_ids=dataset.cohorts,
-            issuer_ids=dataset.security_ids,
-            predictions=scores,
-            forward_returns=dataset.forward_returns,
-            spy_returns=dataset.spy_returns,
-            equal_rank_24_scores=dataset.equal_rank_24,
-            top_k=top_k,
-            min_stocks_per_date=min_stocks_per_date,
-            newey_west_lag=newey_west_lag,
-            fold_labels=lbls.tolist(),
+            decision_dates=dataset.decision_dates, cohort_ids=dataset.cohorts, issuer_ids=dataset.security_ids,
+            predictions=scores, forward_returns=dataset.forward_returns, spy_returns=dataset.spy_returns,
+            equal_rank_24_scores=dataset.equal_rank_24, top_k=top_k, min_stocks_per_date=min_stocks_per_date,
+            newey_west_lag=newey_west_lag, fold_labels=lbls.tolist(),
         )
 
     def _package(
-        model_name: str,
-        feat_names: tuple[str, ...],
-        cohort_vocab: tuple[str, ...] | None,
-        contract_sha: str,
-        tb_scores: FloatArray,
-        iss_scores: FloatArray,
-        wf_scores: FloatArray,
-        tb_lbls: IntArray,
-        iss_lbls: IntArray,
-        wf_lbls: IntArray,
-        est: Any,
-        feat_mat: FloatArray,
+        model_name: str, feat_names: tuple[str, ...], cohort_vocab: tuple[str, ...] | None,
+        contract_sha: str, tb_scores: FloatArray, iss_scores: FloatArray, wf_scores: FloatArray,
+        tb_lbls: IntArray, iss_lbls: IntArray, wf_lbls: IntArray, est: Any, feat_mat: FloatArray,
     ) -> ModelCVOutcome:
-        tb_rep = _eval_rep(tb_scores, tb_lbls)
-        iss_rep = _eval_rep(iss_scores, iss_lbls)
-        wf_rep = _eval_rep(wf_scores, wf_lbls)
-        m5b_tb = _evaluate_midcap_5b_slice(
-            dataset, tb_scores, tb_lbls, top_k=top_k, min_stocks_per_date=min_stocks_per_date, newey_west_lag=newey_west_lag
-        )
-        m5b_iss = _evaluate_midcap_5b_slice(
-            dataset, iss_scores, iss_lbls, top_k=top_k, min_stocks_per_date=min_stocks_per_date, newey_west_lag=newey_west_lag
-        )
-        m5b_wf = _evaluate_midcap_5b_slice(
-            dataset, wf_scores, wf_lbls, top_k=top_k, min_stocks_per_date=min_stocks_per_date, newey_west_lag=newey_west_lag
-        )
+        tb_rep, iss_rep, wf_rep = _eval_rep(tb_scores, tb_lbls), _eval_rep(iss_scores, iss_lbls), _eval_rep(wf_scores, wf_lbls)
+        m5b_kw: dict[str, Any] = {"top_k": top_k, "min_stocks_per_date": min_stocks_per_date, "newey_west_lag": newey_west_lag}
+        m5b_tb = _evaluate_midcap_5b_slice(dataset, tb_scores, tb_lbls, **m5b_kw)
+        m5b_iss = _evaluate_midcap_5b_slice(dataset, iss_scores, iss_lbls, **m5b_kw)
+        m5b_wf = _evaluate_midcap_5b_slice(dataset, wf_scores, wf_lbls, **m5b_kw)
         return ModelCVOutcome(
-            model_name=model_name,
-            feature_names=feat_names,
-            cohort_vocabulary=cohort_vocab,
-            feature_contract_sha256=contract_sha,
-            oos_time_block_scores=tb_scores,
-            oos_unseen_issuer_scores=iss_scores,
-            fold_time_block=tb_lbls,
-            fold_unseen_issuer=iss_lbls,
-            time_block_report=tb_rep,
-            unseen_issuer_report=iss_rep,
-            midcap_5b_time_block_slice=m5b_tb,
-            midcap_5b_unseen_issuer_slice=m5b_iss,
-            oos_walk_forward_scores=wf_scores,
-            fold_walk_forward=wf_lbls,
-            walk_forward_report=wf_rep,
-            midcap_5b_walk_forward_slice=m5b_wf,
-            fitted_estimator=est,
-            feature_matrix=feat_mat,
+            model_name=model_name, feature_names=feat_names, cohort_vocabulary=cohort_vocab,
+            feature_contract_sha256=contract_sha, oos_time_block_scores=tb_scores, oos_unseen_issuer_scores=iss_scores,
+            fold_time_block=tb_lbls, fold_unseen_issuer=iss_lbls, time_block_report=tb_rep, unseen_issuer_report=iss_rep,
+            midcap_5b_time_block_slice=m5b_tb, midcap_5b_unseen_issuer_slice=m5b_iss, oos_walk_forward_scores=wf_scores,
+            fold_walk_forward=wf_lbls, walk_forward_report=wf_rep, midcap_5b_walk_forward_slice=m5b_wf,
+            fitted_estimator=est, feature_matrix=feat_mat,
         )
 
     outcomes: dict[str, ModelCVOutcome] = {}
@@ -217,18 +181,9 @@ def run_cross_sectional_ablation(
     eq_mat = dataset.base_features[:, eq_col_idx]
     eq_sha = compute_feature_contract_sha256(eq_feat_names, cohort_vocabulary=None)
     outcomes["equal_rank_24"] = _package(
-        "equal_rank_24",
-        eq_feat_names,
-        None,
-        eq_sha,
-        dataset.equal_rank_24.copy(),
-        dataset.equal_rank_24.copy(),
-        _mask_wf_scores(dataset.equal_rank_24),
-        tb_fold_labels.copy(),
-        iss_fold_labels.copy(),
-        wf_fold_labels.copy(),
-        ZeroFitBaselineEstimator(feature_names=eq_feat_names, random_state=random_state),
-        eq_mat,
+        "equal_rank_24", eq_feat_names, None, eq_sha, dataset.equal_rank_24.copy(), dataset.equal_rank_24.copy(),
+        _mask_wf_scores(dataset.equal_rank_24), tb_fold_labels.copy(), iss_fold_labels.copy(), wf_fold_labels.copy(),
+        ZeroFitBaselineEstimator(feature_names=eq_feat_names, random_state=random_state), eq_mat,
     )
 
     def _rank_target_for_indices(idx: IntArray) -> FloatArray:
@@ -306,35 +261,52 @@ def run_cross_sectional_ablation(
         stage1_bn.reshape(-1, 1),
     )
 
-    s2_names = ("stage1_beta_neutral", *dataset.sec_feature_names)
-    x_s2 = np.column_stack([stage1_bn, dataset.sec_features])
+    has_rate = dataset.rate_features is not None and dataset.rate_features.shape[1] > 0
+    n_sec_cols = len(dataset.sec_feature_names)
+    sec_idx = tuple(range(1, 1 + n_sec_cols))
+    rate_idx = tuple(range(1 + n_sec_cols, 1 + n_sec_cols + len(dataset.rate_feature_names))) if has_rate else ()
+    s2_names = (
+        ("stage1_beta_neutral", *dataset.sec_feature_names, *dataset.rate_feature_names)
+        if has_rate
+        else ("stage1_beta_neutral", *dataset.sec_feature_names)
+    )
+    x_s2 = (
+        np.column_stack([stage1_bn, dataset.sec_features, dataset.rate_features])
+        if (has_rate and dataset.rate_features is not None)
+        else np.column_stack([stage1_bn, dataset.sec_features])
+    )
     s2_sha = compute_feature_contract_sha256(s2_names, cohort_vocabulary=None)
+    eff_aux = auxiliary_rate_panel if has_rate else None
 
-    def _s2_ridge_factory() -> _FitPredictEstimator:
+    def _s2_ridge_factory() -> Stage2ResidualEstimator:
         return Stage2ResidualEstimator(
             residual_estimator=_make_ridge_pipeline(alpha=STAGE2_RIDGE_ALPHA),
             stage1_feature_index=0,
+            residual_feature_indices=sec_idx,
+            rate_feature_indices=rate_idx,
+            rate_ridge_alpha=50.0,
+            rate_blend=1.5,
             feature_names=s2_names,
         )
 
     def _bn_target_for_indices(idx: IntArray) -> FloatArray:
         return compute_factor_neutral_rank_target(
-            dataset.forward_returns[idx],
-            [dataset.decision_dates[int(i)] for i in idx],
-            [dataset.cohorts[int(i)] for i in idx],
-            [dataset.sectors[int(i)] for i in idx],
-            beta_vec[idx],
-            ivol_vec[idx],
+            dataset.forward_returns[idx], [dataset.decision_dates[int(i)] for i in idx],
+            [dataset.cohorts[int(i)] for i in idx], [dataset.sectors[int(i)] for i in idx],
+            beta_vec[idx], ivol_vec[idx],
         )
 
-    tb_s2r, tb_s2r_lbl, s2r_est = _fit_predict_folds(
-        x_s2, y_bn_rank, tb_folds, _s2_ridge_factory, train_target_builder=_bn_target_for_indices
+    tb_s2r, tb_s2r_lbl, s2r_est = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, tb_folds, _s2_ridge_factory, dataset=dataset, split_kind="time_block",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
-    iss_s2r, iss_s2r_lbl, _ = _fit_predict_folds(
-        x_s2, y_bn_rank, issuer_folds, _s2_ridge_factory, train_target_builder=_bn_target_for_indices
+    iss_s2r, iss_s2r_lbl, _ = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, issuer_folds, _s2_ridge_factory, dataset=dataset, split_kind="unseen_issuer",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
-    wf_s2r, wf_s2r_lbl, _ = _fit_predict_folds(
-        x_s2, y_bn_rank, wf_folds, _s2_ridge_factory, train_target_builder=_bn_target_for_indices
+    wf_s2r, wf_s2r_lbl, _ = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, wf_folds, _s2_ridge_factory, dataset=dataset, split_kind="walk_forward",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
     outcomes["stage2_bn_sec_ridge"] = _package(
         "stage2_bn_sec_ridge", s2_names, None, s2_sha,
@@ -343,23 +315,27 @@ def run_cross_sectional_ablation(
 
     s2_hgbr_min_leaf = min(120, max(5, (hgbr_min_samples_leaf * 3) // 2))
 
-    def _s2_hgbr_factory() -> _FitPredictEstimator:
+    def _s2_hgbr_factory() -> Stage2ResidualEstimator:
         return Stage2ResidualEstimator(
             residual_estimator=NanSafeHistGradientBoostingRegressor(
                 max_depth=2, learning_rate=0.03, max_iter=80,
                 min_samples_leaf=s2_hgbr_min_leaf, l2_regularization=20.0, random_state=random_state,
             ),
-            stage1_feature_index=0, feature_names=s2_names,
+            stage1_feature_index=0, residual_feature_indices=sec_idx,
+            rate_feature_indices=rate_idx, rate_ridge_alpha=50.0, rate_blend=1.5, feature_names=s2_names,
         )
 
-    tb_s2h, tb_s2h_lbl, s2h_est = _fit_predict_folds(
-        x_s2, y_bn_rank, tb_folds, _s2_hgbr_factory, train_target_builder=_bn_target_for_indices
+    tb_s2h, tb_s2h_lbl, s2h_est = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, tb_folds, _s2_hgbr_factory, dataset=dataset, split_kind="time_block",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
-    iss_s2h, iss_s2h_lbl, _ = _fit_predict_folds(
-        x_s2, y_bn_rank, issuer_folds, _s2_hgbr_factory, train_target_builder=_bn_target_for_indices
+    iss_s2h, iss_s2h_lbl, _ = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, issuer_folds, _s2_hgbr_factory, dataset=dataset, split_kind="unseen_issuer",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
-    wf_s2h, wf_s2h_lbl, _ = _fit_predict_folds(
-        x_s2, y_bn_rank, wf_folds, _s2_hgbr_factory, train_target_builder=_bn_target_for_indices
+    wf_s2h, wf_s2h_lbl, _ = _fit_predict_stage2_folds(
+        x_s2, y_bn_rank, wf_folds, _s2_hgbr_factory, dataset=dataset, split_kind="walk_forward",
+        auxiliary_rate_panel=eff_aux, train_target_builder=_bn_target_for_indices,
     )
     outcomes["stage2_bn_sec_hgbr"] = _package(
         "stage2_bn_sec_hgbr", s2_names, None, s2_sha,

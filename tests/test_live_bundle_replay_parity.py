@@ -23,13 +23,14 @@ from market_predictor.cohorts.training import (
     SEC_CROSS_SECTIONAL_FEATURE_NAMES,
     THREE_COHORT_NAMES,
     CohortBundlePayload,
+    build_auxiliary_rate_transmission_panel,
     build_cross_sectional_dataset_from_panel,
     compute_feature_contract_sha256,
     run_cross_sectional_ablation,
     write_three_cohort_bundle,
 )
 from market_predictor.core.run_config import MidcapLiquidRunConfig, Sp500TwoSignalRunConfig
-from market_predictor.evidence.paths import EvidencePaths
+from market_predictor.evidence.paths import EvidencePaths, resolve_relocatable_path
 from market_predictor.features.live_cohorts import (
     LIVE_STAGE2_FEATURE_NAMES,
     LiveSecCorpus,
@@ -112,6 +113,14 @@ def _make_full_company_facts(
                 "OperatingIncomeLoss": {"units": {"USD": op_rows}},
                 "NetIncomeLoss": {"units": {"USD": ni_rows}},
                 "NetCashProvidedByUsedInOperatingActivities": {"units": {"USD": ocf_rows}},
+                "PaymentsToAcquirePropertyPlantAndEquipment": {
+                    "units": {"USD": [{**r, "val": r["val"] * 0.25} for r in ocf_rows]}
+                },
+                "CashAndCashEquivalentsAtCarryingValue": {
+                    "units": {"USD": [{**r, "val": r["val"] * 0.15} for r in ast_rows]}
+                },
+                "LongTermDebt": {"units": {"USD": [{**r, "val": r["val"] * 0.35} for r in ast_rows]}},
+                "InterestExpense": {"units": {"USD": [{**r, "val": r["val"] * 0.18} for r in op_rows]}},
                 "Assets": {"units": {"USD": ast_rows}},
                 "StockholdersEquity": {"units": {"USD": eq_rows}},
             },
@@ -274,6 +283,25 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
     filings_clean[sids[5]].append(SecFilingRecord(sec_form="SC 13D", available_at_utc=pre_oos_dt, accession_number="acc-13d"))
     ev8k_clean[sids[6]].append((pre_oos_dt, "2.02"))
     facts_clean = {ciks[i]: _make_full_company_facts(shares=shares_map[i], filed_dates=filed_quarters) for i in range(n_sec)}
+    fred_clean_dir = tmp_path / "fred_clean"
+    fred_poison_dir = tmp_path / "fred_poison"
+    fred_clean_dir.mkdir(parents=True, exist_ok=True)
+    fred_poison_dir.mkdir(parents=True, exist_ok=True)
+    fred_clean_rows: list[dict[str, Any]] = []
+    fred_poison_rows: list[dict[str, Any]] = []
+    for k_idx, d_avail in enumerate(days):
+        mult = 95.0 if d_avail > oos_date else 1.0
+        for s_id, base_v, step_v in (
+            ("DFII10", 0.6, 0.004),
+            ("T10YIE", 2.0, 0.001),
+            ("DGS10", 2.6, 0.005),
+            ("DGS2", 1.1, 0.005),
+            ("DFF", 0.8, 0.003),
+        ):
+            fred_clean_rows.append({"series_id": s_id, "available_date": d_avail, "value": base_v + step_v * k_idx})
+            fred_poison_rows.append({"series_id": s_id, "available_date": d_avail, "value": (base_v + step_v * k_idx) * mult})
+    pd.DataFrame(fred_clean_rows).to_parquet(fred_clean_dir / "fred_macro_observations.parquet", index=False)
+    pd.DataFrame(fred_poison_rows).to_parquet(fred_poison_dir / "fred_macro_observations.parquet", index=False)
 
     train_panel = ResearchPanel(
         sessions=sessions_np[: train_end_row + 1], security_ids=sids,
@@ -286,14 +314,22 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
         development_end=days[train_end_row],
     )
     sid_to_tk = dict(zip(sids, tickers, strict=True))
+    train_cache: dict[str, Any] = {}
     train_ds, _ = build_cross_sectional_dataset_from_panel(
         train_panel, unadjusted_close=unadj[: train_end_row + 1], sp500_member_mask=sp_mask[: train_end_row + 1],
         submissions_meta=meta, sec_filings_by_sid=filings_clean, sec_8k_events_by_sid=ev8k_clean,
         company_facts_loader=lambda c: facts_clean.get(c), ticker_lookup=lambda sid, _d: sid_to_tk[sid],
-        horizon_sessions=10, decision_start=days[260],
+        horizon_sessions=10, decision_start=days[260], precomputed_panel_cache=train_cache, fred_dir=fred_clean_dir,
     )
+    aux_train_rate = build_auxiliary_rate_transmission_panel(
+        train_panel, unadjusted_close=unadj[: train_end_row + 1], sp500_member_mask=sp_mask[: train_end_row + 1],
+        company_facts_loader=lambda c: facts_clean.get(c), fred_dir=fred_clean_dir,
+        precomputed_panel_cache=train_cache, horizon_sessions=10, min_stocks_per_date=3,
+    )
+    assert aux_train_rate is not None
     train_outcomes = run_cross_sectional_ablation(
-        train_ds, n_splits=3, embargo_sessions=10, min_stocks_per_date=3, top_k=3, hgbr_min_samples_leaf=4,
+        train_ds, n_splits=3, embargo_sessions=10, min_stocks_per_date=3, top_k=3,
+        hgbr_min_samples_leaf=4, auxiliary_rate_panel=aux_train_rate,
     )
     best_sp = train_outcomes["sp500_continuous_momentum_two_signal"]
     best_mc = train_outcomes["stage2_bn_sec_ridge"]
@@ -353,7 +389,7 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
         full_clean_panel, unadjusted_close=unadj, sp500_member_mask=sp_mask,
         submissions_meta=meta, sec_filings_by_sid=filings_clean, sec_8k_events_by_sid=ev8k_clean,
         company_facts_loader=lambda c: facts_clean.get(c), ticker_lookup=lambda sid, _d: sid_to_tk[sid],
-        horizon_sessions=10, decision_start=oos_date,
+        horizon_sessions=10, decision_start=oos_date, fred_dir=fred_clean_dir,
     )
     oos_iso = oos_date.isoformat()
     ref_rows_idx = [i for i, d in enumerate(ref_ds.decision_dates) if d == oos_iso]
@@ -366,7 +402,11 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
     ref_x_raw = np.concatenate([ref_ds.base_features, ref_ds.sec_features], axis=1)
     sp_col_idx = [full_raw_names.index(nm) for nm in best_sp.feature_names]
     assert ref_ds.stage1_beta_neutral is not None
-    ref_x_s2 = np.column_stack([ref_ds.stage1_beta_neutral, ref_ds.sec_features])
+    ref_x_s2 = (
+        np.column_stack([ref_ds.stage1_beta_neutral, ref_ds.sec_features, ref_ds.rate_features])
+        if ref_ds.rate_features is not None
+        else np.column_stack([ref_ds.stage1_beta_neutral, ref_ds.sec_features])
+    )
     ref_sp_scores = {
         ref_ds.tickers[i]: float(best_sp.fitted_estimator.predict(ref_x_raw[i : i + 1, sp_col_idx])[0])
         for i in ref_rows_idx if ref_ds.cohorts[i] == "sp500"
@@ -416,6 +456,7 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
         submissions_meta=meta, sec_filings_by_sid=filings_poison, sec_8k_events_by_sid=ev8k_poison,
         company_facts_loader=lambda c: facts_poison.get(c),
         ticker_to_cik=dict(zip(tickers, ciks, strict=True)), sec_queried_sids=frozenset(sids),
+        fred_dir=fred_poison_dir,
     )
     si_df = pd.DataFrame([
         *[{
@@ -491,8 +532,10 @@ def test_dated_replay_parity_reproduces_oos_scores_ranks_exclusions_and_weights_
 
 
 @pytest.mark.skipif(
-    not (REPO_ROOT / DEFAULT_BUNDLE_DIR / "manifest.json").is_file()
-    or not (REPO_ROOT / "data/research/research_lane/wider_us_universe/roster_spans.parquet").is_file(),
+    not (resolve_relocatable_path(REPO_ROOT, DEFAULT_BUNDLE_DIR) / "manifest.json").is_file()
+    or not resolve_relocatable_path(
+        REPO_ROOT, "data/research/research_lane/wider_us_universe/roster_spans.parquet"
+    ).is_file(),
     reason="Real retained three_cohort_v1 bundle and wider_us_universe data not present in this checkout",
 )
 def test_real_three_cohort_v1_historical_date_replay_parity(tmp_path: Path) -> None:
@@ -505,7 +548,7 @@ def test_real_three_cohort_v1_historical_date_replay_parity(tmp_path: Path) -> N
     )
     from market_predictor.cohorts.training.wider_panel_loader import WIDER_UNIVERSE_DIRECTORY, load_wider_universe_data
 
-    real_bundle = REPO_ROOT / DEFAULT_BUNDLE_DIR
+    real_bundle = resolve_relocatable_path(REPO_ROOT, DEFAULT_BUNDLE_DIR)
     sp_oos = pd.read_parquet(real_bundle / "sp500" / "oos_predictions.parquet")
     mc_oos = pd.read_parquet(real_bundle / "midcap_liquid" / "oos_predictions.parquet")
     target_iso = sorted(set(sp_oos["decision_date"].astype(str)) & set(mc_oos["decision_date"].astype(str)))[-1]
@@ -520,6 +563,8 @@ def test_real_three_cohort_v1_historical_date_replay_parity(tmp_path: Path) -> N
         wider_data.all_8k_events, wider_dir / "wider_non8k_catalysts.parquet", development_end=target_day
     )
     facts_loader = _make_company_facts_loader(wider_data.company_facts_paths)
+    fred_cand = resolve_relocatable_path(REPO_ROOT, "data/raw/free_feeds/macro_regime/fred")
+    fred_dir = fred_cand if fred_cand.is_dir() else None
 
     live_slice = compute_live_cross_sectional_slice_from_panel(
         wider_data.panel, decision_date=target_day, unadjusted_close=wider_data.unadjusted_close,
@@ -527,7 +572,7 @@ def test_real_three_cohort_v1_historical_date_replay_parity(tmp_path: Path) -> N
         sec_filings_by_sid=filings_by_sid, sec_8k_events_by_sid=ev_8k_by_sid,
         company_facts_loader=facts_loader, ticker_lookup=ticker_lookup,
         sec_queried_sids=None, allow_screener_market_cap_fallback=False,
-        exclude_binary_biotech_from_midcap=False,
+        exclude_binary_biotech_from_midcap=False, fred_dir=fred_dir,
     )
 
     sp_sub = sp_oos.loc[sp_oos["decision_date"].astype(str) == target_iso].set_index("security_id")

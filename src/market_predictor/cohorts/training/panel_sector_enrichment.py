@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -13,7 +14,7 @@ from market_predictor.catalysts.sec_filings.content_features import (
     SecFilingRecord,
     compute_causal_fundamental_surprise,
 )
-from market_predictor.cohorts.training.contracts import BoolArray, FloatArray, IntArray
+from market_predictor.cohorts.training.contracts import BoolArray, FloatArray, IntArray, _session_iso_strings
 from market_predictor.cohorts.training.matrix_features import (
     _compute_trailing_median_dv_20d_matrix,
     _compute_trailing_realized_vol_20d_matrix,
@@ -23,6 +24,12 @@ from market_predictor.features.fundamentals import (
     IssuerFacts,
     build_quality_and_market_cap,
     keep_filed_by,
+)
+from market_predictor.features.macro_regime import (
+    IssuerBalanceSheetTimeline,
+    compute_rate_transmission_matrix_for_rows,
+    extract_issuer_rate_balance_sheet_timeline,
+    load_causal_fred_rate_panel,
 )
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.universe.operating_stocks import (
@@ -172,7 +179,8 @@ def _extract_issuer_company_facts_features(
     sec_filings_by_sid: Mapping[str, Sequence[SecFilingRecord]],
     company_facts_loader: Callable[[str], Mapping[str, Any] | None],
     precomputed_panel_cache: dict[str, Any] | None,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, BoolArray, list[list[str | None]], FloatArray]:
+    fred_dir: Path | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, BoolArray, list[list[str | None]], FloatArray, FloatArray | None]:
     n_sess, n_sec = len(panel.sessions), len(panel.security_ids)
     n_samp = int(sample_rows.size)
     causal_shares_samp = np.full((n_samp, n_sec), np.nan, dtype=np.float64)
@@ -185,6 +193,11 @@ def _extract_issuer_company_facts_features(
     last_filed_iso = panel.development_end.isoformat()
     slim_facts_by_cik: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = (
         precomputed_panel_cache.setdefault("slim_facts_by_cik", {})
+        if precomputed_panel_cache is not None
+        else {}
+    )
+    rate_timelines_by_col: dict[int, IssuerBalanceSheetTimeline] = (
+        precomputed_panel_cache.setdefault("rate_timelines_by_col", {})
         if precomputed_panel_cache is not None
         else {}
     )
@@ -216,6 +229,10 @@ def _extract_issuer_company_facts_features(
                 del payload
                 if precomputed_panel_cache is not None:
                     slim_facts_by_cik[cik] = (slim_classify, slim_numeric)
+            if col_i not in rate_timelines_by_col and slim_numeric is not None:
+                rate_timelines_by_col[col_i] = extract_issuer_rate_balance_sheet_timeline(
+                    slim_numeric, max_filed_iso=last_filed_iso
+                )
 
         filings_list = sec_filings_by_sid.get(sid, ())
         dated_forms_for_sid: list[tuple[str, date]] = [
@@ -269,6 +286,25 @@ def _extract_issuer_company_facts_features(
     issuer_facts_cache.clear()
     gc.collect()
 
+    rate_samp: FloatArray | None = None
+    if fred_dir is not None:
+        session_isos = _session_iso_strings(verified_panel.sessions)
+        fred_panel = (
+            precomputed_panel_cache.get("fred_rate_panel")
+            if precomputed_panel_cache is not None and "fred_rate_panel" in precomputed_panel_cache
+            else load_causal_fred_rate_panel(fred_dir, session_isos, max_cutoff_iso=last_filed_iso)
+        )
+        if precomputed_panel_cache is not None:
+            precomputed_panel_cache["fred_rate_panel"] = fred_panel
+        if fred_panel is not None:
+            rate_samp = compute_rate_transmission_matrix_for_rows(
+                verified_panel,
+                sample_rows=sample_rows,
+                session_isos=session_isos,
+                fred_panel=fred_panel,
+                timelines_by_col=rate_timelines_by_col,
+            )
+
     return (
         causal_shares_samp,
         sue_samp,
@@ -277,6 +313,7 @@ def _extract_issuer_company_facts_features(
         is_us_common_samp,
         class_reason_samp,
         quality_slow_mat,
+        rate_samp,
     )
 
 

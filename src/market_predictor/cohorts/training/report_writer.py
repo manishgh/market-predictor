@@ -24,6 +24,7 @@ from market_predictor.cohorts.training.contracts import (
     PortfolioAuditOutcome,
 )
 from market_predictor.cohorts.training.portfolio_evaluation import portfolio_audit_to_dict
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.evidence.trial_log import append_trial
 from market_predictor.modeling.bundles import (
     THREE_COHORT_BUNDLE_SCHEMA,
@@ -265,6 +266,7 @@ def write_training_report_and_trial_log(
     bundle_manifest: dict[str, Any],
     verification: dict[str, Any],
     input_hashes: dict[str, str],
+    data_root: Path | None = None,
 ) -> dict[str, Any]:
     """Write ``report.json``, plain-English ``summary.md``, and append one immutable trial-log line."""
     report: dict[str, Any] = {
@@ -342,7 +344,7 @@ def write_training_report_and_trial_log(
     _write_text_atomic(summary_md_path, render_plain_english_summary(report))
 
     append_trial(
-        project_root / TRIAL_LOG_REL_PATH,
+        resolve_relocatable_path(project_root, TRIAL_LOG_REL_PATH, data_root=data_root),
         root=project_root,
         command=COMMAND_NAME,
         output=report_json_path,

@@ -25,6 +25,7 @@ from market_predictor.cohorts.shadow.snapshot_reader import (
     verify_shadow_snapshot,
 )
 from market_predictor.core.calendar import MARKET_TIMEZONE, resolve_xnys_session_clock
+from market_predictor.evidence.paths import resolve_relocatable_path
 from market_predictor.features.fundamentals import evaluate_fundamental_signal
 from market_predictor.features.signals import (
     combine_two_signals,
@@ -210,18 +211,18 @@ class ThreeCohortResearchService:
     ) -> None:
         self.repository_root = repository_root.resolve()
         if bundle_dir is None:
-            resolved_bundle = (self.repository_root / DEFAULT_BUNDLE_DIR).resolve()
+            resolved_bundle = resolve_relocatable_path(self.repository_root, DEFAULT_BUNDLE_DIR).resolve()
         elif bundle_dir.is_absolute():
             resolved_bundle = bundle_dir.resolve()
         else:
-            resolved_bundle = (self.repository_root / bundle_dir).resolve()
+            resolved_bundle = resolve_relocatable_path(self.repository_root, bundle_dir).resolve()
         self.bundle_dir = resolved_bundle
         if shadow_dir is None:
-            resolved_shadow = (self.repository_root / DEFAULT_SHADOW_DIR).resolve()
+            resolved_shadow = resolve_relocatable_path(self.repository_root, DEFAULT_SHADOW_DIR).resolve()
         elif shadow_dir.is_absolute():
             resolved_shadow = shadow_dir.resolve()
         else:
-            resolved_shadow = (self.repository_root / shadow_dir).resolve()
+            resolved_shadow = resolve_relocatable_path(self.repository_root, shadow_dir).resolve()
         self.shadow_dir = resolved_shadow
 
     def cohort_states(self) -> list[dict[str, Any]]:
