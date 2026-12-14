@@ -23,7 +23,7 @@ RUN_CONFIG_SCHEMA: Final[Literal["market_predictor.run_config.v1"]] = "market_pr
 MIN_FORWARD_EXCLUSION_DATE: Final[date] = date(2026, 7, 9)
 
 MacroStressShieldMode = Literal["none", "vix_1d", "macro_2of3"]
-DefensiveAsset = Literal["SPY", "SGOV"]
+DefensiveAsset = Literal["SPY", "SGOV", "CASH"]
 
 TConfig = TypeVar("TConfig", bound="BaseRunConfig")
 
@@ -125,6 +125,9 @@ class MidcapLiquidRunConfig(BaseRunConfig):
     enable_vix_panic_shield: bool = True
     macro_stress_shield_mode: MacroStressShieldMode = "macro_2of3"
     defensive_asset: DefensiveAsset = "SPY"
+    enable_mid_tranche_macro_exit: bool = False
+    stop_loss_atr_multiple: float | None = Field(default=3.0, gt=0.0, le=20.0)
+    enable_mid_hold_dilutive_exit: bool = True
     max_finra_days_to_cover: float | None = 10.0
     cost_bps_per_side: float = Field(default=5.0, ge=0.0, le=200.0)
     stress_cost_bps_per_side: float = Field(default=25.0, ge=0.0, le=200.0)

@@ -8,8 +8,6 @@ from typing import Literal
 import numpy as np
 
 from market_predictor.cohorts.training.contracts import (
-    PRIMARY_MIDCAP_PORTFOLIO_KEY,
-    STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
     BoolArray,
     CrossSectionalDataset,
     EarningsDataset,
@@ -17,6 +15,7 @@ from market_predictor.cohorts.training.contracts import (
     ModelCVOutcome,
     PortfolioAuditOutcome,
 )
+from market_predictor.cohorts.training.midcap_risk_overlays import build_midcap_guarded_portfolio_specs
 from market_predictor.cohorts.training.portfolio_evaluation import (
     _build_scheduled_positions_from_arrays,
     run_audited_portfolio_simulation,
@@ -50,6 +49,8 @@ def evaluate_cross_sectional_portfolios(
     sim_open: FloatArray | None = None,
     sim_spy_open: FloatArray | None = None,
     sim_unadjusted_prices: FloatArray | None = None,
+    decision_atr14_pcts: FloatArray | None = None,
+    adverse_filing_exit_keys: frozenset[tuple[str, str]] | None = None,
 ) -> dict[str, PortfolioAuditOutcome]:
     """Run all standalone, Core-70/30, hysteresis-buffered, VIX-shield, macro-shield, and DTC-guarded portfolios."""
     cost_cs_stress = CostModel(sp500_cost_bps=10.0, midcap_cost_bps=25.0, spy_cost_bps=2.0)
@@ -99,7 +100,8 @@ def evaluate_cross_sectional_portfolios(
             entry_dates=cs_21_dataset.entry_dates, exit_dates=cs_21_dataset.exit_dates,
             security_ids=cs_21_dataset.security_ids, tickers=cs_21_dataset.tickers,
             cohorts=cs_21_dataset.cohorts, scores=scores, binary_biotech=cs_21_dataset.binary_biotech,
-            entry_unadjusted_prices=cs_21_dataset.entry_unadjusted_prices, row_mask=mask,
+            entry_unadjusted_prices=cs_21_dataset.entry_unadjusted_prices,
+            entry_atr_14_pcts=decision_atr14_pcts, row_mask=mask,
         )
 
     sp500_candidates = _cands(best_sp500.oos_time_block_scores, sp500_mask)
@@ -248,45 +250,19 @@ def evaluate_cross_sectional_portfolios(
                 )
             mid2b_dtc_guarded_candidates = _cands(best_midcap.oos_time_block_scores, mid2b_mask & dtc_pass_mask)
             specs.extend(
-                [
-                    (
-                        PRIMARY_MIDCAP_PORTFOLIO_KEY,
-                        (
-                            f"100% Mid-Cap Standalone ($2B floor, {best_midcap.model_name}, hold_rank_buffer=50) "
-                            "with causal Macro 2-of-3 -> SPY shield and fail-closed FINRA DTC <= 10d guard "
-                            "at realistic Alpaca execution costs ($0 commission + 5 bps slippage/side)."
-                        ),
-                        mid2b_dtc_guarded_candidates,
-                        midcap_standalone_buffered_cfg,
-                        macro_park_entry_dates,
-                        cost_alpaca_realistic,
-                    ),
-                    (
-                        STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
-                        (
-                            f"100% Mid-Cap Standalone ($2B floor, {best_midcap.model_name}, hold_rank_buffer=50) "
-                            "with causal Macro 2-of-3 -> SPY shield and fail-closed FINRA DTC <= 10d guard "
-                            "at conservative 25 bps/side stress costs."
-                        ),
-                        mid2b_dtc_guarded_candidates,
-                        midcap_standalone_buffered_cfg,
-                        macro_park_entry_dates,
-                        cost_cs_stress,
-                    ),
-                    (
-                        "core_70_spy_30_midcap_buffered_macro_2of3_dtc_veto",
-                        (
-                            f"Reference 70% SPY + 30% mid-cap liquid ($2B, {best_midcap.model_name}, hold_rank_buffer=50) "
-                            "with causal Macro 2-of-3 -> SPY shield and FINRA DTC <= 10d guard (25 bps/side)."
-                        ),
-                        mid2b_dtc_guarded_candidates,
-                        midcap_core_buffered_cfg,
-                        macro_park_entry_dates,
-                        cost_cs_stress,
-                    ),
-                ]
+                build_midcap_guarded_portfolio_specs(
+                    model_name=best_midcap.model_name,
+                    candidates=mid2b_dtc_guarded_candidates,
+                    macro_park_entry_dates=macro_park_entry_dates,
+                    cost_alpaca_realistic=cost_alpaca_realistic,
+                    cost_cs_stress=cost_cs_stress,
+                    has_atr_stop=decision_atr14_pcts is not None,
+                    has_adverse_filing_exit=bool(adverse_filing_exit_keys),
+                )
             )
 
+    daily_stress = macro_2of3_stress_dates if macro_2of3_stress_dates is not None else frozenset()
+    filing_exits = adverse_filing_exit_keys if adverse_filing_exit_keys is not None else frozenset()
     for label, desc, cands, cfg, park_dates, cost_m in specs:
         portfolios[label] = run_audited_portfolio_simulation(
             label=label,
@@ -304,6 +280,8 @@ def evaluate_cross_sectional_portfolios(
             open_prices=sim_open,
             spy_open=sim_spy_open,
             unadjusted_prices=sim_unadjusted_prices,
+            causal_daily_stress_dates=daily_stress,
+            adverse_filing_exit_keys=filing_exits,
         )
     return portfolios
 

@@ -22,6 +22,7 @@ from market_predictor.modeling.portfolio.contracts import (
 )
 from market_predictor.modeling.portfolio.cost_model import DEFAULT_COST_MODEL, CostModel
 from market_predictor.modeling.portfolio.hysteresis_rebalance import _execute_hysteresis_rebalance
+from market_predictor.modeling.portfolio.intra_window_exits import _process_mid_tranche_risk_exits
 from market_predictor.modeling.portfolio.performance_metrics import (
     _build_simulation_result,
     _is_valid_price,
@@ -193,31 +194,22 @@ def simulate_funded_portfolio(
     open_prices: FloatArray | None = None,
     spy_open: FloatArray | None = None,
     unadjusted_prices: FloatArray | None = None,
+    causal_daily_stress_dates: frozenset[str] = frozenset(),
+    adverse_filing_exit_keys: frozenset[tuple[str, str]] = frozenset(),
 ) -> PortfolioSimulationResult:
     """Run exact cash-and-shares simulation (executing at open when ``open_prices`` provided, marking daily close)."""
     (
-        session_tuple,
-        spy_arr,
-        spy_exec_arr,
-        sec_to_col,
-        close_arr,
-        exec_arr,
-        unadj_arr,
-        candidates_by_entry,
-        settlements_by_sid,
+        session_tuple, spy_arr, spy_exec_arr, sec_to_col, close_arr, exec_arr, unadj_arr,
+        candidates_by_entry, settlements_by_sid,
     ) = _validate_inputs(
-        sessions=sessions,
-        spy_close=spy_close,
-        security_ids=security_ids,
-        close_prices=close_prices,
-        candidates=candidates,
-        settlements=settlements,
-        open_prices=open_prices,
-        spy_open=spy_open,
+        sessions=sessions, spy_close=spy_close, security_ids=security_ids, close_prices=close_prices,
+        candidates=candidates, settlements=settlements, open_prices=open_prices, spy_open=spy_open,
         unadjusted_prices=unadjusted_prices,
     )
     for park_date in sorted(regime_park_dates):
         _validate_iso_date(park_date, "regime_park_dates")
+    for stress_date in sorted(causal_daily_stress_dates):
+        _validate_iso_date(stress_date, "causal_daily_stress_dates")
 
     n_sessions = len(session_tuple)
     spy_rate = cost_model.one_way_rate("spy")
@@ -237,15 +229,17 @@ def simulate_funded_portfolio(
         use_hysteresis_rebalance = hold_buffer is not None and not is_parked and bool(day_candidates)
 
         remaining_open, due_lots = _process_exits_and_settlements(
-            state=state,
-            t_idx=t_idx,
-            session=session,
-            exec_arr=exec_arr,
-            unadj_arr=unadj_arr,
-            sec_to_col=sec_to_col,
-            settlements_by_sid=settlements_by_sid,
-            use_hysteresis_rebalance=use_hysteresis_rebalance,
-            cost_model=cost_model,
+            state=state, t_idx=t_idx, session=session, exec_arr=exec_arr, unadj_arr=unadj_arr,
+            sec_to_col=sec_to_col, settlements_by_sid=settlements_by_sid,
+            use_hysteresis_rebalance=use_hysteresis_rebalance, cost_model=cost_model,
+        )
+        remaining_open = _process_mid_tranche_risk_exits(
+            state=state, open_lots=remaining_open, t_idx=t_idx, session=session,
+            prev_session=session_tuple[t_idx - 1] if t_idx > 0 else session,
+            close_arr=close_arr, exec_arr=exec_arr, config=config, cost_model=cost_model,
+            is_rebalance_session=bool(day_candidates),
+            causal_daily_stress_dates=causal_daily_stress_dates,
+            adverse_filing_exit_keys=adverse_filing_exit_keys,
         )
 
         if use_hysteresis_rebalance and hold_buffer is not None and day_candidates is not None:
@@ -344,6 +338,8 @@ def simulate_with_concentration_sensitivity(
     open_prices: FloatArray | None = None,
     spy_open: FloatArray | None = None,
     unadjusted_prices: FloatArray | None = None,
+    causal_daily_stress_dates: frozenset[str] = frozenset(),
+    adverse_filing_exit_keys: frozenset[tuple[str, str]] = frozenset(),
 ) -> ConcentrationSensitivityResult:
     """Run base simulation plus accounting-exact ex-top-1, ex-top-3, and optional 2x cost stress."""
     def _run_sim(excl: frozenset[str], cm: CostModel) -> PortfolioSimulationResult:
@@ -352,6 +348,8 @@ def simulate_with_concentration_sensitivity(
             candidates=candidates, config=config, cost_model=cm, settlements=settlements,
             excluded_security_ids=excl, regime_park_dates=regime_park_dates,
             open_prices=open_prices, spy_open=spy_open, unadjusted_prices=unadjusted_prices,
+            causal_daily_stress_dates=causal_daily_stress_dates,
+            adverse_filing_exit_keys=adverse_filing_exit_keys,
         )
 
     base = _run_sim(excluded_security_ids, cost_model)

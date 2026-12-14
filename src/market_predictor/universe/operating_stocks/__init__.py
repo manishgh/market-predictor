@@ -46,6 +46,11 @@ from market_predictor.universe.operating_stocks.sec_screen import (
     ROYALTY_TRUST_SICS,
     classify_us_operating_common_stock,
 )
+from market_predictor.universe.operating_stocks.spinoff_adjustments import (
+    VERIFIED_SPINOFF_ADJUSTMENTS,
+    VerifiedSpinOffAdjustment,
+    apply_verified_spinoff_bar_adjustments,
+)
 
 __all__ = [
     "ADV_WINDOW_SESSIONS",
@@ -80,6 +85,9 @@ __all__ = [
     "REASON_ROYALTY_TRUST",
     "ROYALTY_TRUST_SICS",
     "SENSITIVITY_MIN_MARKET_CAP_USD",
+    "VERIFIED_SPINOFF_ADJUSTMENTS",
+    "VerifiedSpinOffAdjustment",
+    "apply_verified_spinoff_bar_adjustments",
     "classify_us_operating_common_stock",
     "compute_median_dollar_volume_20d",
     "evaluate_midcap_liquid_eligibility",

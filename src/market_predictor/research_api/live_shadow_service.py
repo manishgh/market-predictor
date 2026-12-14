@@ -241,14 +241,15 @@ def maybe_monitor_from_live_shadow(
         unavail = _parse_json_list(rec.get("unavailable_features_json"))
         is_biotech = bool(_clean_opt_bool(rec.get("binary_biotech")) or False)
 
-        # Re-evaluate held vs watchlist technical rank band only for cross-sectional rank cohorts.
+        # Re-evaluate held vs watchlist technical rank band only for S&P 500 continuous momentum;
+        # midcap_liquid already records exact Stage-2 top_k / hold_rank_buffer hysteresis bands in live_scores.
         sc = _clean_opt_float(rec.get("score"))
         rank_pct = _clean_opt_float(rec.get("momentum_rank_pct"))
         above_50 = _clean_opt_bool(tech_dict.get("above_sma50")) if tech_dict else None
         above_200 = _clean_opt_bool(tech_dict.get("above_sma200")) if tech_dict else None
         action = raw_action
         out_tech_dict: dict[str, Any] | None = tech_dict
-        if rank_pct is not None and cohort != "catalyst_earnings":
+        if rank_pct is not None and cohort == "sp500":
             re_tech = evaluate_technical_signal(
                 score=sc,
                 momentum_rank_pct=rank_pct,

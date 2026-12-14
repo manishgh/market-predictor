@@ -156,6 +156,8 @@ def _execute_tranche_entries(
                 last_valid_price=entry_px,
                 score=cand.score,
                 mark_is_stale=False,
+                entry_exec_price=entry_px,
+                entry_atr_14_pct=cand.entry_atr_14_pct,
             )
         )
     if -1e-9 < state.cash < 0.0:

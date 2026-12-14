@@ -53,6 +53,7 @@ from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.universe.operating_stocks import (
     DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK,
     apply_dated_roster_cik_overrides,
+    apply_verified_spinoff_bar_adjustments,
 )
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
@@ -109,6 +110,11 @@ def load_wider_universe_data(
         warm_stitch=warm_stitch,
         development_end=development_end,
         fields=PRICE_FIELDS,
+    )
+    spinoff_adjustment_audit = apply_verified_spinoff_bar_adjustments(
+        matrices,
+        sessions=sessions,
+        selected_ciks=selected_ciks,
     )
 
     n_sess, n_sec = len(sessions), len(selected_ciks)
@@ -273,6 +279,7 @@ def load_wider_universe_data(
                 eligible[: int(np.searchsorted(sessions, np.datetime64(NEWS_DECISION_START, "D")))].sum()
             ),
             "roster_identity_overrides": roster_override_audit,
+            "spinoff_price_adjustments": spinoff_adjustment_audit,
         },
         input_sha256=hashes,
     )

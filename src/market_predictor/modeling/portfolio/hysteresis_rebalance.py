@@ -222,6 +222,8 @@ def _execute_hysteresis_rebalance(
                     last_valid_price=close_px,
                     score=cand.score,
                     mark_is_stale=False,
+                    entry_exec_price=close_px,
+                    entry_atr_14_pct=cand.entry_atr_14_pct,
                 )
 
             current_val = lot.shares * close_px
@@ -260,6 +262,8 @@ def _execute_hysteresis_rebalance(
                     lot.last_valid_price = close_px
                     lot.score = cand.score
                     lot.mark_is_stale = False
+                    lot.entry_exec_price = close_px
+                    lot.entry_atr_14_pct = cand.entry_atr_14_pct
                     lot.settlement_basis_notional_usd = lot.shares * close_px
                     state.open_lots.append(lot)
             elif current_val < target_usd - _ZERO_TOL:
@@ -272,6 +276,8 @@ def _execute_hysteresis_rebalance(
                 lot.last_valid_price = close_px
                 lot.score = cand.score
                 lot.mark_is_stale = False
+                lot.entry_exec_price = close_px
+                lot.entry_atr_14_pct = cand.entry_atr_14_pct
                 lot.settlement_basis_notional_usd = lot.shares * close_px
                 state.open_lots.append(lot)
                 buy_shortfall = target_usd - current_val
@@ -287,6 +293,8 @@ def _execute_hysteresis_rebalance(
                 lot.last_valid_price = close_px
                 lot.score = cand.score
                 lot.mark_is_stale = False
+                lot.entry_exec_price = close_px
+                lot.entry_atr_14_pct = cand.entry_atr_14_pct
                 lot.settlement_basis_notional_usd = lot.shares * close_px
                 state.open_lots.append(lot)
 
@@ -341,6 +349,8 @@ def _execute_hysteresis_rebalance(
                             last_valid_price=entry_px,
                             score=cand.score,
                             mark_is_stale=False,
+                            entry_exec_price=entry_px,
+                            entry_atr_14_pct=cand.entry_atr_14_pct,
                         )
                     )
             if -1e-9 < state.cash < 0.0:

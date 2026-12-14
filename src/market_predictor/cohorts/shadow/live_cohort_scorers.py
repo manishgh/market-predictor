@@ -320,6 +320,7 @@ def score_midcap_live(
             rank_pos=eff_rank, top_k=top_k, hold_buffer=max(top_k, cfg.hold_rank_buffer),
         )
         cat = evaluate_catalyst_news_signal(
+            accounting_distress=_feat_flag(row.features, "accounting_distress_flag_60d"),
             negative_news_flag=news.negative_news_flag, positive_news_flag=news.positive_news_flag,
             vix_backwardation=inputs.macro_state.vix_backwardation if shield_mode == "vix_1d" else None,
             binary_biotech=row.binary_biotech,

@@ -281,6 +281,10 @@ def compute_live_cross_sectional_slice_from_panel(
         slim_cls, slim_num = slim_by_col.get(col_i, (None, None))
         filings_sid = [f for f in filings_map.get(sid, ()) if f.available_at_utc.astimezone(UTC) <= cutoff_utc]
         dated_forms = [(f.sec_form, f.available_at_utc.astimezone(UTC).date()) for f in filings_sid]
+        filings_sid.extend(
+            SecFilingRecord(sec_form="8-K", available_at_utc=dt, item_codes=it)
+            for dt, it in ev8k_map.get(sid, ()) if dt.astimezone(UTC) <= cutoff_utc and "4.02" in it
+        )
 
         sh_opt = latest_causal_common_shares(slim_num, as_of_date=decision_date) if slim_num is not None else None
         raw_mc = (px_opt * sh_opt) if (px_opt is not None and sh_opt is not None) else math.nan
@@ -392,7 +396,4 @@ def compute_live_cross_sectional_slice_from_panel(
     )
 
 
-__all__ = [
-    "compute_live_cross_sectional_slice_from_panel",
-    "resolve_session_close_cutoff_utc",
-]
+__all__ = ["compute_live_cross_sectional_slice_from_panel", "resolve_session_close_cutoff_utc"]

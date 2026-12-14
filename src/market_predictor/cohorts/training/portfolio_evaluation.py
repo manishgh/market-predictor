@@ -39,6 +39,7 @@ def _build_scheduled_positions_from_arrays(
     scores: FloatArray,
     binary_biotech: BoolArray,
     entry_unadjusted_prices: FloatArray,
+    entry_atr_14_pcts: FloatArray | None = None,
     cohort_override: str | None = None,
     row_mask: BoolArray | None = None,
 ) -> list[ScheduledPosition]:
@@ -60,6 +61,11 @@ def _build_scheduled_positions_from_arrays(
         seen_keys.add((e_d, sid))
         raw_px = float(entry_unadjusted_prices[idx])
         unadj_opt = raw_px if (math.isfinite(raw_px) and raw_px > 0.0) else None
+        atr_opt: float | None = None
+        if entry_atr_14_pcts is not None:
+            raw_atr = float(entry_atr_14_pcts[idx])
+            if math.isfinite(raw_atr) and raw_atr > 0.0:
+                atr_opt = raw_atr
         positions.append(
             ScheduledPosition(
                 entry_date=e_d,
@@ -70,6 +76,7 @@ def _build_scheduled_positions_from_arrays(
                 score=sc,
                 binary_biotech=bool(binary_biotech[idx]),
                 entry_unadjusted_price_usd=unadj_opt,
+                entry_atr_14_pct=atr_opt,
             )
         )
     return positions
@@ -93,6 +100,8 @@ def run_audited_portfolio_simulation(
     open_prices: FloatArray | None = None,
     spy_open: FloatArray | None = None,
     unadjusted_prices: FloatArray | None = None,
+    causal_daily_stress_dates: frozenset[str] = frozenset(),
+    adverse_filing_exit_keys: frozenset[tuple[str, str]] = frozenset(),
 ) -> PortfolioAuditOutcome:
     """Run ``simulate_with_concentration_sensitivity`` with fail-closed unresolved-exit auditing."""
     try:
@@ -101,6 +110,8 @@ def run_audited_portfolio_simulation(
             candidates=candidates, config=config, cost_model=cost_model, settlements=settlements,
             regime_park_dates=regime_park_dates, run_2x_cost_stress=run_2x_cost_stress,
             open_prices=open_prices, spy_open=spy_open, unadjusted_prices=unadjusted_prices,
+            causal_daily_stress_dates=causal_daily_stress_dates,
+            adverse_filing_exit_keys=adverse_filing_exit_keys,
         )
         return PortfolioAuditOutcome(
             label=label, description=description, config=config, cost_model=cost_model,
@@ -123,6 +134,8 @@ def run_audited_portfolio_simulation(
                     excluded_security_ids=frozenset(excluded_unresolved), regime_park_dates=regime_park_dates,
                     run_2x_cost_stress=run_2x_cost_stress, open_prices=open_prices, spy_open=spy_open,
                     unadjusted_prices=unadjusted_prices,
+                    causal_daily_stress_dates=causal_daily_stress_dates,
+                    adverse_filing_exit_keys=adverse_filing_exit_keys,
                 )
                 break
             except UnresolvedExitError as next_err:
@@ -207,6 +220,9 @@ def portfolio_audit_to_dict(outcome: PortfolioAuditOutcome) -> dict[str, Any]:
             "max_binary_biotech_weight": outcome.config.max_binary_biotech_weight,
             "overlapping_tranches": outcome.config.overlapping_tranches,
             "hold_rank_buffer": outcome.config.hold_rank_buffer,
+            "enable_mid_tranche_regime_exit": outcome.config.enable_mid_tranche_regime_exit,
+            "stop_loss_atr_multiple": outcome.config.stop_loss_atr_multiple,
+            "enable_mid_hold_adverse_filing_exit": outcome.config.enable_mid_hold_adverse_filing_exit,
         },
         "cost_model": {
             "sp500_cost_bps": outcome.cost_model.sp500_cost_bps,

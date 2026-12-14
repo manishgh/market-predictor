@@ -84,6 +84,9 @@ class SleeveConfig:
     max_binary_biotech_weight: float = 0.0
     overlapping_tranches: int = 1
     hold_rank_buffer: int | None = None
+    enable_mid_tranche_regime_exit: bool = False
+    stop_loss_atr_multiple: float | None = None
+    enable_mid_hold_adverse_filing_exit: bool = False
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.initial_capital_usd) or self.initial_capital_usd <= 0.0:
@@ -131,6 +134,15 @@ class SleeveConfig:
                     "hold_rank_buffer requires overlapping_tranches == 1, "
                     f"got overlapping_tranches={self.overlapping_tranches!r}"
                 )
+        if self.stop_loss_atr_multiple is not None and (
+            isinstance(self.stop_loss_atr_multiple, bool)
+            or not math.isfinite(self.stop_loss_atr_multiple)
+            or self.stop_loss_atr_multiple <= 0.0
+        ):
+            raise ValueError(
+                "stop_loss_atr_multiple must be finite and > 0.0 when provided, "
+                f"got {self.stop_loss_atr_multiple!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +157,7 @@ class ScheduledPosition:
     score: float
     binary_biotech: bool = False
     entry_unadjusted_price_usd: float | None = None
+    entry_atr_14_pct: float | None = None
 
     def __post_init__(self) -> None:
         _validate_iso_date(self.entry_date, "entry_date")
@@ -170,6 +183,14 @@ class ScheduledPosition:
             raise ValueError(
                 "entry_unadjusted_price_usd must be finite and > 0.0 when provided, "
                 f"got {self.entry_unadjusted_price_usd!r}"
+            )
+        if self.entry_atr_14_pct is not None and (
+            not math.isfinite(self.entry_atr_14_pct)
+            or self.entry_atr_14_pct <= 0.0
+        ):
+            raise ValueError(
+                "entry_atr_14_pct must be finite and > 0.0 when provided, "
+                f"got {self.entry_atr_14_pct!r}"
             )
 
 
@@ -248,6 +269,8 @@ class _OpenLot:
     last_valid_price: float
     score: float = 0.0
     mark_is_stale: bool = False
+    entry_exec_price: float = 0.0
+    entry_atr_14_pct: float | None = None
 
 
 @dataclass(slots=True)

@@ -39,6 +39,10 @@ from market_predictor.cohorts.training.cross_sectional_fitters import (
 from market_predictor.cohorts.training.earnings_dataset import build_earnings_dataset_from_sources
 from market_predictor.cohorts.training.earnings_fitters import run_earnings_ablation
 from market_predictor.cohorts.training.macro_shield_loader import load_macro_2of3_stress_dates
+from market_predictor.cohorts.training.midcap_risk_overlays import (
+    build_causal_adverse_filing_exit_keys,
+    extract_dataset_decision_atr14_pct,
+)
 from market_predictor.cohorts.training.portfolio_evaluation import evaluate_cohort_acceptance_gates
 from market_predictor.cohorts.training.report_writer import (
     build_three_cohort_bundle_payloads,
@@ -257,27 +261,22 @@ def run_three_cohort_training(
         sp500_mask = np.asarray([c == "sp500" for c in cs_21_dataset.cohorts], dtype=bool)
         mid2b_mask = np.asarray([c == "midcap_liquid" for c in cs_21_dataset.cohorts], dtype=bool)
         mid5b_mask = cs_21_dataset.midcap_5b_eligible
+        cs_atr14 = extract_dataset_decision_atr14_pct(wider_data.panel, cs_21_dataset)
+        adverse_filing_exits = build_causal_adverse_filing_exit_keys(
+            wider_data.panel.sessions, sec_filings_by_sid=filings_by_sid, sec_8k_events_by_sid=ev_8k_by_sid,
+        )
 
         portfolios = evaluate_cross_sectional_portfolios(
-            sim_sessions=all_sessions[cs_row:],
-            sim_spy_close=wider_data.panel.spy_close[cs_row:].astype(np.float64),
-            security_ids=wider_data.panel.security_ids,
-            sim_close=cs_close,
-            cs_21_dataset=cs_21_dataset,
-            best_sp500=best_sp500,
-            best_midcap=best_midcap,
-            best_pooled=best_pooled,
-            sp500_mask=sp500_mask,
-            mid2b_mask=mid2b_mask,
-            mid5b_mask=mid5b_mask,
-            settlements=settlements,
-            vix_backwardation_dates=vix_backwardation_dates,
-            macro_2of3_stress_dates=macro_park_dates,
-            midcap_dtc_veto_keys=midcap_dtc_vetos,
-            midcap_dtc_allowed_keys=midcap_dtc_allowed,
-            sim_open=cs_open,
+            sim_sessions=all_sessions[cs_row:], sim_spy_close=wider_data.panel.spy_close[cs_row:].astype(np.float64),
+            security_ids=wider_data.panel.security_ids, sim_close=cs_close, cs_21_dataset=cs_21_dataset,
+            best_sp500=best_sp500, best_midcap=best_midcap, best_pooled=best_pooled,
+            sp500_mask=sp500_mask, mid2b_mask=mid2b_mask, mid5b_mask=mid5b_mask,
+            settlements=settlements, vix_backwardation_dates=vix_backwardation_dates,
+            macro_2of3_stress_dates=macro_park_dates, midcap_dtc_veto_keys=midcap_dtc_vetos,
+            midcap_dtc_allowed_keys=midcap_dtc_allowed, sim_open=cs_open,
             sim_spy_open=wider_data.panel.spy_open[cs_row:].astype(np.float64),
-            sim_unadjusted_prices=cs_unadj_exec,
+            sim_unadjusted_prices=cs_unadj_exec, decision_atr14_pcts=cs_atr14,
+            adverse_filing_exit_keys=adverse_filing_exits,
         )
         guard("after cross-sectional funded portfolios")
         release_unused_process_memory()
