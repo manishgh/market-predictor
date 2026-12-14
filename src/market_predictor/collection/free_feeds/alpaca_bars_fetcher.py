@@ -100,47 +100,67 @@ def fetch_alpaca_trailing_daily_bars(
     batches_attempted = 0
     batches_failed = 0
 
-    for i in range(0, len(cleaned), 50):
-        batch = tuple(cleaned[i : i + 50])
-        batches_attempted += 1
+    def _fetch_batch_rows(batch_syms: tuple[str, ...]) -> list[dict[str, Any]]:
+        batch_rows: list[dict[str, Any]] = []
         page_token: str | None = None
         seen_tokens: set[str] = set()
+        while True:
+            page = source.fetch_bars_page(
+                batch_syms,
+                start_utc,
+                end_utc,
+                timeframe="1Day",
+                page_token=page_token,
+                asof=decision_date,
+                adjustment="all",
+            )
+            for sym, bar_list in page.bars.items():
+                sym_u = sym.upper()
+                for item in bar_list:
+                    ts = parse_optional_utc_timestamp(item.get("t"))
+                    if ts is None or ts > end_utc:
+                        continue
+                    batch_rows.append(
+                        {
+                            "symbol": sym_u,
+                            "date": ts.date(),
+                            "open": _opt_float(item.get("o")),
+                            "high": _opt_float(item.get("h")),
+                            "low": _opt_float(item.get("l")),
+                            "close": _opt_float(item.get("c")),
+                            "volume": _opt_float(item.get("v")),
+                        }
+                    )
+            page_token = page.next_page_token
+            if not page_token or page_token in seen_tokens:
+                break
+            seen_tokens.add(page_token)
+        return batch_rows
+
+    def _is_provider_wide_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("network", "timeout", "429", "500", "502", "503", "504", "connection", "rate limit"))
+
+    def _fetch_with_bisect(batch_syms: tuple[str, ...]) -> None:
+        nonlocal batches_attempted, batches_failed
+        batches_attempted += 1
         try:
-            while True:
-                page = source.fetch_bars_page(
-                    batch,
-                    start_utc,
-                    end_utc,
-                    timeframe="1Day",
-                    page_token=page_token,
-                    asof=decision_date,
-                    adjustment="all",
-                )
-                for sym, bar_list in page.bars.items():
-                    sym_u = sym.upper()
-                    for item in bar_list:
-                        ts = parse_optional_utc_timestamp(item.get("t"))
-                        if ts is None or ts > end_utc:
-                            continue
-                        returned_syms.add(sym_u)
-                        rows.append(
-                            {
-                                "symbol": sym_u,
-                                "date": ts.date(),
-                                "open": _opt_float(item.get("o")),
-                                "high": _opt_float(item.get("h")),
-                                "low": _opt_float(item.get("l")),
-                                "close": _opt_float(item.get("c")),
-                                "volume": _opt_float(item.get("v")),
-                            }
-                        )
-                page_token = page.next_page_token
-                if not page_token or page_token in seen_tokens:
-                    break
-                seen_tokens.add(page_token)
-        except Exception:
-            batches_failed += 1
-            continue
+            fetched = _fetch_batch_rows(batch_syms)
+            rows.extend(fetched)
+            for r in fetched:
+                returned_syms.add(str(r["symbol"]))
+        except Exception as exc:
+            if len(batch_syms) <= 1 or _is_provider_wide_error(exc):
+                batches_failed += 1
+                return
+            mid = len(batch_syms) // 2
+            _fetch_with_bisect(batch_syms[:mid])
+            _fetch_with_bisect(batch_syms[mid:])
+
+    for i in range(0, len(cleaned), 50):
+        _fetch_with_bisect(tuple(cleaned[i : i + 50]))
 
     bars_df = pd.DataFrame(rows, columns=list(_BAR_COLUMNS))
     if bars_df.empty and batches_failed > 0:

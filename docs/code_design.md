@@ -6,6 +6,19 @@
 
 ## 1. High-Level System Architecture & Boundaries
 
+### Cohort scoring and validation boundaries
+
+| Boundary | Current behavior | Verification still needed |
+|---|---|---|
+| Issuer and outcome eligibility | The wider roster maps MPLX to Western Refining. `modeling/purged_cv/rank_metrics.py` filters missing returns before selecting the top basket. The portfolio simulator separately marks unresolved exits incomplete. | Verify dated security identity. Freeze the selected basket before checking outcomes. Preserve missing labels and report incomplete results separately from diagnostics that exclude issuers. |
+| Training to nightly shadow | The nightly rules in `live_cohort_scorers.py` and `live_earnings_scorer.py` have their own `scorer_identity` and declare `bundle_scorer_parity = false` in the snapshot metadata. | Evaluate the rules under their own identity. Require equal scores, ranks and weights on dated inputs before attributing results to a fitted bundle. |
+| Market data to eligibility | S&P and midcap no longer substitute screener prices for absent SIP histories. The enabled DTC guard blocks new midcap buys with missing days to cover. Earnings requires confirmed liquidity and trend. | Require the decision session's bar. `live_market_metrics.py` still marks recent older histories available. Test provider-wide failures separately from isolated bad symbols. |
+| Availability clocks | Post-close Finviz data is valid when observed by the nightly decision and strictly before entry. Membership rejects null availability when its column exists. | Enforce valid observation times and a recorded information cutoff in `live_data_loader.py`. Require membership availability or an explicit dated authority. Distinguish retrospective snapshots from prospective evidence. |
+| Validation | Purged and embargoed folds test generalization across disjoint blocks. Unseen-issuer ranks and factor-neutral targets now use training rows within each fold. | Complement these with prior-only walk-forward evaluation using matured outcomes. Rebuild decision-close labels and portfolio entries on the next executable interval with matched SPY and peer returns. |
+| Gate to bundle | `training/runner.py` prefers the macro plus DTC row but falls back to macro-only or VIX. `training/report_writer.py` always persists the VIX-only midcap summary. | Bind one required policy key to both outputs. If the required row is missing, report unavailable evidence and prevent acceptance. |
+
+The [active handoff](reviews/active_edge_rebuild_handoff.md) records the affected evidence. A valid file digest establishes file integrity only.
+
 `market-predictor` is a **Python prediction intelligence engine** for long-only swing and investment horizons. It owns data collection, point-in-time feature construction, model training, validation, shadow scoring, outcome maturation, and model governance. It **never** owns broker orders, live positions, capital sizing, or trade alerts — those belong exclusively to the separate C# trading desk (`trading_flow`).
 
 ```mermaid

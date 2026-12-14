@@ -53,10 +53,18 @@ class StructuredEarningsSurprise:
     revenue_miss: bool = False
     guidance_raise: bool = False
     guidance_cut: bool = False
+    same_article_double_beat: bool = False
 
     @property
     def double_beat(self) -> bool:
-        return bool(self.eps_beat and self.revenue_beat and not self.eps_miss and not self.revenue_miss and not self.guidance_cut)
+        return bool(
+            self.same_article_double_beat
+            and self.eps_beat
+            and self.revenue_beat
+            and not self.eps_miss
+            and not self.revenue_miss
+            and not self.guidance_cut
+        )
 
     @property
     def big_double_beat(self) -> bool:
@@ -104,8 +112,17 @@ def extract_structured_earnings_surprise(
     decision_cutoff_utc: datetime,
     lookback_days: int = 3,
 ) -> StructuredEarningsSurprise:
-    """Extract structured EPS/Revenue surprises strictly from ``available_at_utc <= decision_cutoff_utc``."""
+    """Extract structured EPS/Revenue surprises strictly from ``available_at_utc <= decision_cutoff_utc``.
+
+    Processes articles in chronological order so later corrections supersede earlier headlines,
+    and requires ``double_beat`` / ``big_double_beat`` to originate from one unified article
+    rather than stitching EPS and Revenue across unrelated articles.
+    """
     window_start = decision_cutoff_utc - timedelta(days=max(1, lookback_days))
+    causal = sorted(
+        (a for a in articles if window_start <= a.available_at_utc <= decision_cutoff_utc),
+        key=lambda a: (a.available_at_utc, a.event_id),
+    )
     eps_surp: float | None = None
     rev_surp: float | None = None
     eps_beat = False
@@ -114,14 +131,16 @@ def extract_structured_earnings_surprise(
     rev_miss = False
     guidance_raise = False
     guidance_cut = False
+    same_article_pair: tuple[float | None, float | None, bool] | None = None
 
-    for art in articles:
-        if art.available_at_utc > decision_cutoff_utc or art.available_at_utc < window_start:
-            continue
+    for art in causal:
         text = f"{art.headline or ''} {art.summary or ''}".strip()
         if not text:
             continue
 
+        art_eps_sp: float | None = None
+        art_eps_beat = False
+        art_eps_miss = False
         m_eps = _EPS_RE.search(text)
         if m_eps:
             act = _parse_accounting_float(m_eps.group("actual"))
@@ -130,12 +149,18 @@ def extract_structured_earnings_surprise(
             if act is not None and est is not None:
                 sp = _compute_surprise_pct(act, est)
                 if sp is not None and abs(sp) <= 500.0:
-                    eps_surp = sp if eps_surp is None else max(eps_surp, sp)
+                    art_eps_sp = sp
+                    eps_surp = sp
                 if "beat" in verb or "top" in verb or (sp is not None and sp > 0.5):
+                    art_eps_beat = True
                     eps_beat = True
                 elif "miss" in verb or (sp is not None and sp < -0.5):
+                    art_eps_miss = True
                     eps_miss = True
 
+        art_rev_sp: float | None = None
+        art_rev_beat = False
+        art_rev_miss = False
         m_rev = _REV_RE.search(text)
         if m_rev:
             act = _parse_accounting_float(m_rev.group("actual"))
@@ -147,16 +172,30 @@ def extract_structured_earnings_surprise(
                     _scale_revenue_millions(est, m_rev.group("escale")),
                 )
                 if sp is not None and abs(sp) <= 200.0:
-                    rev_surp = sp if rev_surp is None else max(rev_surp, sp)
+                    art_rev_sp = sp
+                    rev_surp = sp
                 if "beat" in verb or "top" in verb or (sp is not None and sp > 0.2):
+                    art_rev_beat = True
                     rev_beat = True
                 elif "miss" in verb or (sp is not None and sp < -0.2):
+                    art_rev_miss = True
                     rev_miss = True
+
+        if m_eps and m_rev:
+            is_clean_pair = bool(art_eps_beat and art_rev_beat and not art_eps_miss and not art_rev_miss)
+            same_article_pair = (art_eps_sp, art_rev_sp, is_clean_pair)
+        elif m_eps or m_rev:
+            # A later single-metric update/correction supersedes any older paired headline until reconfirmed.
+            same_article_pair = None
 
         if _GUIDANCE_RAISE_RE.search(text):
             guidance_raise = True
         if _GUIDANCE_CUT_RE.search(text):
             guidance_cut = True
+
+    same_art_ok = False
+    if same_article_pair is not None:
+        eps_surp, rev_surp, same_art_ok = same_article_pair
 
     return StructuredEarningsSurprise(
         eps_surprise_pct=eps_surp,
@@ -167,6 +206,7 @@ def extract_structured_earnings_surprise(
         revenue_miss=rev_miss,
         guidance_raise=guidance_raise,
         guidance_cut=guidance_cut,
+        same_article_double_beat=same_art_ok,
     )
 
 

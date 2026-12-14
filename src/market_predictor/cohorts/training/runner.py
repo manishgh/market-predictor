@@ -322,6 +322,8 @@ def run_three_cohort_training(
         guard("after earnings ablation and portfolios")
         release_unused_process_memory()
 
+        mc_gate_opts = ("core_70_spy_30_midcap_buffered_macro_2of3_dtc_veto", "core_70_spy_30_midcap_buffered_macro_2of3_shield")
+        midcap_gate_key = next((k for k in mc_gate_opts if k in portfolios), "core_70_spy_30_midcap_buffered_vix_shield")
         acceptance_gates = {
             "sp500": evaluate_cohort_acceptance_gates(
                 cohort="sp500",
@@ -333,7 +335,7 @@ def run_three_cohort_training(
                 cohort="midcap_liquid",
                 time_block_slice=best_midcap.time_block_report.get_slice("midcap_liquid"),
                 unseen_issuer_slice=best_midcap.unseen_issuer_report.get_slice("midcap_liquid"),
-                portfolio_audit=portfolios["core_70_spy_30_midcap_buffered_vix_shield"],
+                portfolio_audit=portfolios[midcap_gate_key],
             ),
             "catalyst_earnings": evaluate_cohort_acceptance_gates(
                 cohort="catalyst_earnings",
@@ -355,6 +357,7 @@ def run_three_cohort_training(
             acceptance_gates=acceptance_gates,
             decision_start=decision_start,
             development_end=development_end,
+            midcap_portfolio_key=midcap_gate_key,
         )
 
         git_info = git_identity(project_root)

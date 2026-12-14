@@ -105,7 +105,7 @@ def _make_fixture_universe() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
         *[{
             "ticker": f"MC{i:02d}", "sector": "Industrials" if i % 2 == 0 else "Financials",
             "industry": "Machinery", "market_cap_usd": 8e9, "price": 60.0 + i * 2.0,
-            "volume": 1_500_000, "forward_pe": 15.0 + i, "earnings_date": "2026-11-05", "earnings_session": "AMC",
+            "volume": 1_500_000, "forward_pe": 20.0 - i, "earnings_date": "2026-11-05", "earnings_session": "AMC",
         } for i in range(1, 9)],
         {
             "ticker": "HDTC", "sector": "Industrials", "industry": "Machinery",
@@ -143,6 +143,7 @@ def _make_fixture_universe() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
         drifts[f"SP{i:02d}"] = (80.0, 0.0002 * i)
     for i in range(1, 9):
         drifts[f"MC{i:02d}"] = (40.0, 0.0003 * i)
+    drifts["MC08"] = (40.0, 0.0035)
     drifts.update({
         "HDTC": (40.0, 0.0032), "FUTD": (40.0, 0.0029), "BIOT": (40.0, 0.0035),
         "EBET": (70.0, 0.0006), "ECUT": (60.0, 0.0004), "EUPM": (65.0, 0.0005),
@@ -159,10 +160,10 @@ def _make_fixture_universe() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, 
             "symbol": "HDTC", "settlement_date": "2026-11-30", "dissemination_date": "2026-12-09",
             "current_short_position_quantity": 14_200_000.0, "days_to_cover_quantity": 14.2,
         },
-        {
-            "symbol": "MC08", "settlement_date": "2026-11-30", "dissemination_date": "2026-12-09",
-            "current_short_position_quantity": 2_000_000.0, "days_to_cover_quantity": 2.1,
-        },
+        *[{
+            "symbol": f"MC{i:02d}", "settlement_date": "2026-11-30", "dissemination_date": "2026-12-09",
+            "current_short_position_quantity": 2_000_000.0, "days_to_cover_quantity": 2.1 + 0.2 * i,
+        } for i in range(1, 9)],
         {
             "symbol": "FUTD", "settlement_date": "2026-11-30", "dissemination_date": "2026-12-11",
             "current_short_position_quantity": 20_000_000.0, "days_to_cover_quantity": 18.5,
@@ -414,3 +415,140 @@ def test_finviz_millions_scaling_and_cli_live_mode_dispatch(tmp_path: Path, caps
     assert rc == 0 and captured["decision_date"] == "2026-12-09" and captured["fetch_live_bars"] is False
     out = json.loads(capsys.readouterr().out)
     assert out["mode"] == "live" and out["research_only"] is True and out["actionable"] is False
+
+
+def test_live_shadow_fails_closed_on_missing_bars_and_missing_finra_dtc(tmp_path: Path) -> None:
+    bundle_dir, shadow_dir = tmp_path / "bundle", tmp_path / "shadow"
+    _create_synthetic_bundle(bundle_dir)
+    screener, bars, si_df, news = _make_fixture_universe()
+    # Drop SIP bars for MC08 (partial outage) and add a huge Finviz target_price trap
+    bars_partial = bars.loc[bars["symbol"] != "MC08"].copy()
+    screener.loc[screener["ticker"] == "MC08", "target_price"] = 9999.0
+
+    result = run_live_three_cohort_shadow(
+        root=tmp_path, bundle_dir=bundle_dir, output_dir=shadow_dir, decision_date="2026-12-09",
+        recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
+        midcap_config=MidcapLiquidRunConfig(max_finra_days_to_cover=10.0),
+        sp500_config=Sp500TwoSignalRunConfig(enable_vix_panic_shield=True),
+        finviz_df=screener, bars_df=bars_partial, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
+        short_interest_df=si_df,
+        macro_override=LiveMacroState(date(2026, 12, 9), False, False, True, None, {}), news_articles=news,
+    )
+    assert result["macro_regime_summary"]["bundle_scorer_parity"] is False
+    ls_df = pd.read_parquet(shadow_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
+    mc = ls_df.loc[ls_df["cohort"] == "midcap_liquid"].set_index("ticker")
+    assert "MC08" not in mc.index
+    assert mc.loc["FUTD", "combined_signal_action"] != "BUY"
+    assert float(mc.loc["FUTD", "target_weight"]) == 0.0
+    weighted = mc.loc[mc["target_weight"] > 0.0]
+    assert weighted["median_dollar_volume_20d"].notna().all()
+    assert weighted["atr_14_pct"].notna().all()
+    assert weighted["finra_days_to_cover"].notna().all()
+
+    # Stale bars (missing decision-day bar) must not receive positive weights either
+    bars_stale = bars.loc[bars["date"] < date(2026, 12, 9)].copy()
+    stale_dir = tmp_path / "shadow_stale"
+    run_live_three_cohort_shadow(
+        root=tmp_path, bundle_dir=bundle_dir, output_dir=stale_dir, decision_date="2026-12-09",
+        recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
+        finviz_df=screener, bars_df=bars_stale, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
+        short_interest_df=si_df,
+        macro_override=LiveMacroState(date(2026, 12, 9), False, False, True, None, {}), news_articles=news,
+    )
+    stale_ls = pd.read_parquet(stale_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
+    assert (stale_ls["target_weight"] == 0.0).all()
+
+    # Invalid observed_at_utc in Finviz screener must fail closed
+    bad_ts_df = pd.DataFrame([{"ticker": "AAPL", "market_cap_usd": 3e12, "observed_at_utc": "not-a-timestamp"}])
+    with pytest.raises(Exception, match="missing or invalid observed_at_utc"):
+        load_finviz_screener(
+            tmp_path, date(2026, 12, 9), finviz_df=bad_ts_df, next_entry_open_utc=datetime(2026, 12, 10, 14, 30, tzinfo=UTC)
+        )
+
+
+def test_alpaca_bars_fetcher_bisects_failed_batch_to_isolate_bad_symbol() -> None:
+    from market_predictor.collection.free_feeds.alpaca_bars_fetcher import fetch_alpaca_trailing_daily_bars
+    from market_predictor.sources.alpaca import AlpacaBarsPage
+
+    class _FakeBarsSource:
+        def fetch_bars_page(
+            self, symbols: tuple[str, ...], start: datetime, end: datetime, **kwargs: Any,
+        ) -> AlpacaBarsPage:
+            if "BAD_SYM" in symbols:
+                raise RuntimeError("Invalid symbol BAD_SYM")
+            return AlpacaBarsPage(
+                request_page_token=None,
+                next_page_token=None,
+                bars={
+                    s: ({"t": "2026-12-09T20:00:00Z", "o": 100.0, "h": 102.0, "l": 99.0, "c": 101.0, "v": 1e6},)
+                    for s in symbols
+                },
+                response_headers={},
+                raw_payload={},
+            )
+
+    fake: Any = _FakeBarsSource()
+    res = fetch_alpaca_trailing_daily_bars(["MSFT", "BAD_SYM", "NVDA"], decision_date=date(2026, 12, 9), alpaca_source=fake)
+    assert res.bars_source == "alpaca_sip"
+    assert res.batches_failed == 1
+    assert set(res.bars_df["symbol"].unique()) == {"MSFT", "NVDA", "SPY"}
+
+
+def test_unseen_issuer_cv_targets_are_invariant_to_heldout_outcome_poison() -> None:
+    import numpy as np
+
+    from market_predictor.cohorts.training.contracts import (
+        BASE_CROSS_SECTIONAL_FEATURE_NAMES,
+        SEC_CROSS_SECTIONAL_FEATURE_NAMES,
+        CrossSectionalDataset,
+    )
+    from market_predictor.cohorts.training.cross_sectional_fitters import run_cross_sectional_ablation
+    from market_predictor.modeling.purged_cv import generate_issuer_group_splits
+
+    rng = np.random.default_rng(7)
+    dates = [f"2022-0{(i % 9) + 1}-15" for i in range(10)]
+    issuers = [f"cik:{j:010d}" for j in range(15)]
+    dec_d, ent_d, ext_d, sids, tks, cohs, secs = [], [], [], [], [], [], []
+    for d_idx, d_iso in enumerate(dates):
+        for j, sid in enumerate(issuers):
+            dec_d.append(d_iso)
+            ent_d.append(d_iso)
+            ext_d.append(f"2023-0{(d_idx % 9) + 1}-15")
+            sids.append(sid)
+            tks.append(f"T{j:02d}")
+            cohs.append("midcap_liquid")
+            secs.append("Technology" if j % 2 == 0 else "Industrials")
+    n = len(dec_d)
+    base_f = rng.normal(size=(n, len(BASE_CROSS_SECTIONAL_FEATURE_NAMES)))
+    sec_f = rng.normal(size=(n, len(SEC_CROSS_SECTIONAL_FEATURE_NAMES)))
+    fwd = rng.normal(0.01, 0.05, size=n)
+    spy = np.full(n, 0.005, dtype=np.float64)
+    eq24 = rng.normal(size=n)
+    beta = rng.uniform(0.6, 1.5, size=n)
+    ivol = rng.uniform(0.01, 0.04, size=n)
+
+    def _mk(fwd_arr: np.ndarray) -> CrossSectionalDataset:
+        return CrossSectionalDataset(
+            horizon_sessions=21, decision_dates=tuple(dec_d), entry_dates=tuple(ent_d), exit_dates=tuple(ext_d),
+            security_ids=tuple(sids), tickers=tuple(tks), cohorts=tuple(cohs), sectors=tuple(secs),
+            binary_biotech=np.zeros(n, dtype=bool), midcap_5b_eligible=np.ones(n, dtype=bool),
+            base_features=base_f, sec_features=sec_f, log_market_cap=np.full(n, 22.0),
+            equal_rank_24=eq24, forward_returns=fwd_arr, spy_returns=spy, entry_unadjusted_prices=np.full(n, 50.0),
+            base_feature_names=BASE_CROSS_SECTIONAL_FEATURE_NAMES, sec_feature_names=SEC_CROSS_SECTIONAL_FEATURE_NAMES,
+            sessions_calendar=tuple(sorted(set(dec_d + ext_d))), stage1_beta_neutral=eq24, beta_252d=beta, idio_vol_60d=ivol,
+        )
+
+    folds = generate_issuer_group_splits(tuple(sids), n_splits=3)
+    heldout_idx = folds[0].val_indices
+    fwd_poisoned = fwd.copy()
+    fwd_poisoned[heldout_idx] = 999.0
+
+    clean = run_cross_sectional_ablation(_mk(fwd), n_splits=3, min_stocks_per_date=3)
+    poisoned = run_cross_sectional_ablation(_mk(fwd_poisoned), n_splits=3, min_stocks_per_date=3)
+    for model_key in ("ridge_base", "stage2_bn_sec_ridge"):
+        np.testing.assert_allclose(
+            clean[model_key].oos_unseen_issuer_scores[heldout_idx],
+            poisoned[model_key].oos_unseen_issuer_scores[heldout_idx],
+            rtol=0.0,
+            atol=1e-12,
+        )

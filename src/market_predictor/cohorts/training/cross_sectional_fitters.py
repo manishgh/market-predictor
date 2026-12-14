@@ -210,15 +210,26 @@ def run_cross_sectional_ablation(
         eq_mat,
     )
 
+    def _rank_target_for_indices(idx: IntArray) -> FloatArray:
+        return compute_cross_sectional_rank_target(
+            dataset.forward_returns[idx],
+            [dataset.decision_dates[int(i)] for i in idx],
+            [dataset.cohorts[int(i)] for i in idx],
+        )
+
     tb_rb, tb_rb_lbl, rb_est = _fit_predict_folds(x_base_pooled, y_rank, tb_folds, _make_ridge_pipeline)
-    iss_rb, iss_rb_lbl, _ = _fit_predict_folds(x_base_pooled, y_rank, issuer_folds, _make_ridge_pipeline)
+    iss_rb, iss_rb_lbl, _ = _fit_predict_folds(
+        x_base_pooled, y_rank, issuer_folds, _make_ridge_pipeline, train_target_builder=_rank_target_for_indices
+    )
     outcomes["ridge_base"] = _package(
         "ridge_base", base_names_pooled, THREE_COHORT_NAMES, base_contract_sha,
         tb_rb, iss_rb, tb_rb_lbl, iss_rb_lbl, rb_est, x_base_pooled,
     )
 
     tb_rs, tb_rs_lbl, rs_est = _fit_predict_folds(x_full_pooled, y_rank, tb_folds, _make_ridge_pipeline)
-    iss_rs, iss_rs_lbl, _ = _fit_predict_folds(x_full_pooled, y_rank, issuer_folds, _make_ridge_pipeline)
+    iss_rs, iss_rs_lbl, _ = _fit_predict_folds(
+        x_full_pooled, y_rank, issuer_folds, _make_ridge_pipeline, train_target_builder=_rank_target_for_indices
+    )
     outcomes["ridge_sec_content"] = _package(
         "ridge_sec_content", full_names_pooled, THREE_COHORT_NAMES, full_contract_sha,
         tb_rs, iss_rs, tb_rs_lbl, iss_rs_lbl, rs_est, x_full_pooled,
@@ -228,7 +239,9 @@ def run_cross_sectional_ablation(
         return _make_hgbr_estimator(min_samples_leaf=hgbr_min_samples_leaf, random_state=random_state)
 
     tb_hb, tb_hb_lbl, hb_est = _fit_predict_folds(x_full_pooled, y_rank, tb_folds, _hgbr_factory)
-    iss_hb, iss_hb_lbl, _ = _fit_predict_folds(x_full_pooled, y_rank, issuer_folds, _hgbr_factory)
+    iss_hb, iss_hb_lbl, _ = _fit_predict_folds(
+        x_full_pooled, y_rank, issuer_folds, _hgbr_factory, train_target_builder=_rank_target_for_indices
+    )
     outcomes["hgbr_pooled_sec_content"] = _package(
         "hgbr_pooled_sec_content", full_names_pooled, THREE_COHORT_NAMES, full_contract_sha,
         tb_hb, iss_hb, tb_hb_lbl, iss_hb_lbl, hb_est, x_full_pooled,
@@ -267,8 +280,20 @@ def run_cross_sectional_ablation(
             feature_names=s2_names,
         )
 
+    def _bn_target_for_indices(idx: IntArray) -> FloatArray:
+        return compute_factor_neutral_rank_target(
+            dataset.forward_returns[idx],
+            [dataset.decision_dates[int(i)] for i in idx],
+            [dataset.cohorts[int(i)] for i in idx],
+            [dataset.sectors[int(i)] for i in idx],
+            beta_vec[idx],
+            ivol_vec[idx],
+        )
+
     tb_s2r, tb_s2r_lbl, s2r_est = _fit_predict_folds(x_s2, y_bn_rank, tb_folds, _s2_ridge_factory)
-    iss_s2r, iss_s2r_lbl, _ = _fit_predict_folds(x_s2, y_bn_rank, issuer_folds, _s2_ridge_factory)
+    iss_s2r, iss_s2r_lbl, _ = _fit_predict_folds(
+        x_s2, y_bn_rank, issuer_folds, _s2_ridge_factory, train_target_builder=_bn_target_for_indices
+    )
     outcomes["stage2_bn_sec_ridge"] = _package(
         "stage2_bn_sec_ridge", s2_names, None, s2_sha,
         tb_s2r, iss_s2r, tb_s2r_lbl, iss_s2r_lbl, s2r_est, x_s2,
@@ -291,7 +316,9 @@ def run_cross_sectional_ablation(
         )
 
     tb_s2h, tb_s2h_lbl, s2h_est = _fit_predict_folds(x_s2, y_bn_rank, tb_folds, _s2_hgbr_factory)
-    iss_s2h, iss_s2h_lbl, _ = _fit_predict_folds(x_s2, y_bn_rank, issuer_folds, _s2_hgbr_factory)
+    iss_s2h, iss_s2h_lbl, _ = _fit_predict_folds(
+        x_s2, y_bn_rank, issuer_folds, _s2_hgbr_factory, train_target_builder=_bn_target_for_indices
+    )
     outcomes["stage2_bn_sec_hgbr"] = _package(
         "stage2_bn_sec_hgbr", s2_names, None, s2_sha,
         tb_s2h, iss_s2h, tb_s2h_lbl, iss_s2h_lbl, s2h_est, x_s2,

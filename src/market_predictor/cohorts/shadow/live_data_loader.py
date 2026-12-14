@@ -127,7 +127,9 @@ def load_finviz_screener(
 
     if next_entry_open_utc is not None and "observed_at_utc" in df.columns:
         obs = pd.to_datetime(df["observed_at_utc"], utc=True, errors="coerce")
-        if bool((obs.notna() & (obs >= pd.Timestamp(next_entry_open_utc))).any()):
+        if bool(obs.isna().any()):
+            raise DataReadinessError("Finviz screener contains rows with missing or invalid observed_at_utc")
+        if bool((obs >= pd.Timestamp(next_entry_open_utc)).any()):
             raise DataReadinessError(
                 f"Finviz screener contains rows observed at/after intended_entry_open_utc ({next_entry_open_utc.isoformat()})"
             )
@@ -205,7 +207,7 @@ def load_sp500_membership(
     mask = pd.Series(True, index=df.index)
     if "available_at_utc" in df.columns:
         avail = pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce")
-        mask &= avail.isna() | (avail <= pd.Timestamp(cutoff_utc))
+        mask &= avail.notna() & (avail <= pd.Timestamp(cutoff_utc))
     if "effective_from_utc" in df.columns:
         ef_from = pd.to_datetime(df["effective_from_utc"], utc=True, errors="coerce")
         mask &= ef_from.notna() & (ef_from <= pd.Timestamp(cutoff_utc))

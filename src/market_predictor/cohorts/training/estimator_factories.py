@@ -56,6 +56,8 @@ def _fit_predict_folds(
     y_target: FloatArray,
     folds: Sequence[Any],
     estimator_factory: Callable[[], _FitPredictEstimator],
+    *,
+    train_target_builder: Callable[[IntArray], FloatArray] | None = None,
 ) -> tuple[FloatArray, IntArray, Any]:
     """Fit an estimator strictly inside each fold's training indices and score its validation indices."""
     n_rows = x_mat.shape[0]
@@ -68,11 +70,12 @@ def _fit_predict_folds(
         fold_labels[va_idx] = int(fold.fold_index)
         if tr_idx.size == 0 or va_idx.size == 0:
             continue
-        tr_valid = tr_idx[np.isfinite(y_target[tr_idx])]
-        if tr_valid.size < 2:
+        y_tr_all = train_target_builder(tr_idx) if train_target_builder is not None else y_target[tr_idx]
+        valid_mask = np.isfinite(y_tr_all)
+        if int(np.count_nonzero(valid_mask)) < 2:
             continue
         est = estimator_factory()
-        est.fit(x_mat[tr_valid], y_target[tr_valid])
+        est.fit(x_mat[tr_idx[valid_mask]], y_tr_all[valid_mask])
         preds = np.asarray(est.predict(x_mat[va_idx]), dtype=np.float64)
         oos_scores[va_idx] = preds
 

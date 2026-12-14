@@ -48,6 +48,7 @@ def build_three_cohort_bundle_payloads(
     acceptance_gates: Mapping[str, dict[str, Any]],
     decision_start: date,
     development_end: date,
+    midcap_portfolio_key: str = "core_70_spy_30_midcap_buffered_vix_shield",
 ) -> dict[str, CohortBundlePayload]:
     """Assemble verified ``CohortBundlePayload`` objects for all three research cohorts."""
     sp500_rows = np.flatnonzero(sp500_mask)
@@ -144,7 +145,7 @@ def build_three_cohort_bundle_payloads(
                     else best_midcap.midcap_5b_time_block_slice.to_dict()
                 ),
             },
-            portfolio_summary=portfolio_audit_to_dict(portfolios["core_70_spy_30_midcap_buffered_vix_shield"]),
+            portfolio_summary=portfolio_audit_to_dict(portfolios[midcap_portfolio_key]),
         ),
         "catalyst_earnings": CohortBundlePayload(
             cohort="catalyst_earnings",

@@ -65,8 +65,12 @@ def score_catalyst_earnings_live(
         dtc_veto = (tk in inputs.finra_dtc_veto_symbols) if dtc is not None else None
         big_beat = news.big_double_beat is True
         dbl_beat = news.double_beat is True
-        stage2_ok = m.above_sma200 is not False
-        liq_ok = m.median_dollar_volume_20d is None or m.median_dollar_volume_20d >= MIN_EARNINGS_DESK_ADV_USD
+        stage2_ok = m.has_decision_day_bar and m.above_sma200 is True
+        liq_ok = (
+            m.has_decision_day_bar
+            and m.median_dollar_volume_20d is not None
+            and m.median_dollar_volume_20d >= MIN_EARNINGS_DESK_ADV_USD
+        )
 
         score = (
             (1.0 if big_beat else (0.5 if dbl_beat else 0.0))
@@ -97,7 +101,7 @@ def score_catalyst_earnings_live(
             action, score = "VETO_HIGH_DTC", min(score, -0.20)
             explanation = f"High FINRA short-interest trap veto (DTC={dtc:.1f}d > 10d)." if dtc is not None else "High FINRA DTC veto."
         else:
-            pos = big_beat or dbl_beat or (eps_s is not None and eps_s > 0.0) or (news.positive_news_flag is True)
+            pos = big_beat or dbl_beat or (eps_s is not None and eps_s > 0.0)
             if pos and stage2_ok and liq_ok and follow is not None and follow <= 0.0 and (cloc is None or cloc >= 0.35):
                 action = "BUY_PULLBACK_EARNINGS_CONFIRMATION"
                 explanation = f"{beat_lbl} with constructive Day-1 pullback (advisory Desk alert).{zone}"

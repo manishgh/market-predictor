@@ -42,6 +42,7 @@ class LiveTickerMetrics:
     day1_low_usd: float | None = None
     day1_midpoint_usd: float | None = None
     bars_available: bool = False
+    has_decision_day_bar: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +197,7 @@ def compute_ticker_technical_metrics(
             above_sma50=above_50, above_sma200=above_200, single_day_excess_return=excess_1d,
             volume_ratio_20d=vol_ratio, day1_gap_pct=gap_pct, day1_intraday_follow_through=follow,
             day1_close_location=cloc, day1_high_usd=d1_hi, day1_low_usd=d1_lo, day1_midpoint_usd=d1_mid,
-            bars_available=True,
+            bars_available=True, has_decision_day_bar=is_exact_decision_bar,
         )
     return out
 

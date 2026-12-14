@@ -40,14 +40,6 @@ def _pct_ranks(values: Mapping[str, float]) -> dict[str, float]:
     return {str(k): float(v) for k, v in ranked.items()}
 
 
-def _finviz_perf_fallback(row: Mapping[str, Any]) -> float | None:
-    vals = [v for k in ("perf_half_year", "perf_year", "perf_quarter", "perf_month") if (v := _opt_float(row.get(k))) is not None]
-    if vals:
-        return float(sum(vals) / len(vals))
-    tp, px = _opt_float(row.get("target_price")), _opt_float(row.get("price"))
-    return float(tp / px - 1.0) if (tp is not None and px is not None and px > 0.0) else None
-
-
 def _base_record(
     *,
     inputs: LiveSnapshotInputs, cohort: str, ticker: str, security_id: str, sector: str,
@@ -113,35 +105,33 @@ def _to_candidate_rows(records: Sequence[Mapping[str, Any]], *, top_k: int, buy_
 def score_sp500_live(
     inputs: LiveSnapshotInputs, cfg: Sp500TwoSignalRunConfig, top_k: int, screener_by_tk: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], tuple[ShadowCandidateRow, ...]]:
-    """Score active, non-excluded S&P 500 constituents using Two-Signal momentum + VIX panic + earnings guard."""
+    """Score active, non-excluded S&P 500 constituents strictly from verified SIP bars; fail closed on missing bars."""
     mom126: dict[str, float] = {}
     mom252: dict[str, float] = {}
     prox52: dict[str, float] = {}
-    fb_mom: dict[str, float] = {}
     pre_rows: list[tuple[str, LiveTickerMetrics, float, Mapping[str, Any]]] = []
     for tk in sorted(inputs.sp500_tickers - inputs.excluded_tickers):
         sc_row = screener_by_tk.get(tk, {})
         m = inputs.metrics_by_ticker.get(tk, LiveTickerMetrics())
-        ref_close = m.ref_close_usd if m.ref_close_usd is not None else _opt_float(sc_row.get("price"))
-        if ref_close is None or ref_close < 5.0:
+        if not m.bars_available or not m.has_decision_day_bar or m.ref_close_usd is None or m.ref_close_usd < 5.0:
             continue
-        pre_rows.append((tk, m, ref_close, sc_row))
+        if m.median_dollar_volume_20d is None or m.atr_14_pct is None:
+            continue
+        pre_rows.append((tk, m, m.ref_close_usd, sc_row))
         if m.mom_126d is not None:
             mom126[tk] = m.mom_126d
         if m.mom_252d is not None:
             mom252[tk] = m.mom_252d
         if m.prox_52w is not None:
             prox52[tk] = m.prox_52w
-        if m.mom_126d is None and m.mom_252d is None and (fv := _finviz_perf_fallback(sc_row)) is not None:
-            fb_mom[tk] = fv
 
-    r126, r252, rprox, rfb = _pct_ranks(mom126), _pct_ranks(mom252), _pct_ranks(prox52), _pct_ranks(fb_mom)
+    r126, r252, rprox = _pct_ranks(mom126), _pct_ranks(mom252), _pct_ranks(prox52)
     raw_scores: dict[str, float] = {}
     for tk, _m, _px, _sc in pre_rows:
         parts = [v for v in (r126.get(tk), r252.get(tk), rprox.get(tk)) if v is not None]
-        base = float(sum(parts) / len(parts)) if parts else rfb.get(tk)
-        if base is None:
+        if not parts:
             continue
+        base = float(sum(parts) / len(parts))
         if inputs.news_by_ticker.get(tk, LiveNewsSummary()).positive_news_flag is True:
             base += cfg.positive_precursor_news_boost
         raw_scores[tk] = base
@@ -211,7 +201,7 @@ def score_sp500_live(
 def score_midcap_live(
     inputs: LiveSnapshotInputs, cfg: MidcapLiquidRunConfig, top_k: int, screener_by_tk: Mapping[str, Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], tuple[ShadowCandidateRow, ...]]:
-    """Score liquid ex-S&P 500 mid-caps with sector/vol neutralization, FINRA DTC veto, and 2-of-3 macro shield."""
+    """Score liquid ex-S&P 500 mid-caps strictly from complete SIP bars; fail closed on missing bars or FINRA DTC."""
     elig_items: list[tuple[str, LiveTickerMetrics, float, Mapping[str, Any], str, bool]] = []
     vol_adj_mom: dict[str, float] = {}
     qual_val: dict[str, float] = {}
@@ -222,28 +212,29 @@ def score_midcap_live(
         if mcap is None or mcap < cfg.min_market_cap_usd:
             continue
         m = inputs.metrics_by_ticker.get(tk, LiveTickerMetrics())
-        ref_close = m.ref_close_usd if m.ref_close_usd is not None else _opt_float(sc_row.get("price"))
-        if ref_close is None or ref_close < cfg.min_close_price_usd:
+        if (
+            not m.bars_available
+            or not m.has_decision_day_bar
+            or m.ref_close_usd is None
+            or m.ref_close_usd < cfg.min_close_price_usd
+        ):
             continue
-        if m.bars_available:
-            if m.median_dollar_volume_20d is None or m.median_dollar_volume_20d < cfg.min_adv_20d_usd:
-                continue
-            if m.realized_vol_20d is not None and m.realized_vol_20d < cfg.min_realized_vol_20d:
-                continue
-        else:
-            vol_sc = _opt_float(sc_row.get("volume"))
-            if vol_sc is None or (ref_close * vol_sc) < cfg.min_adv_20d_usd:
-                continue
+        if m.median_dollar_volume_20d is None or m.median_dollar_volume_20d < cfg.min_adv_20d_usd:
+            continue
+        if m.realized_vol_20d is None or m.realized_vol_20d < cfg.min_realized_vol_20d:
+            continue
+        if m.atr_14_pct is None:
+            continue
         biotech = is_binary_biotech_stock(sc_row.get("industry"))
         if cfg.exclude_binary_biotech and biotech:
             continue
         sector = _clean_text(sc_row.get("sector")) or UNKNOWN_SECTOR
-        elig_items.append((tk, m, ref_close, sc_row, sector, biotech))
+        elig_items.append((tk, m, m.ref_close_usd, sc_row, sector, biotech))
 
         mom_parts = [v for v in (m.mom_126d, m.mom_252d) if v is not None]
-        raw_mom = float(sum(mom_parts) / len(mom_parts)) if mom_parts else _finviz_perf_fallback(sc_row)
-        if raw_mom is not None:
-            vol_adj_mom[tk] = raw_mom / (max(m.realized_vol_20d, 0.01) if m.realized_vol_20d is not None else 0.02)
+        if mom_parts:
+            raw_mom = float(sum(mom_parts) / len(mom_parts))
+            vol_adj_mom[tk] = raw_mom / max(m.realized_vol_20d, 0.01)
         if (fpe := _opt_float(sc_row.get("forward_pe"))) is not None and fpe > 0.0:
             qual_val[tk] = 1.0 / fpe
 
@@ -310,6 +301,9 @@ def score_midcap_live(
                 if (dtc is not None and max_dtc is not None)
                 else "Causal FINRA high days-to-cover veto active."
             )
+        elif cfg.max_finra_days_to_cover is not None and dtc is None and action == "BUY":
+            action = "HOLD_MISSING_FINRA_DTC"
+            explanation = "Withhold target weight: causal FINRA days-to-cover unavailable."
         elif ov_bin is True and action in {"BUY", "HOLD"}:
             action, explanation = "AVOID_OVERNIGHT_BINARY", f"Avoid entry ahead of imminent earnings print ({up_ed})."
         scored.append(_base_record(

@@ -176,6 +176,12 @@ def run_live_three_cohort_shadow(
         "bars_audit": dict(inputs.bars_audit),
         "news_source": inputs.news_source,
         "news_audit": dict(inputs.news_audit or {}),
+        "scorer_identity": {
+            "sp500": "live_two_signal_momentum_v1",
+            "midcap_liquid": "live_sector_neutral_vol_adj_heuristic_v1",
+            "catalyst_earnings": "live_structured_big_double_beat_advisory_v1",
+        },
+        "bundle_scorer_parity": False,
         "retrospective_replay": bool(allow_retrospective_replay),
         "finra_dtc_covered_symbols": len(inputs.finra_dtc_by_symbol),
         "finra_dtc_veto_count": len(inputs.finra_dtc_veto_symbols),

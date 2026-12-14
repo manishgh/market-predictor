@@ -8,11 +8,9 @@ and `swing/contracts/research.py`. Those contracts supersede the retained PDF's
 general model sequence and historical test assumptions. Intraday development is
 paused; its existing contracts are unchanged. No metadata audit authorizes training.
 
-This protocol makes the repository's implementation choices explicit where the
-[quantitative trading plan](references/comprehensive_quantitative_trading_model_implementation_plan_intraday_and_swing.pdf)
-states the methodology at a higher level. The source PDF is retained unchanged;
-its SHA-256 is
-`ea8df4ad6f3c1d17666cadff2672887b01ee46211ef11a040715f9890cb2b75b`.
+This protocol is the repository's self-contained governing methodology specification
+(superseding the legacy PDF retired in commit `cb6a15f`, historical SHA-256
+`ea8df4ad6f3c1d17666cadff2672887b01ee46211ef11a040715f9890cb2b75b`).
 
 ## 1. Questions And Evaluation Scopes
 
