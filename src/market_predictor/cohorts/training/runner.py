@@ -189,6 +189,14 @@ def run_three_cohort_training(
         cs_21_dataset, cs_21_audit = _build_cs(PRIMARY_HORIZON_SESSIONS)
         aux_21_rate = _build_aux_rate(PRIMARY_HORIZON_SESSIONS)
         print(f"[three_cohort] Stage 2a built 21d dataset: {len(cs_21_dataset.decision_dates)} rows", flush=True)
+        cs_10_dataset, cs_10_audit = _build_cs(SECONDARY_HORIZON_SESSIONS)
+        aux_10_rate = _build_aux_rate(SECONDARY_HORIZON_SESSIONS)
+        panel_cache.clear()
+        gc.collect()
+        release_unused_process_memory()
+        guard("after building 21d and 10d cross-sectional datasets")
+        print(f"[three_cohort] Stage 2b built 10d dataset: {len(cs_10_dataset.decision_dates)} rows", flush=True)
+
         cs_21_outcomes = run_cross_sectional_ablation(
             cs_21_dataset, n_splits=5, embargo_sessions=PRIMARY_HORIZON_SESSIONS,
             min_stocks_per_date=5, top_k=15, newey_west_lag=3,
@@ -196,15 +204,11 @@ def run_three_cohort_training(
             auxiliary_rate_panel=aux_21_rate,
         )
         del aux_21_rate
-        guard("after 21-session cross-sectional ablation")
+        gc.collect()
         release_unused_process_memory()
+        guard("after 21-session cross-sectional ablation")
         print("[three_cohort] Stage 2a finished 21d CV ablation", flush=True)
 
-        cs_10_dataset, cs_10_audit = _build_cs(SECONDARY_HORIZON_SESSIONS)
-        aux_10_rate = _build_aux_rate(SECONDARY_HORIZON_SESSIONS)
-        panel_cache.clear()
-        gc.collect()
-        print(f"[three_cohort] Stage 2b built 10d dataset: {len(cs_10_dataset.decision_dates)} rows", flush=True)
         cs_10_outcomes = run_cross_sectional_ablation(
             cs_10_dataset, n_splits=5, embargo_sessions=SECONDARY_HORIZON_SESSIONS,
             min_stocks_per_date=5, top_k=15, newey_west_lag=5,
@@ -212,8 +216,9 @@ def run_three_cohort_training(
             auxiliary_rate_panel=aux_10_rate,
         )
         del aux_10_rate
-        guard("after 10-session cross-sectional ablation")
+        gc.collect()
         release_unused_process_memory()
+        guard("after 10-session cross-sectional ablation")
         print("[three_cohort] Stage 2b finished 10d CV ablation", flush=True)
 
         model_order = (
@@ -288,8 +293,9 @@ def run_three_cohort_training(
             sim_unadjusted_prices=cs_unadj_exec, decision_atr14_pcts=cs_atr14,
             adverse_filing_exit_keys=adverse_filing_exits,
         )
-        guard("after cross-sectional funded portfolios")
+        gc.collect()
         release_unused_process_memory()
+        guard("after cross-sectional funded portfolios")
 
         earn_dev_dataset, earn_ext_dataset, earn_audit = build_earnings_dataset_from_sources(
             wider_data.panel, unadjusted_close=wider_data.unadjusted_close,
@@ -313,8 +319,9 @@ def run_three_cohort_training(
                 earn_dev_dataset=earn_dev_dataset, best_earnings=best_earnings, settlements=settlements,
             )
         )
-        guard("after earnings ablation and portfolios")
+        gc.collect()
         release_unused_process_memory()
+        guard("after earnings ablation and portfolios")
 
         sp_wf = None if best_sp500.walk_forward_report is None else best_sp500.walk_forward_report.get_slice("sp500")
         mc_wf = None if best_midcap.walk_forward_report is None else best_midcap.walk_forward_report.get_slice("midcap_liquid")

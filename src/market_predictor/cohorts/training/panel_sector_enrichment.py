@@ -221,18 +221,19 @@ def _extract_issuer_company_facts_features(
                 slim_classify, slim_numeric = slim_facts_by_cik[cik]
             else:
                 payload = company_facts_loader(cik)
-                if need_quality_slow and payload is not None:
-                    sec_issuer_map[sid] = cik
-                    kept_facts, _ = keep_filed_by(payload, last_filed_iso)
-                    issuer_facts_cache[cik] = kept_facts
+                if payload is not None:
+                    if need_quality_slow:
+                        sec_issuer_map[sid] = cik
+                        kept_facts, _ = keep_filed_by(payload, last_filed_iso)
+                        issuer_facts_cache[cik] = kept_facts
+                    if col_i not in rate_timelines_by_col:
+                        rate_timelines_by_col[col_i] = extract_issuer_rate_balance_sheet_timeline(
+                            payload, max_filed_iso=last_filed_iso
+                        )
                 slim_classify, slim_numeric = _slim_company_facts_for_date_queries(payload)
                 del payload
                 if precomputed_panel_cache is not None:
                     slim_facts_by_cik[cik] = (slim_classify, slim_numeric)
-            if col_i not in rate_timelines_by_col and slim_numeric is not None:
-                rate_timelines_by_col[col_i] = extract_issuer_rate_balance_sheet_timeline(
-                    slim_numeric, max_filed_iso=last_filed_iso
-                )
 
         filings_list = sec_filings_by_sid.get(sid, ())
         dated_forms_for_sid: list[tuple[str, date]] = [

@@ -20,7 +20,6 @@ from market_predictor.catalysts.sec_filings.content_features import (
 )
 from market_predictor.core.calendar import MARKET_TIMEZONE
 from market_predictor.evidence.hashing import file_sha256
-from market_predictor.features.macro_regime import RATE_BALANCE_SHEET_TAGS
 from market_predictor.features.panel import SealedPeriodError
 from market_predictor.modeling.portfolio.settlement_ledger import (
     DocumentarySettlement,
@@ -42,7 +41,6 @@ _SLIM_FACT_TAGS: Final[frozenset[tuple[str, str]]] = frozenset(
     + REVENUE_TAGS
     + GROSS_PROFIT_TAGS
     + COST_OF_REVENUE_TAGS
-    + RATE_BALANCE_SHEET_TAGS
 )
 
 
