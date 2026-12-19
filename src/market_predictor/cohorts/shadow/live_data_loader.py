@@ -28,6 +28,7 @@ from market_predictor.cohorts.shadow.live_risk_guards_loader import (
     load_live_finra_dtc,
     load_live_macro_state,
 )
+from market_predictor.cohorts.shadow.market_context import nightly_context, observed_industries
 from market_predictor.core.calendar import get_xnys_calendar, resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
 from market_predictor.evidence.hashing import file_sha256
@@ -72,6 +73,7 @@ class LiveSnapshotInputs:
     news_audit: dict[str, Any] | None = None
     bars_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     sec_corpus: LiveSecCorpus | None = None
+    market_by_ticker: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 def _find_latest_finviz_parquet(root: Path, decision_date: date) -> Path | None:
@@ -276,17 +278,12 @@ def _coerce_news_records(items: Sequence[Any]) -> tuple[NewsArticleRecord, ...]:
         if isinstance(item, NewsArticleRecord):
             out.append(item)
         else:
-            out.append(
-                NewsArticleRecord(
-                    event_id=str(item.event_id),
-                    ticker=str(item.ticker),
-                    headline=str(item.headline),
-                    summary=str(item.summary),
-                    available_at_utc=item.available_at_utc,
-                    source=str(item.source),
-                    relation_channel=str(getattr(item, "relation_channel", "direct_issuer")),
-                )
-            )
+            out.append(NewsArticleRecord(
+                event_id=str(item.event_id), ticker=str(item.ticker), headline=str(item.headline),
+                summary=str(item.summary), available_at_utc=item.available_at_utc, source=str(item.source),
+                first_observed_utc=getattr(item, "first_observed_utc", None),
+                relation_channel=str(getattr(item, "relation_channel", "direct_issuer")),
+            ))
     return tuple(out)
 
 
@@ -363,27 +360,32 @@ def load_live_snapshot_inputs(
         mc_mask = pd.to_numeric(screener_df["market_cap_usd"], errors="coerce") >= 1_500_000_000.0
         req_syms.extend(screener_df.loc[mc_mask, "ticker"].astype(str).tolist())
     resolved_bars, bars_source, bars_audit = _resolve_bars_input(
-        decision_date=decision_date, bars_df=bars_df, fetch_live_bars=fetch_live_bars,
-        bars_fetcher=bars_fetcher, req_syms=req_syms,
-    )
+        decision_date=decision_date, bars_df=bars_df, fetch_live_bars=fetch_live_bars, bars_fetcher=bars_fetcher, req_syms=req_syms)
     resolved_news, news_source, news_audit = _resolve_news_input(
-        decision_date=decision_date, news_articles=news_articles,
-        fetch_live_news=fetch_live_news, news_fetcher=news_fetcher, req_syms=req_syms,
-    )
+        decision_date=decision_date, news_articles=news_articles, fetch_live_news=fetch_live_news,
+        news_fetcher=news_fetcher, req_syms=req_syms)
     resolved_corpus = sec_corpus
     if resolved_corpus is None and not resolved_bars.empty:
         sym_col = "symbol" if "symbol" in resolved_bars.columns else ("ticker" if "ticker" in resolved_bars.columns else None)
         bar_syms = set(resolved_bars[sym_col].astype(str).tolist()) if sym_col is not None else set()
         resolved_corpus = load_local_causal_sec_corpus(root, decision_date, symbols=set(req_syms) | bar_syms)
 
+    cutoff = clock.session_close_utc.astimezone(UTC)
+    news = summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=cutoff)
+    industries = observed_industries(screener_df, cutoff)
+    # The nightly Finviz file normally arrives after the close. Use the previous dated file.
+    if not industries and finviz_df is None and finviz_parquet is None:
+        previous, _ = load_finviz_screener(root, prior_session)
+        industries = observed_industries(previous, cutoff)
+    context = nightly_context(resolved_bars, industries, news, prior=prior_session, session=decision_date)
     return LiveSnapshotInputs(
         decision_date, intended_entry, prior_session, session_after_entry,
         screener_df, screener_audit, sp500_set, sp500_meta, excluded_tickers, exclusions_sha,
         macro_state, finra_dtc, finra_vetoes, finra_audit,
         compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date),
-        summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=clock.session_close_utc.astimezone(UTC)),
+        news,
         bars_source, bars_audit, news_source, news_audit,
-        resolved_bars, resolved_corpus,
+        resolved_bars, resolved_corpus, context,
     )
 
 

@@ -5,7 +5,7 @@ import hashlib
 import json
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -19,10 +19,8 @@ from market_predictor.modeling.bundles import (
     THREE_COHORT_NAMES,
     compute_feature_contract_sha256,
 )
-from market_predictor.research_api.service import ResearchFeatureUnavailableError
+from market_predictor.research_api.errors import ResearchFeatureUnavailableError
 from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
-from market_predictor.serving.prediction_service import PredictionService
-from tests.test_api import StubPredictionService
 
 
 def _sha256_bytes(path: Path) -> str:
@@ -313,7 +311,6 @@ def _make_client(
 ) -> TestClient:
     cohort_service = ThreeCohortResearchService(repo_root, bundle_dir=bundle_dir)
     app = create_app(
-        cast(PredictionService, StubPredictionService()),
         three_cohort_service=cohort_service,
         security_config=security_config or ApiSecurityConfig(mode="disabled"),
     )

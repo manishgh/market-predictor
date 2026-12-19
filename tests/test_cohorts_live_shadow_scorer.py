@@ -40,7 +40,7 @@ from market_predictor.modeling.bundles import (
     write_three_cohort_bundle,
 )
 from market_predictor.modeling.estimators import Stage2ResidualEstimator, ZeroFitBaselineEstimator
-from market_predictor.research_api.service import ResearchModelUnavailableError
+from market_predictor.research_api.errors import ResearchModelUnavailableError
 from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 
 
@@ -252,6 +252,11 @@ def test_live_shadow_scores_all_three_cohorts_and_finra_dtc_causality(tmp_path: 
 
     snap_dir = shadow_dir / "2026-12-09"
     ls_df = pd.read_parquet(snap_dir / LIVE_SCORES_FILENAME)
+    for data in ls_df["catalyst_news_signal_json"]:
+        context = json.loads(data)["market_context"]
+        if context:
+            assert context["research_only"] and not context["actionable"]
+            assert context["as_of_utc"].startswith("2026-12-09")
     assert set(ls_df["cohort"].unique()) == set(THREE_COHORT_NAMES)
     assert all(ls_df["actionable"] == False)  # noqa: E712
     assert float(ls_df["ref_close_usd"].max()) < 1000.0

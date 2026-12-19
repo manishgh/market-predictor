@@ -116,7 +116,8 @@ def score_catalyst_earnings_live(
         neg_flag = (news.guidance_cut_or_miss is True or news.negative_news_flag is True) if has_neg_input else None
         cat = evaluate_catalyst_news_signal(
             negative_news_flag=neg_flag, positive_news_flag=news.positive_news_flag,
-            sec_8k_202_reaction=gap, vix_backwardation=inputs.macro_state.vix_backwardation, binary_biotech=biotech,
+            # A daily opening gap is not verified evidence of an Item 2.02 filing reaction.
+            sec_8k_202_reaction=None, vix_backwardation=inputs.macro_state.vix_backwardation, binary_biotech=biotech,
         )
         scored.append(build_base_record(
             inputs=inputs, cohort="catalyst_earnings", ticker=tk, security_id=f"ticker:{tk}", sector=sector,

@@ -1,5 +1,15 @@
 # Active Edge Rebuild Handoff
 
+## December 19, 2026 — Legacy API Removal & NKE Speculative Earnings-Miss Fix
+
+- **Single V1 API (`api.py` + `research_api/`):** Removed the retired 6-model return endpoints (`GET /v1/research/models`, `POST /v1/research/predict`, `POST /v1/research/forecast`), the unused `POST /v1/predictions/swing` and `POST /v1/replays/investment` HTTP routes, dead modules (`research_api/{catalog,service,forecast,server}.py`, `research_api/static/`, `swing/features/observed_return_publication.py`), `configs/research_model_catalog.toml`, `docs/contracts/prediction_api.md`, and obsolete API tests (`test_research_api.py`, `test_return_api_contract.py`, `test_swing_prediction_api.py`). `/v1/health/ready` and `/v1/operations/health` now check the SHA-256 verified `three_cohort_v1` bundle and latest live shadow snapshot.
+- **Unpromoted legacy return models deleted (user-approved):** Deleted `data/research/swing_{technical,relationship,news}_return_models_initial_fit/` (`~639 MB`; all 6 specifications had negative top-15 OOS excess vs. `SPY`, `-0.04%` to `-0.29%`/10d across `609` dates). Retained all raw candles, news, SEC filings, canonical authorities, `free_feeds`, `three_cohort_v1`, and `three_cohort_shadow`.
+- **Market-context patch preserved + NKE speculative earnings-miss bug fixed:** Kept all `market-context` upgrades (`market_events.py`, `market_context.py`, `live_data_loader.py`, `live_market_metrics.py`, `live_cohort_scorers.py`, `live_earnings_scorer.py`) and added anticipatory pre-earnings preview filtering (`speculative_earnings_ids`) so analyst previews like *"Oppenheimer anticipates an earnings miss"* are no longer misclassified as reported `earnings_miss` or `guidance_cut_or_miss`, while genuine reported misses remain flagged as `adverse_company_event`.
+
+## December 17, 2026 research check
+
+The MU replay at 19:24 UTC used a prior-session screener, 59 of 65 other semiconductor issuers with matching minute observations, and an SMH benchmark for the reported downgrade. The price recovered while trailing SMH. The market signal was positive with mixed news. The previous day's opening gap lacked evidence of an earnings filing reaction. This diagnostic uses known outcomes for debugging. Prospective accuracy, returns after costs and performance on unseen issuers remain unverified. No release or promotion was performed.
+
 ## Current checkout and checkpoint (December 14, 2026)
 
 Use `C:/project/market-predictor` on `main`. Every cohort bundle and `/v1/research/*` route remains strictly `research_only = true` and `actionable = false`; broker paper execution lives exclusively in `C:/project/trading_flow`.

@@ -14,10 +14,8 @@ import pandas as pd
 from market_predictor.catalysts.issuer_events.earnings_surprise_parser import (
     extract_structured_earnings_surprise,
 )
-from market_predictor.catalysts.issuer_events.news_classifier import (
-    NewsArticleRecord,
-    build_news_catalyst_snapshot_features,
-)
+from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
+from market_predictor.catalysts.issuer_events.news_classifier.market_events import MarketEvents, market_events
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +57,7 @@ class LiveNewsSummary:
     double_beat: bool | None = None
     big_double_beat: bool | None = None
     guidance_raise: bool | None = None
+    events: MarketEvents | None = None
 
 
 def _opt_float(raw: object) -> float | None:
@@ -240,17 +239,17 @@ def summarize_causal_news_by_ticker(
         return {}
     by_tk: dict[str, list[NewsArticleRecord]] = {}
     for art in articles:
+        if art.available_at_utc > decision_cutoff_utc or (art.first_observed_utc and art.first_observed_utc > decision_cutoff_utc):
+            continue
         by_tk.setdefault(art.ticker.strip().upper(), []).append(art)
     summaries: dict[str, LiveNewsSummary] = {}
     for tk, tk_articles in by_tk.items():
-        feats = build_news_catalyst_snapshot_features(
-            tk_articles, decision_cutoff_utc=decision_cutoff_utc, news_queried=True, ticker=tk,
-        )
-        pos_5d = float(feats.get("positive_catalyst_count_5d") or 0.0)
-        neg_5d = float(feats.get("negative_catalyst_count_5d") or 0.0)
-        earn_cats = ("earnings_beat", "earnings_miss", "guidance_raise", "guidance_cut")
-        earn_5d = sum(float(feats.get(f"cat_{c}_count_5d") or 0.0) for c in earn_cats)
-        neg_earn_5d = sum(float(feats.get(f"cat_{c}_count_5d") or 0.0) for c in ("earnings_miss", "guidance_cut"))
+        events = market_events(tk_articles, ticker=tk, cutoff=decision_cutoff_utc)
+        pos_5d, neg_5d = events.positive_count, events.negative_count
+        earn_cats = {"earnings_beat", "earnings_miss", "guidance_raise", "guidance_cut"}
+        neg_earn_cats = {"earnings_miss", "guidance_cut"}
+        has_refined_earn = bool((set(events.positives) | set(events.negatives)) & earn_cats)
+        has_refined_neg_earn = bool(set(events.negatives) & neg_earn_cats)
         surp = extract_structured_earnings_surprise(tk_articles, decision_cutoff_utc=decision_cutoff_utc)
         has_struct = (
             surp.eps_surprise_pct is not None
@@ -265,9 +264,10 @@ def summarize_causal_news_by_ticker(
         summaries[tk] = LiveNewsSummary(
             negative_news_flag=neg_5d > 0.0,
             positive_news_flag=pos_5d > 0.0,
-            fresh_earnings_news_catalyst=(earn_5d > 0.0) or has_struct,
-            guidance_cut_or_miss=(neg_earn_5d > 0.0) or surp.guidance_cut or surp.eps_miss or surp.revenue_miss,
-            net_catalyst_sentiment_5d=_opt_float(feats.get("net_catalyst_sentiment_5d")),
+            fresh_earnings_news_catalyst=has_refined_earn or has_struct,
+            guidance_cut_or_miss=has_refined_neg_earn or surp.guidance_cut or surp.eps_miss or surp.revenue_miss,
+            events=events,
+            net_catalyst_sentiment_5d=float(pos_5d - neg_5d),
             eps_surprise_pct=surp.eps_surprise_pct,
             revenue_surprise_pct=surp.revenue_surprise_pct,
             double_beat=surp.double_beat if has_struct else None,

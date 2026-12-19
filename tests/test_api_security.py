@@ -20,7 +20,7 @@ from market_predictor.api_security import (
     PrincipalRateLimiter,
 )
 from market_predictor.telemetry import RuntimeTelemetry
-from tests.test_api import StubPredictionService, StubReplayService
+from tests.test_api import StubThreeCohortService
 
 
 class ApiAuthenticatorTests(unittest.TestCase):
@@ -149,7 +149,7 @@ class SecuredPredictionApiTests(unittest.TestCase):
         )
         client = TestClient(
             create_app(
-                StubPredictionService(),  # type: ignore[arg-type]
+                StubThreeCohortService(),  # type: ignore[arg-type]
                 security_config=config,
                 rate_limiter=limiter,
                 maximum_body_bytes=1_024,
@@ -157,21 +157,21 @@ class SecuredPredictionApiTests(unittest.TestCase):
         )
 
         missing = client.post(
-            "/v1/predictions/swing",
-            json={"tickers": ["MSFT"]},
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": ["MSFT"]},
         )
         valid = client.post(
-            "/v1/predictions/swing",
-            json={"tickers": ["MSFT"]},
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": ["MSFT"]},
             headers=self._authorization(),
         )
         limited = client.post(
-            "/v1/predictions/swing",
-            json={"tickers": ["MSFT"]},
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": ["MSFT"]},
             headers=self._authorization(),
         )
         oversized = client.post(
-            "/v1/predictions/swing",
+            "/v1/research/cohorts/monitor",
             content=b"{" + b"x" * 2_000 + b"}",
             headers={
                 **self._authorization(),
@@ -186,7 +186,7 @@ class SecuredPredictionApiTests(unittest.TestCase):
         self.assertIn("retry-after", limited.headers)
         self.assertEqual(oversized.status_code, 413)
 
-    def test_scoped_operations_minimal_readiness_and_disabled_replay(self) -> None:
+    def test_scoped_operations_minimal_readiness_and_retired_routes(self) -> None:
         config = ApiSecurityConfig(
             mode="development",
             development_token=self.token,
@@ -194,10 +194,8 @@ class SecuredPredictionApiTests(unittest.TestCase):
         )
         client = TestClient(
             create_app(
-                StubPredictionService(),  # type: ignore[arg-type]
-                replay_service=StubReplayService(),  # type: ignore[arg-type]
+                StubThreeCohortService(),  # type: ignore[arg-type]
                 security_config=config,
-                replay_enabled=False,
             )
         )
 
@@ -208,9 +206,9 @@ class SecuredPredictionApiTests(unittest.TestCase):
             headers=self._authorization(),
         )
         metrics = client.get("/v1/metrics", headers=self._authorization())
-        replay = client.post(
-            "/v1/replays/investment",
-            json={"snapshot_id": "a" * 64, "ticker": "MSFT"},
+        retired = client.post(
+            "/v1/predictions/swing",
+            json={"tickers": ["MSFT"]},
             headers=self._authorization(),
         )
 
@@ -220,7 +218,7 @@ class SecuredPredictionApiTests(unittest.TestCase):
         self.assertEqual(operations.status_code, 200)
         self.assertIn("components", operations.json())
         self.assertEqual(metrics.status_code, 403)
-        self.assertEqual(replay.status_code, 404)
+        self.assertEqual(retired.status_code, 404)
 
     def test_ticker_contract_rejects_noncanonical_and_oversized_lists(self) -> None:
         config = ApiSecurityConfig(
@@ -230,19 +228,19 @@ class SecuredPredictionApiTests(unittest.TestCase):
         )
         client = TestClient(
             create_app(
-                StubPredictionService(),  # type: ignore[arg-type]
+                StubThreeCohortService(),  # type: ignore[arg-type]
                 security_config=config,
             )
         )
 
         invalid = client.post(
-            "/v1/predictions/swing",
-            json={"tickers": ["../../MSFT"]},
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": ["../../MSFT"]},
             headers=self._authorization(),
         )
         too_many = client.post(
-            "/v1/predictions/swing",
-            json={"tickers": [f"A{index:03d}" for index in range(101)]},
+            "/v1/research/cohorts/monitor",
+            json={"cohort": "sp500", "watchlist": [f"A{index:03d}" for index in range(101)]},
             headers=self._authorization(),
         )
 
@@ -258,7 +256,7 @@ class SecuredPredictionApiTests(unittest.TestCase):
         telemetry = RuntimeTelemetry()
         client = TestClient(
             create_app(
-                StubPredictionService(),  # type: ignore[arg-type]
+                StubThreeCohortService(),  # type: ignore[arg-type]
                 telemetry=telemetry,
                 security_config=config,
             )
@@ -266,8 +264,8 @@ class SecuredPredictionApiTests(unittest.TestCase):
 
         with self.assertLogs("market_predictor.telemetry", level="INFO") as captured:
             response = client.post(
-                "/v1/predictions/swing",
-                json={"tickers": ["MSFT"]},
+                "/v1/research/cohorts/monitor",
+                json={"cohort": "sp500", "watchlist": ["MSFT"]},
                 headers={
                     **self._authorization(),
                     "x-correlation-id": "trading-flow:security-test",

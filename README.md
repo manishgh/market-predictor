@@ -94,7 +94,7 @@ $env:API_DEVELOPMENT_BEARER_TOKEN = "replace-with-a-private-token-at-least-32-ch
 .venv\Scripts\uvicorn.exe market_predictor.api:create_app --factory --host 127.0.0.1 --port 8000
 ```
 
-Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:8000/docs`. See **[docs/research_api.md](docs/research_api.md)** and **[docs/contracts/prediction_api.md](docs/contracts/prediction_api.md)** for full `/v1/` schemas and examples.
+Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:8000/docs`. See **[docs/research_api.md](docs/research_api.md)** for full `/v1/` schemas and examples.
 
 ### 4. Verification & Quality Gates
 
@@ -103,7 +103,7 @@ Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:
 .venv\Scripts\pytest.exe tests/test_research_lane_run_config.py tests/test_research_lane_two_signal_engine.py tests/test_research_lane_three_cohort_shadow.py tests/test_research_lane_train_three_cohorts.py tests/test_api_docs_route_parity.py -q
 
 # FastAPI V1 route contract tests
-.venv\Scripts\pytest.exe tests/test_research_api_three_cohorts.py tests/test_swing_prediction_api.py -q
+.venv\Scripts\pytest.exe tests/test_research_api_three_cohorts.py tests/test_api.py tests/test_api_security.py tests/test_api_docs_route_parity.py -q
 
 # Lint & strict static typing
 .venv\Scripts\ruff.exe check src/market_predictor/core src/market_predictor/features src/market_predictor/modeling src/market_predictor/cohorts tests/test_research_lane_run_config.py scripts/generate_ml_results_charts.py
@@ -118,8 +118,7 @@ Interactive OpenAPI docs are available in development mode at `http://127.0.0.1:
 |---|---|
 | [docs/code_design.md](docs/code_design.md) | Repo-wide code design map: which package does what & why, plus duplication, monolith, and dead-code registers |
 | [docs/ml_research_and_results.md](docs/ml_research_and_results.md) | Visual ML research report, 4 reproducible SVG charts, Two-Signal architecture, and plain-English + formal ML glossary |
-| [docs/research_api.md](docs/research_api.md) | Complete `/v1/research/cohorts` & Two-Signal API reference, auth, JSON schemas, and PowerShell/curl examples |
-| [docs/contracts/prediction_api.md](docs/contracts/prediction_api.md) | Canonical governed `/v1/predictions/swing` contract (`market_predictor.prediction.v1`) for `trading_flow` |
+| [docs/research_api.md](docs/research_api.md) | Complete `/v1/` Three-Cohort, Two-Signal, health, and metrics API reference with PowerShell examples |
 | [AGENTS.md](AGENTS.md) | Mandatory engineering covenant, causality rules, memory ceilings, and governance boundaries |
 | [docs/reviews/active_edge_rebuild_handoff.md](docs/reviews/active_edge_rebuild_handoff.md) | Live continuation handoff, verified commits, data retention log, and exact next step |
 
@@ -134,8 +133,7 @@ configs/
 docs/
   ml_research_and_results.md     # Visual ML results, charts, and glossary
   assets/charts/                 # Reproducible SVG charts generated from saved results
-  contracts/prediction_api.md    # Governed V1 prediction contract for trading_flow
-  research_api.md                # V1 research & three-cohort Two-Signal API guide
+  research_api.md                # Canonical V1 Three-Cohort & Two-Signal API guide
 scripts/
   generate_ml_results_charts.py  # Rebuilds all SVG charts from saved outputs
   run_nightly_live_shadow.ps1    # Canonical nightly free_feeds -> 3-cohort live shadow runner

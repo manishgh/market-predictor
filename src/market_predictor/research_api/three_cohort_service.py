@@ -12,7 +12,7 @@ import io
 import json
 import math
 from collections.abc import Mapping, Sequence
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,13 +39,13 @@ from market_predictor.modeling.bundles import (
     THREE_COHORT_NAMES,
     verify_three_cohort_bundle,
 )
+from market_predictor.research_api.errors import (
+    ResearchFeatureUnavailableError,
+    ResearchModelUnavailableError,
+)
 from market_predictor.research_api.live_shadow_service import (
     enrich_latest_shadow_candidate,
     maybe_monitor_from_live_shadow,
-)
-from market_predictor.research_api.service import (
-    ResearchFeatureUnavailableError,
-    ResearchModelUnavailableError,
 )
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
@@ -906,3 +906,51 @@ class ThreeCohortResearchService:
             "monitored_positions": monitored_positions,
             "monitored_watchlist": monitored_watchlist,
         }
+
+    def health(self) -> dict[str, Any]:
+        """Report SHA-256 bundle and latest shadow readiness for health endpoints."""
+        checked_at = datetime.now(UTC).isoformat()
+        try:
+            top_manifest = self._load_top_manifest()
+            manifest_path = self.bundle_dir / "manifest.json"
+            manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest() if manifest_path.is_file() else ""
+            latest_shadow_date: str | None = None
+            shadow_status = "unavailable"
+            if self.shadow_dir.is_dir():
+                dated_dirs = sorted(
+                    d
+                    for d in self.shadow_dir.iterdir()
+                    if d.is_dir() and len(d.name) == 10 and d.name[4] == "-" and d.name[7] == "-"
+                )
+                if dated_dirs:
+                    latest_dir = dated_dirs[-1]
+                    try:
+                        verify_shadow_snapshot(latest_dir)
+                        latest_shadow_date = latest_dir.name
+                        shadow_status = "ready"
+                    except Exception as shadow_exc:
+                        shadow_status = f"error: {shadow_exc}"
+            return {
+                "status": "ready",
+                "checked_at_utc": checked_at,
+                "components": {
+                    "three_cohort_bundle": {
+                        "status": "ready",
+                        "schema": str(top_manifest.get("schema") or ""),
+                        "manifest_sha256": manifest_sha,
+                    },
+                    "live_shadow": {
+                        "status": shadow_status,
+                        "latest_decision_date": latest_shadow_date,
+                    },
+                },
+            }
+        except Exception as exc:
+            return {
+                "status": "not_ready",
+                "checked_at_utc": checked_at,
+                "reason": str(exc),
+                "components": {
+                    "three_cohort_bundle": {"status": "not_ready"},
+                },
+            }

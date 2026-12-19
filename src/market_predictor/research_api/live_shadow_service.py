@@ -27,7 +27,7 @@ from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapsh
 from market_predictor.core.calendar import MARKET_TIMEZONE, resolve_xnys_session_clock
 from market_predictor.features.fundamentals import evaluate_fundamental_signal
 from market_predictor.features.signals import evaluate_technical_signal
-from market_predictor.research_api.service import ResearchModelUnavailableError
+from market_predictor.research_api.errors import ResearchModelUnavailableError
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
 _HARD_OVERRIDE_ACTIONS: frozenset[str] = frozenset(

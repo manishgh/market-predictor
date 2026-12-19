@@ -82,7 +82,8 @@ def _base_record(
         "vix_backwardation": inputs.macro_state.vix_backwardation,
         "finra_days_to_cover": finra_dtc, "finra_dtc_veto": finra_veto,
         "overnight_earnings_binary": overnight_binary, "upcoming_earnings_date": upcoming_ed,
-        "target_weight": 0.0, "technical_signal": tech_sig, "catalyst_news_signal": cat_sig,
+        "target_weight": 0.0, "technical_signal": tech_sig,
+        "catalyst_news_signal": {**cat_sig, "market_context": inputs.market_by_ticker.get(ticker)},
         "combined_signal_action": action, "explanation": explanation,
         "unavailable_features": sorted(dict.fromkeys(unavailable)), "actionable": False,
     }
