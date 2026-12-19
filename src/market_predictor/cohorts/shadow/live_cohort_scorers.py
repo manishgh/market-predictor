@@ -83,7 +83,16 @@ def _base_record(
         "finra_days_to_cover": finra_dtc, "finra_dtc_veto": finra_veto,
         "overnight_earnings_binary": overnight_binary, "upcoming_earnings_date": upcoming_ed,
         "target_weight": 0.0, "technical_signal": tech_sig,
-        "catalyst_news_signal": {**cat_sig, "market_context": inputs.market_by_ticker.get(ticker)},
+        "catalyst_news_signal": {
+            **cat_sig,
+            "market_context": inputs.market_by_ticker.get(ticker),
+            "catalyst_decay": (
+                news_decay.to_dict()
+                if (news_summary := inputs.news_by_ticker.get(ticker)) is not None
+                and (news_decay := news_summary.decay_summary) is not None
+                else None
+            ),
+        },
         "combined_signal_action": action, "explanation": explanation,
         "unavailable_features": sorted(dict.fromkeys(unavailable)), "actionable": False,
     }
@@ -203,6 +212,9 @@ def score_sp500_live(
             sec_8k_202_reaction=_feat_float(row.features, "sec_8k_202_reaction_21d"),
             negative_news_flag=news.negative_news_flag if cfg.enable_negative_news_exit else None,
             positive_news_flag=news.positive_news_flag,
+            hard_negative_news_flag=news.hard_negative_news_flag if cfg.enable_negative_news_exit else None,
+            soft_negative_news_weight=news.soft_negative_news_weight if cfg.enable_negative_news_exit else None,
+            absorbed_catalyst_reasons=news.decay_summary.absorbed_reasons if news.decay_summary else (),
             single_day_excess_return=row.single_day_excess_return if news.negative_news_flag is not None else None,
             volume_ratio_20d=row.volume_ratio_20d if news.negative_news_flag is not None else None,
             vix_backwardation=inputs.macro_state.vix_backwardation if cfg.enable_vix_panic_shield else None,
@@ -323,6 +335,9 @@ def score_midcap_live(
         cat = evaluate_catalyst_news_signal(
             accounting_distress=_feat_flag(row.features, "accounting_distress_flag_60d"),
             negative_news_flag=news.negative_news_flag, positive_news_flag=news.positive_news_flag,
+            hard_negative_news_flag=news.hard_negative_news_flag,
+            soft_negative_news_weight=news.soft_negative_news_weight,
+            absorbed_catalyst_reasons=news.decay_summary.absorbed_reasons if news.decay_summary else (),
             vix_backwardation=inputs.macro_state.vix_backwardation if shield_mode == "vix_1d" else None,
             binary_biotech=row.binary_biotech,
         )

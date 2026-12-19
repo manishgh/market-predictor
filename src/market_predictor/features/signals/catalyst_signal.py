@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -14,6 +15,7 @@ DEFAULT_SHOCK_DROP_THRESHOLD = -0.07
 DEFAULT_SHOCK_VOLUME_RATIO = 2.0
 NEGATIVE_EARNINGS_REACTION_THRESHOLD = -0.05
 POSITIVE_EARNINGS_REACTION_THRESHOLD = 0.02
+DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD = 0.50
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +50,10 @@ def evaluate_catalyst_news_signal(
     sec_8k_202_reaction: float | None = None,
     negative_news_flag: bool | None = None,
     positive_news_flag: bool | None = None,
+    hard_negative_news_flag: bool | None = None,
+    soft_negative_news_weight: float | None = None,
+    soft_negative_sell_threshold: float = DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD,
+    absorbed_catalyst_reasons: Sequence[str] = (),
     single_day_excess_return: float | None = None,
     volume_ratio_20d: float | None = None,
     vix_backwardation: bool | None = None,
@@ -60,10 +66,14 @@ def evaluate_catalyst_news_signal(
         raise ValueError("shock_drop_threshold must be finite")
     if not math.isfinite(shock_volume_ratio) or shock_volume_ratio < 0.0:
         raise ValueError("shock_volume_ratio must be finite and non-negative")
+    if not math.isfinite(soft_negative_sell_threshold) or soft_negative_sell_threshold < 0.0:
+        raise ValueError("soft_negative_sell_threshold must be finite and non-negative")
 
     clean_8k_reaction = finite_float_or_none(sec_8k_202_reaction)
     clean_1d_excess = finite_float_or_none(single_day_excess_return)
     clean_vol_ratio = finite_float_or_none(volume_ratio_20d)
+    clean_soft_neg = finite_float_or_none(soft_negative_news_weight)
+    use_decayed_news = hard_negative_news_flag is not None or clean_soft_neg is not None
 
     all_inputs_absent = (
         dilutive_offering is None
@@ -72,6 +82,8 @@ def evaluate_catalyst_news_signal(
         and clean_8k_reaction is None
         and negative_news_flag is None
         and positive_news_flag is None
+        and hard_negative_news_flag is None
+        and clean_soft_neg is None
         and clean_1d_excess is None
         and clean_vol_ratio is None
         and vix_backwardation is None
@@ -97,10 +109,17 @@ def evaluate_catalyst_news_signal(
             and (clean_vol_ratio is None or clean_vol_ratio >= shock_volume_ratio)
         )
 
+    soft_neg_active = bool(clean_soft_neg is not None and clean_soft_neg >= soft_negative_sell_threshold)
+    news_neg_trigger = (
+        bool(hard_negative_news_flag is True or soft_neg_active)
+        if use_decayed_news
+        else (negative_news_flag is True)
+    )
     negative_filing_inputs_present = (
         accounting_distress is not None
         or dilutive_offering is not None
         or negative_news_flag is not None
+        or use_decayed_news
         or clean_8k_reaction is not None
     )
     negative_news_or_filing_trigger: bool | None
@@ -110,7 +129,7 @@ def evaluate_catalyst_news_signal(
         negative_news_or_filing_trigger = bool(
             accounting_distress is True
             or dilutive_offering is True
-            or negative_news_flag is True
+            or news_neg_trigger
             or (clean_8k_reaction is not None and clean_8k_reaction <= NEGATIVE_EARNINGS_REACTION_THRESHOLD)
         )
 
@@ -150,7 +169,18 @@ def evaluate_catalyst_news_signal(
         reasons.append("Accounting distress filing detected (NT 10-K/10-Q or 8-K Item 4.02).")
     if dilutive_offering is True:
         reasons.append("Dilutive offering filing detected (S-1/S-3/424B5).")
-    if negative_news_flag is True:
+    if use_decayed_news:
+        if hard_negative_news_flag is True:
+            reasons.append("Hard negative news catalyst is active (structural, earnings/guidance, or major contract loss).")
+        if soft_neg_active and clean_soft_neg is not None:
+            reasons.append(
+                f"Unabsorbed fast negative news catalyst is active (weight {clean_soft_neg:.2f} "
+                f">= {soft_negative_sell_threshold:.2f})."
+            )
+        for absorbed_note in absorbed_catalyst_reasons:
+            if absorbed_note:
+                reasons.append(f"Absorbed/decayed catalyst (no hard sell override): {absorbed_note}")
+    elif negative_news_flag is True:
         reasons.append("Negative news catalyst flag is active.")
     if clean_8k_reaction is not None and clean_8k_reaction <= NEGATIVE_EARNINGS_REACTION_THRESHOLD:
         reasons.append(
@@ -206,6 +236,7 @@ __all__ = [
     "CatalystState",
     "DEFAULT_SHOCK_DROP_THRESHOLD",
     "DEFAULT_SHOCK_VOLUME_RATIO",
+    "DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD",
     "NEGATIVE_EARNINGS_REACTION_THRESHOLD",
     "POSITIVE_EARNINGS_REACTION_THRESHOLD",
     "evaluate_catalyst_news_signal",

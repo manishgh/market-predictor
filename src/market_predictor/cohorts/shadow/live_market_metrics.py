@@ -11,6 +11,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from market_predictor.catalysts.issuer_events.catalyst_decay import CatalystDecaySummary
 from market_predictor.catalysts.issuer_events.earnings_surprise_parser import (
     extract_structured_earnings_surprise,
 )
@@ -58,6 +59,10 @@ class LiveNewsSummary:
     big_double_beat: bool | None = None
     guidance_raise: bool | None = None
     events: MarketEvents | None = None
+    decay_summary: CatalystDecaySummary | None = None
+    hard_negative_news_flag: bool | None = None
+    soft_negative_news_weight: float | None = None
+    net_decayed_catalyst_score: float | None = None
 
 
 def _opt_float(raw: object) -> float | None:

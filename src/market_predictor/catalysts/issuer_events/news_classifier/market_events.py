@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from market_predictor.catalysts.issuer_events.catalyst_decay import CatalystEventInput
 from market_predictor.catalysts.issuer_events.news_classifier.scoring import classify_news_headline_and_summary
 from market_predictor.catalysts.issuer_events.news_classifier.taxonomy import NewsArticleRecord, deduplicate_causal_articles
 
@@ -66,9 +67,16 @@ class MarketEvents:
     positive_count: int
     negative_count: int
     speculative_earnings_ids: tuple[str, ...] = ()
+    event_records: tuple[CatalystEventInput, ...] = ()
 
 
-def market_events(articles: Sequence[NewsArticleRecord], *, ticker: str, cutoff: datetime) -> MarketEvents:
+def market_events(
+    articles: Sequence[NewsArticleRecord],
+    *,
+    ticker: str,
+    cutoff: datetime,
+    decay_lookback_days: int = 90,
+) -> MarketEvents:
     """Refine shadow semantics without changing signed historical feature vectors."""
     eligible = [
         a for a in articles
@@ -81,12 +89,15 @@ def market_events(articles: Sequence[NewsArticleRecord], *, ticker: str, cutoff:
     speculative_earnings: list[str] = []
     ratings: list[datetime] = []
     policy: list[tuple[datetime, str, str]] = []
+    event_records: list[CatalystEventInput] = []
     n = n_pos = n_neg = 0
+    five_day_floor = cutoff - timedelta(days=5)
+    decay_floor = cutoff - timedelta(days=max(5, int(decay_lookback_days)))
     for article in rows:
         at = max(article.available_at_utc, article.first_observed_utc or article.available_at_utc)
-        if article.available_at_utc < cutoff - timedelta(days=5):
+        if article.available_at_utc < decay_floor:
             continue
-        n += 1
+        in_short_window = article.available_at_utc >= five_day_floor
         headline = article.headline
         text = f"{headline} {article.summary}"
         # Vendor spellings include Equalweight, Equal Weight and Equal-Weight.
@@ -96,7 +107,8 @@ def market_events(articles: Sequence[NewsArticleRecord], *, ticker: str, cutoff:
         )
         p, q = set(cls.positive_categories), set(cls.negative_categories)
         if _TARGET.search(text) and not _RATING.search(text):
-            targets.append(article.event_id)
+            if in_short_window:
+                targets.append(article.event_id)
             p.discard("analyst_upgrade")
             q.discard("analyst_downgrade")
         is_reported = bool(_REPORTED_RESULTS.search(text) or _REPORTED_ESTIMATE_MISS.search(text))
@@ -106,13 +118,21 @@ def market_events(articles: Sequence[NewsArticleRecord], *, ticker: str, cutoff:
             (((p | q) & _EARNINGS_CATS) and _EARNINGS_PREVIEW.search(text) and not is_reported)
             or (_SPECULATIVE_MISS_PHRASE.search(text) and not is_reported)
         ):
-            speculative_earnings.append(article.event_id)
+            if in_short_window:
+                speculative_earnings.append(article.event_id)
             p.difference_update(_EARNINGS_CATS)
             q.difference_update(_EARNINGS_CATS)
-        if "analyst_downgrade" in q:
-            ratings.append(at)
         if _DEAL.search(headline) and _VALUE.search(text) and not _UNCERTAIN.search(text) and not q:
             p.add("commercial_commitment")
+        for cat in sorted(p):
+            event_records.append(CatalystEventInput(article.event_id, cat, 1, at))
+        for cat in sorted(q):
+            event_records.append(CatalystEventInput(article.event_id, cat, -1, at))
+        if not in_short_window:
+            continue
+        n += 1
+        if "analyst_downgrade" in q:
+            ratings.append(at)
         if _EXPORT.search(headline):
             # A report about possible easing is a peer risk factor, never a signed order.
             if _TIGHTENING.search(headline) and not re.search(r"\b(?:no|not|denies)\b", headline, re.I):
@@ -126,5 +146,5 @@ def market_events(articles: Sequence[NewsArticleRecord], *, ticker: str, cutoff:
     return MarketEvents(
         n, tuple(sorted(pos)), tuple(sorted(neg)), tuple(sorted(targets)),
         max(ratings, default=None), tuple(sorted(policy)), n_pos, n_neg,
-        tuple(sorted(speculative_earnings)),
+        tuple(sorted(speculative_earnings)), tuple(event_records),
     )

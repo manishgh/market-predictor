@@ -12,6 +12,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
+from market_predictor.cohorts.shadow.live_catalyst_decay import enrich_news_summaries_with_decay
 from market_predictor.cohorts.shadow.live_market_metrics import (
     LiveNewsSummary,
     LiveTickerMetrics,
@@ -369,23 +370,22 @@ def load_live_snapshot_inputs(
         sym_col = "symbol" if "symbol" in resolved_bars.columns else ("ticker" if "ticker" in resolved_bars.columns else None)
         bar_syms = set(resolved_bars[sym_col].astype(str).tolist()) if sym_col is not None else set()
         resolved_corpus = load_local_causal_sec_corpus(root, decision_date, symbols=set(req_syms) | bar_syms)
-
     cutoff = clock.session_close_utc.astimezone(UTC)
-    news = summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=cutoff)
+    raw_news = summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=cutoff)
     industries = observed_industries(screener_df, cutoff)
-    # The nightly Finviz file normally arrives after the close. Use the previous dated file.
     if not industries and finviz_df is None and finviz_parquet is None:
         previous, _ = load_finviz_screener(root, prior_session)
         industries = observed_industries(previous, cutoff)
+    news = enrich_news_summaries_with_decay(
+        raw_news, bars_df=resolved_bars, industries=industries, decision_date=decision_date, cutoff_utc=cutoff,
+    )
     context = nightly_context(resolved_bars, industries, news, prior=prior_session, session=decision_date)
     return LiveSnapshotInputs(
         decision_date, intended_entry, prior_session, session_after_entry,
         screener_df, screener_audit, sp500_set, sp500_meta, excluded_tickers, exclusions_sha,
         macro_state, finra_dtc, finra_vetoes, finra_audit,
-        compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date),
-        news,
-        bars_source, bars_audit, news_source, news_audit,
-        resolved_bars, resolved_corpus, context,
+        compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date), news,
+        bars_source, bars_audit, news_source, news_audit, resolved_bars, resolved_corpus, context,
     )
 
 

@@ -10,6 +10,7 @@ from typing import Any
 
 import pandas as pd
 
+from market_predictor.catalysts.issuer_events.catalyst_decay import SOFT_NEGATIVE_SELL_THRESHOLD
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
 from market_predictor.cohorts.shadow.live_market_metrics import LiveNewsSummary, summarize_causal_news_by_ticker
 from market_predictor.core.calendar import get_xnys_calendar, resolve_xnys_session_clock
@@ -132,9 +133,15 @@ def market_context(
         own = returns.get(symbol)
         summary = news.get(symbol)
         events = summary.events if summary else None
-        positive = bool(events and events.positives)
+        decay = summary.decay_summary if summary else None
+        positive = bool(events and events.positives) or bool(decay and decay.decayed_positive_weight > 0.0)
         concerns = set(events.negatives) if events else set()
-        hard = bool(concerns - {"analyst_downgrade"}) or bool(summary and summary.guidance_cut_or_miss)
+        if decay is not None:
+            hard = bool(decay.hard_negative_catalyst_active or (summary and summary.guidance_cut_or_miss))
+            active_soft_neg = bool(decay.soft_negative_weight >= SOFT_NEGATIVE_SELL_THRESHOLD)
+        else:
+            hard = bool(concerns - {"analyst_downgrade"}) or bool(summary and summary.guidance_cut_or_miss)
+            active_soft_neg = bool(concerns)
         reaction = (reactions or {}).get(symbol) if events and events.last_downgrade else None
         if hard:
             signal = "adverse_company_event"
@@ -142,7 +149,7 @@ def market_context(
             signal = "insufficient_market_data"
         elif own > 0 and spy > 0 and center > 0 and breadth > 0.5:
             supportive = positive or policy == ["easing_report"]
-            if "restriction_report" in policy or (concerns and not (reaction and reaction["relative_recovery"])):
+            if "restriction_report" in policy or (active_soft_neg and not (reaction and reaction["relative_recovery"])):
                 signal = "positive_market_mixed_news"
             elif supportive and own > spy:
                 signal = "positive_market_and_catalysts"
@@ -166,6 +173,7 @@ def market_context(
             "speculative_earnings_ids": list(events.speculative_earnings_ids) if events else None,
             "last_downgrade": events.last_downgrade.isoformat() if events and events.last_downgrade else None,
             "downgrade_reaction": reaction,
+            "catalyst_decay": decay.to_dict() if decay is not None else None,
         }
     return result
 
