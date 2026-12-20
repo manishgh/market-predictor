@@ -271,3 +271,22 @@ def test_strict_causality_future_poison_is_ignored() -> None:
     )["MU"].decay_summary
     assert clean is not None and poisoned is not None
     assert clean.to_dict() == poisoned.to_dict()
+
+
+def test_stale_news_beyond_5d_does_not_trigger_hard_sell_override() -> None:
+    """Routine regulatory/lawsuit news older than 5 sessions must not hold open a 60d hard sell."""
+    t_old = datetime(2026, 11, 18, 15, 0, tzinfo=UTC)  # ~20 XNYS sessions prior to Dec 17
+    summary = compute_catalyst_decay_summary(
+        [CatalystEventInput("reg1", "lawsuit_regulatory", -1, t_old)],
+        decision_date=DEC_17,
+        cutoff_utc=CUTOFF_DEC17,
+    )
+    assert summary.scored_events[0].age_sessions > 5
+    assert summary.hard_negative_catalyst_active is False
+    assert any("Stale news lawsuit_regulatory" in r for r in summary.absorbed_reasons)
+    sig = evaluate_catalyst_news_signal(
+        hard_negative_news_flag=summary.hard_negative_catalyst_active,
+        soft_negative_news_weight=summary.soft_negative_weight,
+        absorbed_catalyst_reasons=summary.absorbed_reasons,
+    )
+    assert sig.state == "NEUTRAL"

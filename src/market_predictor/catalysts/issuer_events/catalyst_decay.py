@@ -66,6 +66,7 @@ DEFAULT_DECAY_POLICIES: Final[dict[str, EventDecayPolicy]] = {
 HARD_NEGATIVE_SLOW_MIN_WEIGHT: Final[float] = 0.30
 HARD_NEGATIVE_MEDIUM_MIN_WEIGHT: Final[float] = 0.50
 SOFT_NEGATIVE_SELL_THRESHOLD: Final[float] = 0.50
+MAX_NEWS_HARD_SELL_AGE_SESSIONS: Final[int] = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,28 +356,28 @@ def compute_catalyst_decay_summary(
             pos_w += eff_mag
         elif ev.sign < 0:
             neg_w += eff_mag
+            within_hard_window = age <= MAX_NEWS_HARD_SELL_AGE_SESSIONS
             if policy.tier == "structural":
-                hard_neg_active = True
+                if within_hard_window:
+                    hard_neg_active = True
+                else:
+                    absorbed_reasons.append(
+                        f"Stale news {ev.category} ({age}d > {MAX_NEWS_HARD_SELL_AGE_SESSIONS}d news window)."
+                    )
             elif policy.tier == "slow":
-                if eff_mag >= HARD_NEGATIVE_SLOW_MIN_WEIGHT:
+                if within_hard_window and eff_mag >= HARD_NEGATIVE_SLOW_MIN_WEIGHT:
                     hard_neg_active = True
                 else:
-                    absorbed_reasons.append(
-                        f"Decayed/rejected {ev.category} ({age}d old, weight {eff_mag:.2f} < {HARD_NEGATIVE_SLOW_MIN_WEIGHT:.2f})."
-                    )
+                    absorbed_reasons.append(f"Decayed/rejected {ev.category} ({age}d, weight {eff_mag:.2f}).")
             elif policy.tier == "medium":
-                if eff_mag >= HARD_NEGATIVE_MEDIUM_MIN_WEIGHT:
+                if within_hard_window and eff_mag >= HARD_NEGATIVE_MEDIUM_MIN_WEIGHT:
                     hard_neg_active = True
                 else:
-                    absorbed_reasons.append(
-                        f"Absorbed/decayed {ev.category} ({age}d old, weight {eff_mag:.2f} < {HARD_NEGATIVE_MEDIUM_MIN_WEIGHT:.2f})."
-                    )
+                    absorbed_reasons.append(f"Absorbed/decayed {ev.category} ({age}d, weight {eff_mag:.2f}).")
             else:
                 soft_neg_w += eff_mag
                 if status in {"absorbed_relative_recovery", "absorbed_price_move", "decayed"}:
-                    absorbed_reasons.append(
-                        f"{ev.category} {status.replace('_', ' ')} ({age}d old, weight {eff_mag:.2f})."
-                    )
+                    absorbed_reasons.append(f"{ev.category} {status.replace('_', ' ')} ({age}d, weight {eff_mag:.2f}).")
 
     return CatalystDecaySummary(
         decision_date=decision_date, cutoff_utc=cutoff,
@@ -390,6 +391,6 @@ def compute_catalyst_decay_summary(
 __all__ = [
     "AbsorptionStatus", "CatalystDecaySummary", "CatalystEventInput", "CatalystTier",
     "DEFAULT_DECAY_POLICIES", "EventDecayPolicy", "HARD_NEGATIVE_MEDIUM_MIN_WEIGHT",
-    "HARD_NEGATIVE_SLOW_MIN_WEIGHT", "SOFT_NEGATIVE_SELL_THRESHOLD",
-    "ScoredCatalystEvent", "compute_catalyst_decay_summary",
+    "HARD_NEGATIVE_SLOW_MIN_WEIGHT", "MAX_NEWS_HARD_SELL_AGE_SESSIONS",
+    "SOFT_NEGATIVE_SELL_THRESHOLD", "ScoredCatalystEvent", "compute_catalyst_decay_summary",
 ]
