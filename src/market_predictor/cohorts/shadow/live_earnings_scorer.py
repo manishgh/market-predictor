@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from market_predictor.catalysts.issuer_events.catalyst_decay import SOFT_NEGATIVE_SELL_THRESHOLD
 from market_predictor.cohorts.shadow.contracts import ShadowCandidateRow
 from market_predictor.cohorts.shadow.live_data_loader import LiveSnapshotInputs
 from market_predictor.cohorts.shadow.live_market_metrics import (
@@ -72,6 +73,18 @@ def score_catalyst_earnings_live(
             and m.median_dollar_volume_20d >= MIN_EARNINGS_DESK_ADV_USD
         )
 
+        has_decay = news.hard_negative_news_flag is not None or news.soft_negative_news_weight is not None
+        active_neg_news = (
+            bool(
+                news.hard_negative_news_flag is True
+                or (
+                    news.soft_negative_news_weight is not None
+                    and news.soft_negative_news_weight >= SOFT_NEGATIVE_SELL_THRESHOLD
+                )
+            )
+            if has_decay
+            else bool(news.negative_news_flag is True)
+        )
         score = (
             (1.0 if big_beat else (0.5 if dbl_beat else 0.0))
             + (0.25 if news.guidance_raise is True else 0.0)
@@ -80,7 +93,7 @@ def score_catalyst_earnings_live(
             + (0.3 * max(-1.0, min(1.0, eps_s / 15.0)) if eps_s is not None else 0.0)
             + (0.2 * max(-1.0, min(1.0, rev_s / 5.0)) if rev_s is not None else 0.0)
             + (0.15 if news.positive_news_flag is True else 0.0)
-            - (0.75 if (news.guidance_cut_or_miss is True or news.negative_news_flag is True) else 0.0)
+            - (0.75 if (news.guidance_cut_or_miss is True or active_neg_news) else 0.0)
         )
         zone = (
             f" Pullback zone (D1 mid): ${m.day1_midpoint_usd:.2f}, D1 low: ${m.day1_low_usd:.2f}."
@@ -94,7 +107,7 @@ def score_catalyst_earnings_live(
         )
         if ov_bin is True:
             action, explanation, score = "AVOID_OVERNIGHT_BINARY", f"Upcoming unannounced earnings print ({up_ed}).", min(score, -0.5)
-        elif news.guidance_cut_or_miss is True or news.negative_news_flag is True or (gap is not None and gap <= -0.05) or biotech:
+        elif news.guidance_cut_or_miss is True or active_neg_news or (gap is not None and gap <= -0.05) or biotech:
             action, score = "VETO_NEGATIVE_CATALYST", min(score, -0.25)
             explanation = "Guidance cut, earnings/revenue miss, negative gap, or binary biotech veto."
         elif dtc_veto is True:
@@ -112,10 +125,18 @@ def score_catalyst_earnings_live(
                 action, explanation = "HOLD", f"Earnings print did not pass Double-Beat / Stage-2 / $50M ADV Desk filter.{zone}"
 
         tech = evaluate_technical_signal(score=score, above_sma50=m.above_sma50, above_sma200=m.above_sma200)
-        has_neg_input = news.guidance_cut_or_miss is not None or news.negative_news_flag is not None
-        neg_flag = (news.guidance_cut_or_miss is True or news.negative_news_flag is True) if has_neg_input else None
+        has_neg_input = news.guidance_cut_or_miss is not None or news.negative_news_flag is not None or has_decay
+        neg_flag = (news.guidance_cut_or_miss is True or active_neg_news) if has_neg_input else None
+        hard_neg = (
+            bool(news.hard_negative_news_flag is True or news.guidance_cut_or_miss is True)
+            if (has_decay or news.guidance_cut_or_miss is not None)
+            else None
+        )
         cat = evaluate_catalyst_news_signal(
             negative_news_flag=neg_flag, positive_news_flag=news.positive_news_flag,
+            hard_negative_news_flag=hard_neg,
+            soft_negative_news_weight=news.soft_negative_news_weight if has_decay else None,
+            absorbed_catalyst_reasons=news.decay_summary.absorbed_reasons if news.decay_summary else (),
             # A daily opening gap is not verified evidence of an Item 2.02 filing reaction.
             sec_8k_202_reaction=None, vix_backwardation=inputs.macro_state.vix_backwardation, binary_biotech=biotech,
         )
