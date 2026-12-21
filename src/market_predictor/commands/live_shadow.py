@@ -26,7 +26,7 @@ def _alpaca_news_fetcher(symbols: Sequence[str], decision_date: date) -> AlpacaN
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the three-cohort shadow CLI with canonical Alpaca SIP bars and 5-day news wired."""
+    """Run the three-cohort shadow CLI with canonical Alpaca SIP bars and 60-session news wired."""
     return shadow_cli_main(
         argv,
         default_bars_fetcher=_alpaca_bars_fetcher,

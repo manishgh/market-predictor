@@ -295,6 +295,9 @@ def evaluate_earnings_portfolios(
     earn_dev_dataset: EarningsDataset,
     best_earnings: ModelCVOutcome,
     settlements: Sequence[DocumentarySettlement],
+    sim_open: FloatArray,
+    sim_spy_open: FloatArray,
+    sim_unadjusted_prices: FloatArray,
 ) -> dict[str, PortfolioAuditOutcome]:
     """Run rolling-tranche and Core-70/30 funded portfolio simulations for overnight earnings."""
     panel_sid_set = set(security_ids)
@@ -322,11 +325,11 @@ def evaluate_earnings_portfolios(
     portfolios: dict[str, PortfolioAuditOutcome] = {}
     roll_desc = (
         "Overnight earnings 10-session rolling-tranche portfolio (pooled S&P 500 + mid-cap), "
-        "selling each position at market close 10 trading sessions after entry."
+        "entering at Day-2 morning open and selling 10 trading sessions later."
     )
     core_earn_desc = (
         "Core 70% SPY plus 30% overnight earnings 10-session rolling-tranche sleeve "
-        "(pooled S&P 500 + mid-cap), selling stock holdings at market close 10 trading sessions later."
+        "(pooled S&P 500 + mid-cap), entering at Day-2 morning open and selling 10 trading sessions later."
     )
     specs: list[tuple[str, str, SleeveConfig]] = [
         ("earnings_rolling_10d_idle_cash", roll_desc, _earn_cfg("cash", 0.0)),
@@ -346,6 +349,9 @@ def evaluate_earnings_portfolios(
             cost_model=cost_earn,
             settlements=settlements,
             run_2x_cost_stress=True,
+            open_prices=sim_open,
+            spy_open=sim_spy_open,
+            unadjusted_prices=sim_unadjusted_prices,
         )
     return portfolios
 

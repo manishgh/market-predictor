@@ -38,7 +38,7 @@ from market_predictor.modeling.bundles import (
     write_three_cohort_bundle,
 )
 from market_predictor.modeling.estimators import ZeroFitBaselineEstimator
-from market_predictor.research_api.service import ResearchModelUnavailableError
+from market_predictor.research_api.errors import ResearchModelUnavailableError
 from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 
 

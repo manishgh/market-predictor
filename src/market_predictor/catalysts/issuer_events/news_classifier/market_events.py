@@ -75,7 +75,7 @@ def market_events(
     *,
     ticker: str,
     cutoff: datetime,
-    decay_lookback_days: int = 90,
+    decay_lookback_days: int = 110,
 ) -> MarketEvents:
     """Refine shadow semantics without changing signed historical feature vectors."""
     eligible = [

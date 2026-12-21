@@ -121,7 +121,8 @@ def _append_midcap_8k_202_episodes(
         return midcap_202_candidates, midcap_202_overnight, midcap_202_eligible
 
     rel_df = releases_202.copy()
-    rel_df["available_at_utc"] = pd.to_datetime(rel_df["available_at_utc"], utc=True)
+    rel_df["available_at_utc"] = pd.to_datetime(rel_df["available_at_utc"], utc=True, errors="coerce")
+    rel_df = rel_df.dropna(subset=["available_at_utc"])
     for raw_rec in rel_df.itertuples(index=False):
         row_rec: Any = raw_rec
         sid = str(row_rec.security_id)
@@ -137,9 +138,11 @@ def _append_midcap_8k_202_episodes(
             else:
                 hi = mid
         ent_row = lo
-        if ent_row < 21 or ent_row + horizon_sessions >= n_sess:
+        entry_row = ent_row + 1
+        exit_row = entry_row + horizon_sessions
+        if ent_row < 21 or exit_row >= n_sess:
             continue
-        if session_dates[ent_row] < decision_start or session_dates[ent_row + horizon_sessions] > panel.development_end:
+        if session_dates[ent_row] < decision_start or session_dates[exit_row] > panel.development_end:
             continue
         midcap_202_candidates += 1
         if not (session_close_utcs[ent_row - 1] < avail_dt < session_open_utcs[ent_row]):
@@ -147,8 +150,8 @@ def _append_midcap_8k_202_episodes(
         midcap_202_overnight += 1
         if bool(sp500_member_mask[ent_row, col_i]) or not bool(panel.eligible[ent_row, col_i]):
             continue
-        entry_iso = session_isos[ent_row]
-        if (entry_iso, sid) in seen_dev_keys:
+        dec_iso = session_isos[ent_row]
+        if (dec_iso, sid) in seen_dev_keys:
             continue
 
         cik = normalize_cik(sid)
@@ -176,12 +179,13 @@ def _append_midcap_8k_202_episodes(
         if not dec.is_eligible or dec.market_cap_usd is None:
             continue
 
-        c0 = float(close_f64[ent_row, col_i])
-        c1 = float(close_f64[ent_row + horizon_sessions, col_i])
-        s0 = float(spy_c[ent_row])
-        s1 = float(spy_c[ent_row + horizon_sessions])
-        if not all(math.isfinite(v) and v > 0.0 for v in (c0, c1, s0, s1)):
-            continue
+        o0 = float(open_f64[entry_row, col_i])
+        o1 = float(open_f64[exit_row, col_i])
+        s0 = float(spy_o[entry_row])
+        s1 = float(spy_o[exit_row])
+        # A missing future quote must not remove a security from the decision universe.
+        spy_ok = all(math.isfinite(v) and v > 0.0 for v in (s0, s1))
+        stock_ok = all(math.isfinite(v) and v > 0.0 for v in (o0, o1))
 
         prev_c = float(close_f64[ent_row - 1, col_i])
         open_cur = float(open_f64[ent_row, col_i])
@@ -190,7 +194,7 @@ def _append_midcap_8k_202_episodes(
         if not all(math.isfinite(v) and v > 0.0 for v in (prev_c, open_cur, spy_prev_c, spy_open_cur)):
             continue
 
-        seen_dev_keys.add((entry_iso, sid))
+        seen_dev_keys.add((dec_iso, sid))
         midcap_202_eligible += 1
 
         signed_gap = open_cur / prev_c - 1.0
@@ -233,11 +237,18 @@ def _append_midcap_8k_202_episodes(
         parsed_sic = parse_sic_code(meta.get("sic"))
         is_biotech = parsed_sic in BINARY_BIOTECH_PHARMA_SICS
         tk = ticker_lookup(sid, ent_day) if ticker_lookup is not None else str(meta.get("ticker") or sid)
+        c_exec = float(close_f64[entry_row, col_i])
+        u_exec = float(unadjusted_close[entry_row, col_i])
+        unadj_entry_open = (
+            o0 * (u_exec / c_exec)
+            if all(math.isfinite(v) and v > 0.0 for v in (o0, c_exec, u_exec))
+            else math.nan
+        )
 
-        buffers["ep_ids"].append(f"midcap8k:{sid}:{entry_iso}:{getattr(row_rec, 'accession_number', '')}")
-        buffers["dec"].append(entry_iso)
-        buffers["ent"].append(entry_iso)
-        buffers["ext"].append(session_isos[ent_row + horizon_sessions])
+        buffers["ep_ids"].append(f"midcap8k:{sid}:{dec_iso}:{getattr(row_rec, 'accession_number', '')}")
+        buffers["dec"].append(dec_iso)
+        buffers["ent"].append(session_isos[entry_row])
+        buffers["ext"].append(session_isos[exit_row])
         buffers["sids"].append(sid)
         buffers["tks"].append(tk)
         buffers["cohorts"].append("midcap_liquid")
@@ -246,9 +257,9 @@ def _append_midcap_8k_202_episodes(
         buffers["gap"].append([signed_gap, abs_gap, sector_rel_gap, spy_rel_gap, log_dv_20, rvol_20, prior_20_vs_spy])
         buffers["d1_sec"].append(d1_vec + sec_tail)
         buffers["lmc"].append(math.log(dec.market_cap_usd))
-        buffers["fwd"].append(c1 / c0 - 1.0)
-        buffers["spy"].append(s1 / s0 - 1.0)
-        buffers["unadj"].append(float(unadjusted_close[ent_row, col_i]))
+        buffers["fwd"].append(o1 / o0 - 1.0 if stock_ok and spy_ok else math.nan)
+        buffers["spy"].append(s1 / s0 - 1.0 if spy_ok else math.nan)
+        buffers["unadj"].append(unadj_entry_open)
         buffers["era"].append("development_pre_2024_05_28")
 
     return midcap_202_candidates, midcap_202_overnight, midcap_202_eligible

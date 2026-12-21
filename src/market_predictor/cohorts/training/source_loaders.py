@@ -32,11 +32,13 @@ from market_predictor.universe.operating_stocks import (
     apply_dated_roster_cik_overrides,
     apply_dated_submissions_meta_overrides,
 )
+from market_predictor.universe.operating_stocks.share_count_guard import SPLIT_RATIO_TAG
 from market_predictor.universe.sectors import normalize_cik
 
 _SLIM_FACT_TAGS: Final[frozenset[tuple[str, str]]] = frozenset(
     PRIMARY_SHARE_TAGS
     + FALLBACK_SHARE_TAGS
+    + (SPLIT_RATIO_TAG,)
     + EPS_TAGS
     + REVENUE_TAGS
     + GROSS_PROFIT_TAGS

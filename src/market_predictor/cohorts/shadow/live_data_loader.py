@@ -12,7 +12,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
-from market_predictor.cohorts.shadow.live_catalyst_decay import enrich_news_summaries_with_decay
+from market_predictor.cohorts.shadow.live_catalyst_decay import available_daily_bars, enrich_news_summaries_with_decay
 from market_predictor.cohorts.shadow.live_market_metrics import (
     LiveNewsSummary,
     LiveTickerMetrics,
@@ -255,11 +255,9 @@ def _resolve_bars_input(
 ) -> tuple[pd.DataFrame, str, dict[str, Any]]:
     if bars_df is not None:
         return bars_df, "injected", {"bars_source": "injected", "batches_attempted": 0, "batches_failed": 0}
-    if not fetch_live_bars:
-        return pd.DataFrame(), "disabled_offline", {"bars_source": "disabled_offline", "batches_attempted": 0, "batches_failed": 0}
-    if bars_fetcher is None:
-        audit = {"bars_source": "bars_fetcher_not_configured", "batches_attempted": 0, "batches_failed": 0}
-        return pd.DataFrame(), "bars_fetcher_not_configured", audit
+    if not fetch_live_bars or bars_fetcher is None:
+        status = "disabled_offline" if not fetch_live_bars else "bars_fetcher_not_configured"
+        return pd.DataFrame(), status, {"bars_source": status, "batches_attempted": 0, "batches_failed": 0}
     fetched = bars_fetcher(req_syms, decision_date)
     if isinstance(fetched, pd.DataFrame):
         src = "alpaca_sip" if not fetched.empty else "alpaca_sip_empty"
@@ -268,8 +266,7 @@ def _resolve_bars_input(
         audit_dict = dict(fetched.to_audit_dict())
         return cast(pd.DataFrame, fetched.bars_df), str(audit_dict.get("bars_source", "alpaca_sip")), audit_dict
     if isinstance(fetched, tuple) and len(fetched) == 2 and isinstance(fetched[0], pd.DataFrame) and isinstance(fetched[1], Mapping):
-        audit_dict = dict(fetched[1])
-        return fetched[0], str(audit_dict.get("bars_source", "alpaca_sip")), audit_dict
+        return fetched[0], str(fetched[1].get("bars_source", "alpaca_sip")), dict(fetched[1])
     raise TypeError(f"Unsupported bars_fetcher return type: {type(fetched).__name__}")
 
 
@@ -301,10 +298,12 @@ def _resolve_news_input(
     if not fetch_live_news:
         return (), "disabled_offline", {"news_source": "disabled_offline", "articles_returned": 0}
     if news_fetcher is None:
-        return (), "news_fetcher_not_configured", {"news_source": "news_fetcher_not_configured", "articles_returned": 0}
+        raise DataReadinessError("Requested live news source is not configured.")
     fetched = news_fetcher(req_syms, decision_date)
     if hasattr(fetched, "articles") and hasattr(fetched, "to_audit_dict"):
         audit_dict = dict(fetched.to_audit_dict())
+        if audit_dict.get("batches_failed") or audit_dict.get("news_source") in {"alpaca_news_failed", "alpaca_credentials_missing"}:
+            raise DataReadinessError(f"Incomplete Alpaca news coverage ({audit_dict.get('news_source')}).")
         return _coerce_news_records(fetched.articles), str(audit_dict.get("news_source", "alpaca_news")), audit_dict
     if isinstance(fetched, Sequence):
         coerced = _coerce_news_records(fetched)
@@ -337,10 +336,9 @@ def load_live_snapshot_inputs(
 ) -> LiveSnapshotInputs:
     """Load all causal live data sources needed to score all 3 cohorts on ``decision_date``."""
     clock = resolve_xnys_session_clock(decision_date)
-    intended_entry = clock.next_tradable_session
     cal = get_xnys_calendar()
     prior_session = pd.Timestamp(cal.previous_session(pd.Timestamp(decision_date))).date()
-    session_after_entry = pd.Timestamp(cal.next_session(pd.Timestamp(intended_entry))).date()
+    session_after_entry = pd.Timestamp(cal.next_session(pd.Timestamp(clock.next_tradable_session))).date()
 
     screener_df, screener_audit = load_finviz_screener(
         root, decision_date, finviz_parquet=finviz_parquet, finviz_df=finviz_df,
@@ -362,6 +360,9 @@ def load_live_snapshot_inputs(
         req_syms.extend(screener_df.loc[mc_mask, "ticker"].astype(str).tolist())
     resolved_bars, bars_source, bars_audit = _resolve_bars_input(
         decision_date=decision_date, bars_df=bars_df, fetch_live_bars=fetch_live_bars, bars_fetcher=bars_fetcher, req_syms=req_syms)
+    cutoff = clock.session_close_utc.astimezone(UTC)
+    if "available_at_utc" in resolved_bars.columns:
+        resolved_bars = available_daily_bars(resolved_bars, cutoff)
     resolved_news, news_source, news_audit = _resolve_news_input(
         decision_date=decision_date, news_articles=news_articles, fetch_live_news=fetch_live_news,
         news_fetcher=news_fetcher, req_syms=req_syms)
@@ -370,7 +371,6 @@ def load_live_snapshot_inputs(
         sym_col = "symbol" if "symbol" in resolved_bars.columns else ("ticker" if "ticker" in resolved_bars.columns else None)
         bar_syms = set(resolved_bars[sym_col].astype(str).tolist()) if sym_col is not None else set()
         resolved_corpus = load_local_causal_sec_corpus(root, decision_date, symbols=set(req_syms) | bar_syms)
-    cutoff = clock.session_close_utc.astimezone(UTC)
     raw_news = summarize_causal_news_by_ticker(resolved_news, decision_cutoff_utc=cutoff)
     industries = observed_industries(screener_df, cutoff)
     if not industries and finviz_df is None and finviz_parquet is None:
@@ -381,7 +381,7 @@ def load_live_snapshot_inputs(
     )
     context = nightly_context(resolved_bars, industries, news, prior=prior_session, session=decision_date)
     return LiveSnapshotInputs(
-        decision_date, intended_entry, prior_session, session_after_entry,
+        decision_date, clock.next_tradable_session, prior_session, session_after_entry,
         screener_df, screener_audit, sp500_set, sp500_meta, excluded_tickers, exclusions_sha,
         macro_state, finra_dtc, finra_vetoes, finra_audit,
         compute_ticker_technical_metrics(resolved_bars, decision_date=decision_date), news,

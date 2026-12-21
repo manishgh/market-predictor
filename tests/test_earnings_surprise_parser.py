@@ -116,6 +116,7 @@ def test_alpaca_trailing_news_fetcher_causal_cutoff_and_dedup() -> None:
     class _FakeAlpacaSource:
         def __init__(self) -> None:
             self.calls: list[tuple[str, str | None]] = []
+            self.windows: list[tuple[datetime, datetime]] = []
 
         def fetch_news_page(
             self,
@@ -128,6 +129,7 @@ def test_alpaca_trailing_news_fetcher_causal_cutoff_and_dedup() -> None:
             limit: int = 50,
         ) -> AlpacaNewsPage:
             self.calls.append((ticker, page_token))
+            self.windows.append((start, end))
             if page_token is None:
                 return AlpacaNewsPage(
                     request_page_token=None,
@@ -184,6 +186,10 @@ def test_alpaca_trailing_news_fetcher_causal_cutoff_and_dedup() -> None:
     assert len(res.articles) == 1
     assert res.articles[0].ticker == "MSFT"
     assert res.articles[0].available_at_utc == datetime(2026, 12, 9, 14, 5, tzinfo=UTC)
+    from market_predictor.core.calendar import get_xnys_calendar
+
+    first, last = fake.windows[0]
+    assert len(get_xnys_calendar().sessions_in_range(first.date().isoformat(), last.date().isoformat())) == 62
 
 
 def test_alpaca_trailing_news_fetcher_missing_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -344,3 +350,48 @@ def test_catalyst_earnings_live_fails_closed_when_bars_missing(tmp_path: Path) -
     ce = ls_df.loc[ls_df["cohort"] == "catalyst_earnings"].set_index("ticker")
     assert ce.loc["EBET", "combined_signal_action"] == "HOLD"
     assert float(ce.loc["EBET", "target_weight"]) == 0.0
+
+
+def test_fetch_alpaca_trailing_news_bisects_overflow_batch_and_fails_single_overflow() -> None:
+    import inspect
+    from datetime import date
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from market_predictor.collection.free_feeds.alpaca_news_fetcher import fetch_alpaca_trailing_news
+    from market_predictor.sources.alpaca import AlpacaSource
+
+    assert inspect.signature(fetch_alpaca_trailing_news).parameters["batch_size"].default == 20
+    day = date(2026, 12, 9)
+
+    def _mk_page(eid: str, sym: str, next_tok: str | None) -> SimpleNamespace:
+        return SimpleNamespace(
+            next_page_token=next_tok,
+            news=[{"id": eid, "symbols": [sym], "headline": f"{sym} update", "created_at": "2026-12-09T18:00:00Z"}],
+        )
+
+    src_ok = Mock(spec=AlpacaSource)
+    src_ok.fetch_news_page.side_effect = lambda syms, *_, page_token=None, **__: (
+        _mk_page("ab1", "AAA", "p2") if syms == "AAA,BBB" and page_token is None
+        else _mk_page("ab2", "BBB", "p3_overflow") if syms == "AAA,BBB"
+        else _mk_page("aaa_ok", "AAA", None) if syms == "AAA"
+        else _mk_page("bbb_1", "BBB", "b2") if syms == "BBB" and page_token is None
+        else _mk_page("bbb_2", "BBB", None)
+    )
+    res_ok = fetch_alpaca_trailing_news(
+        ["AAA", "BBB"], decision_date=day, batch_size=2, max_pages_per_batch=2, alpaca_source=src_ok,
+    )
+    assert res_ok.news_source == "alpaca_news"
+    assert res_ok.batches_failed == 0
+    assert res_ok.batches_attempted == 3
+    assert [(a.event_id, a.ticker) for a in res_ok.articles] == [("aaa_ok", "AAA"), ("bbb_1", "BBB"), ("bbb_2", "BBB")]
+
+    src_single_overflow = Mock(spec=AlpacaSource)
+    src_single_overflow.fetch_news_page.side_effect = lambda syms, *_, page_token=None, **__: (
+        _mk_page("aaa_ok", "AAA", None) if syms == "AAA" else _mk_page("bbb_inf", "BBB", f"next_{page_token}")
+    )
+    res_fail = fetch_alpaca_trailing_news(
+        ["AAA", "BBB"], decision_date=day, batch_size=2, max_pages_per_batch=2, alpaca_source=src_single_overflow,
+    )
+    assert res_fail.news_source == "alpaca_news_failed"
+    assert res_fail.batches_failed == 1

@@ -264,14 +264,19 @@ def run_three_cohort_training(
 
         cs_start_iso = cs_21_dataset.entry_dates[0] if cs_21_dataset.entry_dates else decision_start.isoformat()
         cs_row = int(np.searchsorted(wider_data.panel.sessions, np.datetime64(cs_start_iso, "D"), side="left"))
-        cs_open = wider_data.panel.open[cs_row:, :].astype(np.float64)
-        cs_close = wider_data.panel.close[cs_row:, :].astype(np.float64)
-        cs_unadj = wider_data.unadjusted_close[cs_row:, :].astype(np.float64)
+        sim_open = wider_data.panel.open[start_row:, :].astype(np.float64)
+        raw_close = wider_data.unadjusted_close[start_row:, :]
         valid_px = (
-            np.isfinite(cs_open) & np.isfinite(cs_close) & np.isfinite(cs_unadj)
-            & (cs_open > 0.0) & (cs_close > 0.0) & (cs_unadj > 0.0)
+            np.isfinite(sim_open) & np.isfinite(sim_close) & np.isfinite(raw_close)
+            & (sim_open > 0.0) & (sim_close > 0.0) & (raw_close > 0.0)
         )
-        cs_unadj_exec = np.where(valid_px, cs_open * (cs_unadj / cs_close), cs_unadj)
+        # Share the same execution matrix between cohorts. Never substitute a
+        # closing price for an unavailable opening settlement basis.
+        sim_unadj_exec = np.full_like(sim_open, np.nan)
+        np.divide(raw_close, sim_close, out=sim_unadj_exec, where=valid_px)
+        np.multiply(sim_unadj_exec, sim_open, out=sim_unadj_exec, where=valid_px)
+        del valid_px, raw_close
+        cs_slice = slice(cs_row - start_row, None)
 
         sp500_mask = np.asarray([c == "sp500" for c in cs_21_dataset.cohorts], dtype=bool)
         mid2b_mask = np.asarray([c == "midcap_liquid" for c in cs_21_dataset.cohorts], dtype=bool)
@@ -283,14 +288,14 @@ def run_three_cohort_training(
 
         portfolios = evaluate_cross_sectional_portfolios(
             sim_sessions=all_sessions[cs_row:], sim_spy_close=wider_data.panel.spy_close[cs_row:].astype(np.float64),
-            security_ids=wider_data.panel.security_ids, sim_close=cs_close, cs_21_dataset=cs_21_dataset,
+            security_ids=wider_data.panel.security_ids, sim_close=sim_close[cs_slice], cs_21_dataset=cs_21_dataset,
             best_sp500=best_sp500, best_midcap=best_midcap, best_pooled=best_pooled,
             sp500_mask=sp500_mask, mid2b_mask=mid2b_mask, mid5b_mask=mid5b_mask,
             settlements=settlements, vix_backwardation_dates=vix_backwardation_dates,
             macro_2of3_stress_dates=macro_park_dates, midcap_dtc_veto_keys=midcap_dtc_vetos,
-            midcap_dtc_allowed_keys=midcap_dtc_allowed, sim_open=cs_open,
+            midcap_dtc_allowed_keys=midcap_dtc_allowed, sim_open=sim_open[cs_slice],
             sim_spy_open=wider_data.panel.spy_open[cs_row:].astype(np.float64),
-            sim_unadjusted_prices=cs_unadj_exec, decision_atr14_pcts=cs_atr14,
+            sim_unadjusted_prices=sim_unadj_exec[cs_slice], decision_atr14_pcts=cs_atr14,
             adverse_filing_exit_keys=adverse_filing_exits,
         )
         gc.collect()
@@ -311,16 +316,18 @@ def run_three_cohort_training(
             embargo_sessions=EARNINGS_HORIZON_SESSIONS, min_stocks_per_date=2, top_k=5, newey_west_lag=5,
         )
         best_earnings = earn_outcomes["pooled_sp500_midcap_earnings"]
-
         portfolios.update(
             evaluate_earnings_portfolios(
                 sim_sessions=sim_sessions, sim_spy_close=sim_spy_close,
                 security_ids=wider_data.panel.security_ids, sim_close=sim_close,
                 earn_dev_dataset=earn_dev_dataset, best_earnings=best_earnings, settlements=settlements,
+                sim_open=sim_open, sim_spy_open=wider_data.panel.spy_open[start_row:].astype(np.float64),
+                sim_unadjusted_prices=sim_unadj_exec,
             )
         )
         gc.collect()
         release_unused_process_memory()
+        del sim_open, sim_close, sim_unadj_exec
         guard("after earnings ablation and portfolios")
 
         sp_wf = None if best_sp500.walk_forward_report is None else best_sp500.walk_forward_report.get_slice("sp500")

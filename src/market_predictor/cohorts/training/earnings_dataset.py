@@ -48,6 +48,7 @@ from market_predictor.universe.operating_stocks import (
     DEFAULT_MIN_ADV_USD,
     DEFAULT_MIN_MARKET_CAP_USD,
     DEFAULT_MIN_PRICE_USD,
+    MAX_PLAUSIBLE_MARKET_CAP_USD,
     latest_causal_common_shares,
 )
 from market_predictor.universe.sectors import (
@@ -84,35 +85,6 @@ def _subset_earnings_dataset(dataset: EarningsDataset, indices: IntArray) -> Ear
     )
 
 
-def _concat_earnings_datasets(a: EarningsDataset, b: EarningsDataset) -> EarningsDataset:
-    """Concatenate two earnings datasets using excess returns (``fwd - spy``) consistently."""
-    a_excess = a.forward_returns - a.spy_returns
-    b_excess = b.forward_returns - b.spy_returns
-    n_tot = a.n_rows + b.n_rows
-    return EarningsDataset(
-        horizon_sessions=a.horizon_sessions,
-        episode_ids=(*a.episode_ids, *b.episode_ids),
-        decision_dates=(*a.decision_dates, *b.decision_dates),
-        entry_dates=(*a.entry_dates, *b.entry_dates),
-        exit_dates=(*a.exit_dates, *b.exit_dates),
-        security_ids=(*a.security_ids, *b.security_ids),
-        tickers=(*a.tickers, *b.tickers),
-        cohorts=(*a.cohorts, *b.cohorts),
-        sectors=(*a.sectors, *b.sectors),
-        binary_biotech=np.concatenate([a.binary_biotech, b.binary_biotech]),
-        gap_features=np.vstack([a.gap_features, b.gap_features]),
-        day1_sec_features=np.vstack([a.day1_sec_features, b.day1_sec_features]),
-        log_market_cap=np.concatenate([a.log_market_cap, b.log_market_cap]),
-        forward_returns=np.concatenate([a_excess, b_excess]),
-        spy_returns=np.zeros(n_tot, dtype=np.float64),
-        entry_unadjusted_prices=np.concatenate([a.entry_unadjusted_prices, b.entry_unadjusted_prices]),
-        gap_feature_names=a.gap_feature_names,
-        day1_sec_feature_names=a.day1_sec_feature_names,
-        sessions_calendar=tuple(sorted(set(a.sessions_calendar) | set(b.sessions_calendar))),
-        era_labels=(*a.era_labels, *b.era_labels),
-    )
-
-
 def build_earnings_dataset_from_sources(
     panel: ResearchPanel,
     *,
@@ -133,6 +105,8 @@ def build_earnings_dataset_from_sources(
     min_market_cap_2b_usd: float = DEFAULT_MIN_MARKET_CAP_USD,
 ) -> tuple[EarningsDataset, EarningsDataset | None, dict[str, Any]]:
     """Build development-period pooled S&P 500 + mid-cap earnings dataset and optional extension."""
+    if horizon_sessions < 1:
+        raise ValueError("Earnings holding period must be positive")
     n_sess = len(panel.sessions)
     session_isos = _session_iso_strings(panel.sessions)
     session_dates = _session_date_objects(panel.sessions)
@@ -189,13 +163,18 @@ def build_earnings_dataset_from_sources(
                     continue
                 rec = json.loads(text)
                 sp500_hist_total += 1
-                if not (bool(rec.get("decision_eligible")) and bool(rec.get("outcome_matured_and_valued"))):
+                if not rec.get("decision_eligible"):
                     continue
                 entry_iso = str(rec.get("entry_session_date") or "").strip()
-                exit_iso = str(rec.get("exit_session_date") or "").strip()
-                if not entry_iso or not exit_iso:
+                # Eligibility must not depend on the obsolete Day-1 trade's outcome or exit.
+                if not entry_iso:
                     continue
-                if entry_iso < decision_start.isoformat() or exit_iso > panel.development_end.isoformat():
+                ent_row = iso_to_row.get(entry_iso, -1)
+                entry_row = ent_row + 1 if ent_row >= 0 else -1
+                exit_row = entry_row + horizon_sessions if entry_row >= 0 else -1
+                if ent_row < 0 or exit_row >= n_sess:
+                    continue
+                if session_dates[ent_row] < decision_start or session_dates[exit_row] > panel.development_end:
                     continue
                 sp500_hist_eligible += 1
                 raw_issuer = str(rec.get("issuer_id") or "").strip()
@@ -213,33 +192,37 @@ def build_earnings_dataset_from_sources(
                 ]
 
                 col_i = sid_to_col.get(sid, -1)
-                ent_row = iso_to_row.get(entry_iso, -1)
-                ext_row = ent_row + horizon_sessions if ent_row >= 0 else -1
-                if col_i >= 0 and ent_row >= 0 and ext_row < n_sess:
-                    c0, c1 = float(close_f64[ent_row, col_i]), float(close_f64[ext_row, col_i])
-                    s0, s1 = float(spy_c[ent_row]), float(spy_c[ext_row])
-                    prices_ok = all(math.isfinite(v) and v > 0.0 for v in (c0, c1, s0, s1))
-                    if prices_ok:
+                exec_entry_iso = session_isos[entry_row]
+                exec_exit_iso = session_isos[exit_row]
+                s0, s1 = float(spy_o[entry_row]), float(spy_o[exit_row])
+                spy_ok = math.isfinite(s0) and s0 > 0.0 and math.isfinite(s1) and s1 > 0.0
+                spy_ret = (s1 / s0 - 1.0) if spy_ok else math.nan
+                if col_i >= 0:
+                    o_d1, c_d1 = float(open_f64[ent_row, col_i]), float(close_f64[ent_row, col_i])
+                    d1_ok = math.isfinite(o_d1) and o_d1 > 0.0 and math.isfinite(c_d1) and c_d1 > 0.0
+                    d1_vec = (
+                        _extract_day1_features_at_row(panel, col_i, ent_row, session_dates)
+                        if d1_ok else [math.nan] * len(DAY1_CONFIRMATION_FEATURE_NAMES)
+                    )
+                    u_dec = float(unadjusted_close[ent_row, col_i])
+                    raw_open = float(rec["entry_open_raw"]) if rec.get("entry_open_raw") is not None else math.nan
+                    dec_px = u_dec if (math.isfinite(u_dec) and u_dec > 0.0) else raw_open
+                    o0, o1 = float(open_f64[entry_row, col_i]), float(open_f64[exit_row, col_i])
+                    if spy_ok and math.isfinite(o0) and o0 > 0.0 and math.isfinite(o1) and o1 > 0.0:
                         sp500_hist_matched_bars += 1
-                        fwd_ret = c1 / c0 - 1.0
-                        spy_ret = s1 / s0 - 1.0
-                        exit_iso_used = session_isos[ext_row]
-                        d1_vec = _extract_day1_features_at_row(panel, col_i, ent_row, session_dates)
-                        raw_px = float(unadjusted_close[ent_row, col_i])
+                        fwd_ret = o1 / o0 - 1.0
                     else:
-                        fwd_ret = float(rec["stock_gross_10d_return"]) if rec.get("stock_gross_10d_return") is not None else math.nan
-                        spy_ret = float(rec["spy_10d_return"]) if rec.get("spy_10d_return") is not None else math.nan
-                        exit_iso_used = exit_iso
-                        d1_vec = [math.nan] * len(DAY1_CONFIRMATION_FEATURE_NAMES)
-                        raw_px = float(rec["entry_open_raw"]) if rec.get("entry_open_raw") is not None else math.nan
+                        fwd_ret = math.nan
+                    c_exec, u_exec = float(close_f64[entry_row, col_i]), float(unadjusted_close[entry_row, col_i])
+                    exec_ok = all(math.isfinite(v) and v > 0.0 for v in (o0, c_exec, u_exec))
+                    unadj_entry_px = (o0 * (u_exec / c_exec)) if exec_ok else math.nan
                 else:
-                    fwd_ret = float(rec["stock_gross_10d_return"]) if rec.get("stock_gross_10d_return") is not None else math.nan
-                    spy_ret = float(rec["spy_10d_return"]) if rec.get("spy_10d_return") is not None else math.nan
-                    exit_iso_used = exit_iso
+                    fwd_ret = math.nan
                     d1_vec = [math.nan] * len(DAY1_CONFIRMATION_FEATURE_NAMES)
-                    raw_px = float(rec["entry_open_raw"]) if rec.get("entry_open_raw") is not None else math.nan
+                    dec_px = float(rec["entry_open_raw"]) if rec.get("entry_open_raw") is not None else math.nan
+                    unadj_entry_px = math.nan
 
-                ent_day = date.fromisoformat(entry_iso)
+                ent_day = session_dates[ent_row]
                 cutoff_utc = _decision_cutoff_for_session(ent_day)
                 meta = submissions_meta.get(cik, {}) if cik is not None else {}
                 sic_val = meta.get("sic")
@@ -258,8 +241,8 @@ def build_earnings_dataset_from_sources(
                 payload = _get_facts(cik)
                 fund_s = compute_causal_fundamental_surprise(payload, as_of_date=ent_day)
                 sh = latest_causal_common_shares(payload, as_of_date=ent_day) if payload is not None else None
-                mcap = raw_px * sh if (sh is not None and math.isfinite(raw_px) and raw_px > 0.0) else math.nan
-                lmc = math.log(mcap) if (math.isfinite(mcap) and mcap > 0.0) else math.nan
+                mcap = dec_px * sh if (sh is not None and math.isfinite(dec_px) and dec_px > 0.0) else math.nan
+                lmc = math.log(mcap) if (math.isfinite(mcap) and 0.0 < mcap <= MAX_PLAUSIBLE_MARKET_CAP_USD) else math.nan
 
                 sec_tail = [
                     _opt_float(dd[k])
@@ -276,8 +259,8 @@ def build_earnings_dataset_from_sources(
 
                 buffers["ep_ids"].append(str(rec.get("episode_id") or f"sp500:{sid}:{entry_iso}"))
                 buffers["dec"].append(entry_iso)
-                buffers["ent"].append(entry_iso)
-                buffers["ext"].append(exit_iso_used)
+                buffers["ent"].append(exec_entry_iso)
+                buffers["ext"].append(exec_exit_iso)
                 buffers["sids"].append(sid)
                 buffers["tks"].append(tk)
                 buffers["cohorts"].append("sp500")
@@ -288,7 +271,7 @@ def build_earnings_dataset_from_sources(
                 buffers["lmc"].append(lmc)
                 buffers["fwd"].append(fwd_ret)
                 buffers["spy"].append(spy_ret)
-                buffers["unadj"].append(raw_px)
+                buffers["unadj"].append(unadj_entry_px)
                 buffers["era"].append("development_pre_2024_05_28")
 
     midcap_202_candidates, midcap_202_overnight, midcap_202_eligible = _append_midcap_8k_202_episodes(
@@ -353,6 +336,7 @@ def build_earnings_dataset_from_sources(
     )
 
     audit = {
+        "development_label_interval_basis": "next_open_to_open (open[r+1] -> open[r+1+horizon])",
         "sp500_historical_episodes_total_rows": sp500_hist_total,
         "sp500_historical_episodes_eligible_pre_2024_05_28": sp500_hist_eligible,
         "sp500_historical_episodes_matched_daily_bars": sp500_hist_matched_bars,
@@ -361,13 +345,15 @@ def build_earnings_dataset_from_sources(
         "midcap_8k_202_eligible_2b": midcap_202_eligible,
         "development_pooled_earnings_episodes": dev_dataset.n_rows,
         "post_may_2024_extension_episodes": ext_rows_loaded,
-        "post_may_2024_extension_label_basis": "excess_return_vs_spy (spy_return recorded as 0.0 in extension-only/combined excess slice)",
+        "development_missing_matched_returns": int(
+            np.count_nonzero(~np.isfinite(dev_dataset.forward_returns - dev_dataset.spy_returns))
+        ),
+        "post_may_2024_extension_label_basis": "legacy excess-only diagnostic, excluded from next-open CV",
     }
     return dev_dataset, ext_dataset, audit
 
 
 __all__ = [
-    "_concat_earnings_datasets",
     "_subset_earnings_dataset",
     "build_earnings_dataset_from_sources",
 ]

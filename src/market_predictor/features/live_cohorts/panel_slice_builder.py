@@ -45,6 +45,7 @@ from market_predictor.universe.operating_stocks import (
     DEFAULT_MIN_ADV_USD,
     DEFAULT_MIN_MARKET_CAP_USD,
     DEFAULT_MIN_PRICE_USD,
+    MAX_PLAUSIBLE_MARKET_CAP_USD,
     SENSITIVITY_MIN_MARKET_CAP_USD,
     classify_us_operating_common_stock,
     evaluate_midcap_liquid_eligibility,
@@ -285,13 +286,15 @@ def compute_live_cross_sectional_slice_from_panel(
 
         sh_opt = latest_causal_common_shares(slim_num, as_of_date=decision_date) if slim_num is not None else None
         raw_mc = (px_opt * sh_opt) if (px_opt is not None and sh_opt is not None) else math.nan
-        mcap_opt = raw_mc if (math.isfinite(raw_mc) and raw_mc > 0.0) else None
+        mcap_opt = raw_mc if (math.isfinite(raw_mc) and 0.0 < raw_mc <= MAX_PLAUSIBLE_MARKET_CAP_USD) else None
         if mcap_opt is None and allow_screener_market_cap_fallback:
             scr_mc = scr_map.get(tk, {}).get("market_cap_usd")
-            if isinstance(scr_mc, (int, float)) and not isinstance(scr_mc, bool) and math.isfinite(float(scr_mc)) and float(scr_mc) > 0.0:
-                mcap_opt = float(scr_mc)
-                if px_opt is not None and px_opt > 0.0:
-                    sh_opt = mcap_opt / px_opt
+            if isinstance(scr_mc, (int, float)) and not isinstance(scr_mc, bool):
+                scr_f = float(scr_mc)
+                if math.isfinite(scr_f) and 0.0 < scr_f <= MAX_PLAUSIBLE_MARKET_CAP_USD:
+                    mcap_opt = scr_f
+                    if px_opt is not None and px_opt > 0.0:
+                        sh_opt = mcap_opt / px_opt
 
         adv_opt = _opt_finite(float(med_dv_dec[col_i]))
         if adv_opt is not None and adv_opt <= 0.0:

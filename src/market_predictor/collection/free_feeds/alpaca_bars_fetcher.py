@@ -14,7 +14,7 @@ from typing import Any, Final, Literal, cast
 
 import pandas as pd
 
-from market_predictor.core.calendar import parse_optional_utc_timestamp, resolve_xnys_session_clock
+from market_predictor.core.calendar import is_xnys_session, parse_optional_utc_timestamp, resolve_xnys_session_clock
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.alpaca_opra_snapshots import build_alpaca_source_if_configured
 
@@ -25,7 +25,7 @@ BarsFetchSource = Literal[
     "alpaca_sip_empty",
 ]
 
-_BAR_COLUMNS: Final[tuple[str, ...]] = ("symbol", "date", "open", "high", "low", "close", "volume")
+_BAR_COLUMNS: Final[tuple[str, ...]] = ("symbol", "date", "open", "high", "low", "close", "volume", "available_at_utc")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +95,9 @@ def fetch_alpaca_trailing_daily_bars(
         datetime.min.time(),
         tzinfo=UTC,
     )
+    # Alpaca daily bar timestamps denote the start of the day. The complete
+    # daily OHLCV is only usable at the actual exchange close (including half days).
+    closes: dict[date, datetime] = {}
     rows: list[dict[str, Any]] = []
     returned_syms: set[str] = set()
     batches_attempted = 0
@@ -120,10 +123,16 @@ def fetch_alpaca_trailing_daily_bars(
                     ts = parse_optional_utc_timestamp(item.get("t"))
                     if ts is None or ts > end_utc:
                         continue
+                    day = ts.date()
+                    if day not in closes:
+                        if not is_xnys_session(day):
+                            continue
+                        closes[day] = resolve_xnys_session_clock(day).session_close_utc
                     batch_rows.append(
                         {
                             "symbol": sym_u,
-                            "date": ts.date(),
+                            "date": day,
+                            "available_at_utc": closes[day],
                             "open": _opt_float(item.get("o")),
                             "high": _opt_float(item.get("h")),
                             "low": _opt_float(item.get("l")),
@@ -132,8 +141,10 @@ def fetch_alpaca_trailing_daily_bars(
                         }
                     )
             page_token = page.next_page_token
-            if not page_token or page_token in seen_tokens:
+            if not page_token:
                 break
+            if page_token in seen_tokens:
+                raise RuntimeError("Incomplete Alpaca daily bar pagination")
             seen_tokens.add(page_token)
         return batch_rows
 

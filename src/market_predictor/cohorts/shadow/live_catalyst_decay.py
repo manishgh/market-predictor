@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from statistics import median
 from typing import Any
 
@@ -17,6 +17,27 @@ from market_predictor.catalysts.issuer_events.catalyst_decay import (
     compute_catalyst_decay_summary,
 )
 from market_predictor.cohorts.shadow.live_market_metrics import LiveNewsSummary
+from market_predictor.core.calendar import parse_optional_utc_timestamp
+
+
+def _is_available_by_cutoff(raw: object, cutoff: datetime) -> bool:
+    if not isinstance(raw, (str, datetime)) or bool(pd.isna(raw)):
+        return False
+    parsed = parse_optional_utc_timestamp(raw)
+    return parsed is not None and parsed <= cutoff
+
+
+def available_daily_bars(bars: pd.DataFrame, cutoff_utc: datetime) -> pd.DataFrame:
+    """Apply one strict clock to both nightly inputs and standalone decay replays."""
+    cutoff = parse_optional_utc_timestamp(cutoff_utc)
+    if cutoff is None or "available_at_utc" not in bars.columns:
+        return bars.iloc[:0]
+    stamps = bars["available_at_utc"]
+    if isinstance(stamps.dtype, pd.DatetimeTZDtype):
+        return bars.loc[stamps.notna() & (stamps <= cutoff)]
+    # Parsing a mixed ISO column with utc=True would silently localize naive rows.
+    mask = np.fromiter((_is_available_by_cutoff(raw, cutoff) for raw in stamps), dtype=bool, count=len(stamps))
+    return bars.loc[mask]
 
 
 def _extract_causal_bars_and_atr(
@@ -33,13 +54,12 @@ def _extract_causal_bars_and_atr(
     if sym_col is None or day_col is None or "close" not in bars_df.columns:
         return {}, {}
 
-    df = bars_df.copy()
+    df = available_daily_bars(bars_df, cutoff_utc).copy()
+    if df.empty:
+        return {}, {}
     df["_sym"] = df[sym_col].astype(str).str.strip().str.upper()
     df["_date"] = pd.to_datetime(df[day_col], errors="coerce").dt.date
     mask = df["_sym"].ne("") & df["_date"].notna() & (df["_date"] <= decision_date)
-    if "available_at_utc" in df.columns:
-        avail = pd.to_datetime(df["available_at_utc"], utc=True, errors="coerce")
-        mask &= avail.isna() | (avail <= pd.Timestamp(cutoff_utc.astimezone(UTC)))
     df = df.loc[mask].copy()
     if df.empty:
         return {}, {}
@@ -152,4 +172,4 @@ def enrich_news_summaries_with_decay(
     return enriched
 
 
-__all__ = ["enrich_news_summaries_with_decay"]
+__all__ = ["available_daily_bars", "enrich_news_summaries_with_decay"]

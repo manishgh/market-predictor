@@ -192,7 +192,8 @@ def test_mu_and_nke_dec17_end_to_end_replay() -> None:
         _article("n2", "NKE", "Telsey maintains Hold, reduces price target on Nike to $35", t_day),
     ]
     bars = pd.DataFrame([
-        {"symbol": tk, "date": d, "open": p, "high": p * 1.02, "low": p * 0.98, "close": p, "volume": 1e6}
+        {"symbol": tk, "date": d, "available_at_utc": resolve_xnys_session_clock(d).session_close_utc,
+         "open": p, "high": p * 1.02, "low": p * 0.98, "close": p, "volume": 1e6}
         for tk, prices in (
             ("MU", [100.0, 95.0, 104.5]),
             ("NVDA", [100.0, 100.0, 103.0]),
@@ -259,6 +260,7 @@ def test_strict_causality_future_poison_is_ignored() -> None:
         {"symbol": "SPY", "date": date(2026, 12, 16), "close": 100.0},
         {"symbol": "SPY", "date": DEC_17, "close": 101.0},
     ])
+    base_bars["available_at_utc"] = [resolve_xnys_session_clock(d).session_close_utc for d in base_bars["date"]]
     poison_bars = pd.concat([
         base_bars,
         pd.DataFrame([
@@ -312,7 +314,7 @@ def test_live_earnings_scorer_ignores_absorbed_downgrade_but_vetoes_guidance_cut
         _article("cut1", "NKE", "Nike misses Q2 earnings and cuts full-year guidance", t_day),
     ]
     bars = pd.DataFrame([
-        {"symbol": tk, "date": d, "close": p}
+        {"symbol": tk, "date": d, "available_at_utc": resolve_xnys_session_clock(d).session_close_utc, "close": p}
         for tk, prices in (("MU", [100.0, 94.0, 108.0]), ("NKE", [40.0, 40.0, 36.0]), ("SPY", [100.0, 100.0, 101.0]))
         for d, p in zip((date(2026, 12, 15), date(2026, 12, 16), DEC_17), prices, strict=True)
     ])
@@ -341,7 +343,7 @@ def test_live_earnings_scorer_ignores_absorbed_downgrade_but_vetoes_guidance_cut
         screener_df=pd.DataFrame(), screener_audit={}, sp500_tickers=frozenset({"MU", "NKE"}),
         sp500_meta={}, excluded_tickers=frozenset(), exclusions_sha256=None,
         macro_state=LiveMacroState(
-            decision_date=DEC_17, available=True, reason="ok", input_sha256="test",
+            decision_date=DEC_17, available=True, reason="ok", input_sha256={"test": "0" * 64},
             vix_backwardation=False, macro_2of3_stress=False,
         ),
         finra_dtc_by_symbol={}, finra_dtc_veto_symbols=frozenset(), finra_audit={},
@@ -363,3 +365,37 @@ def test_live_earnings_scorer_ignores_absorbed_downgrade_but_vetoes_guidance_cut
     assert by_tk["MU"]["catalyst_news_signal"]["state"] == "POSITIVE"
     assert by_tk["NKE"]["combined_signal_action"] == "VETO_NEGATIVE_CATALYST"
     assert by_tk["NKE"]["catalyst_news_signal"]["state"] == "NEGATIVE_SELL"
+
+
+def test_decay_bars_reject_naive_timestamps_and_accept_mixed_iso8601_precision() -> None:
+    t_prev = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
+    raw_news = summarize_causal_news_by_ticker(
+        [_article("dg1", "MU", "Wells Fargo downgrades MU to Sell", t_prev)],
+        decision_cutoff_utc=CUTOFF_DEC17,
+    )
+    bars_naive = pd.DataFrame([
+        {"symbol": "MU", "date": date(2026, 12, 15), "close": 100.0, "available_at_utc": "2026-12-15T21:00:00Z"},
+        {"symbol": "MU", "date": date(2026, 12, 16), "close": 93.0, "available_at_utc": "2026-12-16T16:00:00.250000-05:00"},
+        {"symbol": "MU", "date": DEC_17, "close": 110.0, "available_at_utc": "2026-12-17T21:00:00"},
+        {"symbol": "SPY", "date": date(2026, 12, 15), "close": 100.0, "available_at_utc": "2026-12-15T21:00:00Z"},
+        {"symbol": "SPY", "date": date(2026, 12, 16), "close": 100.0, "available_at_utc": "2026-12-16T16:00:00.250000-05:00"},
+        {"symbol": "SPY", "date": DEC_17, "close": 101.0, "available_at_utc": "2026-12-17T21:00:00.000000Z"},
+    ])
+    ds_naive = enrich_news_summaries_with_decay(
+        raw_news, bars_df=bars_naive, industries={}, decision_date=DEC_17, cutoff_utc=CUTOFF_DEC17,
+    )["MU"].decay_summary
+    assert ds_naive is not None and ds_naive.scored_events[0].relative_recovery is None
+
+    bars_mixed = bars_naive.copy()
+    bars_mixed.loc[2, "available_at_utc"] = "2026-12-17T21:00:00.123456Z"
+    late = enrich_news_summaries_with_decay(
+        raw_news, bars_df=bars_mixed, industries={}, decision_date=DEC_17, cutoff_utc=CUTOFF_DEC17,
+    )["MU"].decay_summary
+    assert late is not None and late.scored_events[0].post_event_return is None
+    bars_mixed.loc[2, "available_at_utc"] = "2026-12-17T16:00:00-05:00"
+    ds_mixed = enrich_news_summaries_with_decay(
+        raw_news, bars_df=bars_mixed, industries={}, decision_date=DEC_17, cutoff_utc=CUTOFF_DEC17,
+    )["MU"].decay_summary
+    assert ds_mixed is not None
+    assert ds_mixed.scored_events[0].post_event_excess_return == pytest.approx(0.09)
+    assert ds_mixed.scored_events[0].relative_recovery is True

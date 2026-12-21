@@ -33,10 +33,12 @@ from market_predictor.features.macro_regime import (
 )
 from market_predictor.features.panel import ResearchPanel
 from market_predictor.universe.operating_stocks import FALLBACK_SHARE_TAGS, PRIMARY_SHARE_TAGS
+from market_predictor.universe.operating_stocks.share_count_guard import SPLIT_RATIO_TAG
 
 _SLIM_FACT_TAGS: Final[frozenset[tuple[str, str]]] = frozenset(
     PRIMARY_SHARE_TAGS
     + FALLBACK_SHARE_TAGS
+    + (SPLIT_RATIO_TAG,)
     + EPS_TAGS
     + REVENUE_TAGS
     + GROSS_PROFIT_TAGS

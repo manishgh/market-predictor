@@ -8,7 +8,10 @@ import numpy as np
 
 from market_predictor.cohorts.training.contracts import BoolArray, FloatArray, IntArray
 from market_predictor.features.panel import ResearchPanel
-from market_predictor.universe.operating_stocks import evaluate_midcap_liquid_eligibility
+from market_predictor.universe.operating_stocks import (
+    MAX_PLAUSIBLE_MARKET_CAP_USD,
+    evaluate_midcap_liquid_eligibility,
+)
 
 
 def _evaluate_midcap_eligibility_matrices(
@@ -56,7 +59,7 @@ def _evaluate_midcap_eligibility_matrices(
             sh_opt = sh_val if math.isfinite(sh_val) and sh_val > 0.0 else None
             if px_opt is not None and sh_opt is not None:
                 mcap = px_opt * sh_opt
-                if math.isfinite(mcap) and mcap > 0.0:
+                if math.isfinite(mcap) and 0.0 < mcap <= MAX_PLAUSIBLE_MARKET_CAP_USD:
                     market_cap_samp[s_i, col_i] = mcap
 
             if bool(sp500_member_mask[r, col_i]):

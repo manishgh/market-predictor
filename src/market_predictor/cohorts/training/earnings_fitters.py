@@ -18,7 +18,6 @@ from market_predictor.cohorts.training.cross_sectional_fitters import (
     _make_ridge_pipeline,
 )
 from market_predictor.cohorts.training.earnings_dataset import (
-    _concat_earnings_datasets,
     _subset_earnings_dataset,
 )
 from market_predictor.modeling.bundles import (
@@ -277,15 +276,6 @@ def run_earnings_ablation(
             None,
             gap_sha,
         )
-        combined_sp500 = _concat_earnings_datasets(sp500_sub, extension_dataset)
-        comb_out = _run_one(
-            combined_sp500,
-            "sp500_gap_ridge_combined_2019_2026",
-            combined_sp500.gap_features,
-            combined_sp500.gap_feature_names,
-            None,
-            gap_sha,
-        )
         extension_summary = {
             "included": True,
             "post_may_2024_only": {
@@ -296,11 +286,8 @@ def run_earnings_ablation(
                 "unseen_issuer_cv": ext_out.unseen_issuer_report.to_dict(),
             },
             "combined_2019_2026": {
-                "rows": combined_sp500.n_rows,
-                "first_entry_date": min(combined_sp500.entry_dates),
-                "last_exit_date": max(combined_sp500.exit_dates),
-                "time_block_cv": comb_out.time_block_report.to_dict(),
-                "unseen_issuer_cv": comb_out.unseen_issuer_report.to_dict(),
+                "included": False,
+                "reason": "Legacy Day-1 excess returns cannot be pooled with Day-2 open-to-open labels.",
             },
         }
 

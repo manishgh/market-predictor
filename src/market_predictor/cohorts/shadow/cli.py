@@ -109,7 +109,7 @@ def main(
         "--fetch-live-news",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="In live mode, fetch trailing 5-day causal Alpaca news for earnings beats & negative-news exits.",
+        help="In live mode, fetch trailing 60-session causal Alpaca news for catalyst decay, earnings beats & negative-news exits.",
     )
     parser.add_argument(
         "--allow-retrospective-replay",
