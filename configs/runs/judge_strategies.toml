@@ -1,0 +1,18 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "judge_strategies"
+description = "Every strategy on all 21 start days, trained on past data only, with broker fee and bid-ask costs."
+
+development_end = 2024-05-28
+report_dir = "data/reports/strategy_judging"
+
+account_usd = 50000.0
+names = 15
+minimum_order_usd = 3000.0
+
+# eToro charges $1 for each buy and each sell. Alpaca charges $0: set this to 0.0 for Alpaca.
+fee_per_order_usd = 1.0
+impact_coefficient = 1.0
+stress_rate_per_side = 0.0025
+
+max_days_to_cover = 10.0
+use_heavy_job_lease = true

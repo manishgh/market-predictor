@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import math
-from datetime import date
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-from market_predictor.cohorts.training.contracts import BoolArray, FloatArray, IntArray
+from market_predictor.cohorts.training.contracts import BoolArray, FloatArray
 from market_predictor.features.technical import predictors
 from market_predictor.universe.operating_stocks import ADV_WINDOW_SESSIONS
 
@@ -138,27 +137,7 @@ def _compute_8k_causal_features_for_issuer(
     return count_21d, recency_21d, rx_202_21d
 
 
-def _sample_non_overlapping_rows(
-    sessions: npt.NDArray[np.datetime64],
-    *,
-    decision_start: date,
-    horizon_sessions: int,
-) -> IntArray:
-    """Return strictly non-overlapping decision indices ``r`` whose next-open exit ``r + 1 + horizon < len(sessions)``."""
-    n_sess = len(sessions)
-    first = int(np.searchsorted(sessions, np.datetime64(decision_start, "D"), side="left"))
-    rows: list[int] = []
-    cursor = first
-    while cursor + 1 + horizon_sessions < n_sess:
-        rows.append(cursor)
-        cursor += horizon_sessions
-    return np.asarray(rows, dtype=np.int64)
-
-
 __all__ = [
-    "_compute_8k_causal_features_for_issuer",
-    "_compute_causal_beta_and_idio_vol",
-    "_compute_trailing_median_dv_20d_matrix",
-    "_compute_trailing_realized_vol_20d_matrix",
-    "_sample_non_overlapping_rows",
+    "_compute_8k_causal_features_for_issuer", "_compute_causal_beta_and_idio_vol",
+    "_compute_trailing_median_dv_20d_matrix", "_compute_trailing_realized_vol_20d_matrix",
 ]

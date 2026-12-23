@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -15,10 +14,7 @@ from typing import Any, Final
 import numpy as np
 import numpy.typing as npt
 
-from market_predictor.core.errors import SealedPeriodError
-
 COMPANY_FACTS_DIRECTORY: Final = Path("data/research/investment_financial_coverage_20261107")
-COMPANY_FACTS_MANIFEST: Final = "final/_manifest.json"
 COMPANY_FACTS_SOURCES: Final = "sources"
 COMPANY_FACTS_FILE: Final = "company_facts.json"
 
@@ -42,7 +38,6 @@ INSTANT_TAGS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
 })
 SHARES_OUTSTANDING_TAG: Final = "dei:EntityCommonStockSharesOutstanding"
 DILUTED_SHARES_TAG: Final = "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding"
-SHARE_TAGS: Final = (SHARES_OUTSTANDING_TAG, DILUTED_SHARES_TAG)
 NEEDED_UNITS: Final[Mapping[str, str]] = MappingProxyType({
     **{tag: "USD" for tags in FLOW_TAGS.values() for tag in tags},
     **{tag: "USD" for tags in INSTANT_TAGS.values() for tag in tags},
@@ -71,33 +66,11 @@ INCOMPLETE_HISTORY: Final = 4
 NONPOSITIVE_DENOMINATOR: Final = 5
 ZERO_DISPERSION: Final = 6
 NO_UNADJUSTED_CLOSE: Final = 7
-SHARE_COUNT_UNAVAILABLE: Final = 8
 SPLIT_AFTER_SHARE_COUNT: Final = 9
 SPLIT_CHECK_NOT_POSSIBLE: Final = 10
 SHARE_COUNT_AMBIGUOUS: Final = 11
 SHARE_CHANGE_OVER_LIMIT: Final = 12
 ISSUER_SHARED_BY_SECURITIES: Final = 13
-NO_USABLE_RELEASE: Final = 14
-RELEASE_EXPIRED: Final = 15
-REACTION_PRICES_MISSING: Final = 16
-MISSING_REASONS: Final[Mapping[int, str]] = MappingProxyType({
-    NO_COMPANY_FACTS: "no_company_facts_for_security",
-    NOT_YET_REPORTED: "no_usable_reported_value_yet",
-    STALE: "latest_period_end_more_than_200_days_before_decision",
-    INCOMPLETE_HISTORY: "incomplete_quarter_history",
-    NONPOSITIVE_DENOMINATOR: "denominator_not_positive",
-    ZERO_DISPERSION: "zero_standard_deviation",
-    NO_UNADJUSTED_CLOSE: "no_unadjusted_close_on_decision_session",
-    SHARE_COUNT_UNAVAILABLE: "no_usable_share_count",
-    SPLIT_AFTER_SHARE_COUNT: "split_after_share_count_date",
-    SPLIT_CHECK_NOT_POSSIBLE: "split_check_not_possible",
-    SHARE_COUNT_AMBIGUOUS: "share_count_filing_reports_several_values",
-    SHARE_CHANGE_OVER_LIMIT: "share_count_change_over_50_percent",
-    ISSUER_SHARED_BY_SECURITIES: "issuer_shared_by_several_panel_securities",
-    NO_USABLE_RELEASE: "no_usable_earnings_release",
-    RELEASE_EXPIRED: "latest_release_more_than_63_sessions_old",
-    REACTION_PRICES_MISSING: "reaction_window_close_missing",
-})
 
 FloatArray = npt.NDArray[np.float64]
 ReasonArray = npt.NDArray[np.int8]
@@ -187,14 +160,35 @@ def _date(text: Any) -> date | None:
         return None
 
 
+def _needed_unit_rows(document: Mapping[str, Any]) -> dict[str, Any]:
+    taxonomies = document.get("facts", {}) if isinstance(document, Mapping) else {}
+    rows_by_key: dict[str, Any] = {}
+    for key, unit in NEEDED_UNITS.items():
+        taxonomy, tag = key.split(":", 1)
+        rows_by_key[key] = taxonomies.get(taxonomy, {}).get(tag, {}).get("units", {}).get(unit, [])
+    return rows_by_key
+
+
+def project_needed_rows(document: Mapping[str, Any]) -> dict[str, Any]:
+    """Sub-document holding only the ``NEEDED_UNITS`` row lists (rows untouched, unfiltered by date).
+
+    ``keep_filed_by(project_needed_rows(doc), last)`` equals ``keep_filed_by(doc, last)``, so callers can retain
+    this small projection instead of the full SEC payload and apply Rule 2 later.
+    """
+    projected: dict[str, dict[str, Any]] = {}
+    for key, rows in _needed_unit_rows(document).items():
+        if isinstance(rows, list) and not rows:
+            continue
+        taxonomy, tag = key.split(":", 1)
+        projected.setdefault(taxonomy, {})[tag] = {"units": {NEEDED_UNITS[key]: rows}}
+    return {"facts": projected}
+
+
 def keep_filed_by(document: Mapping[str, Any], last_filed: str) -> tuple[IssuerFacts, Counter[str]]:
     """Rule 2 first: keep needed-tag rows filed on or before ``last_filed``; everything else is discarded."""
     counts: Counter[str] = Counter()
-    taxonomies = document.get("facts", {}) if isinstance(document, Mapping) else {}
     result: IssuerFacts = {}
-    for key, unit in NEEDED_UNITS.items():
-        taxonomy, tag = key.split(":", 1)
-        rows = taxonomies.get(taxonomy, {}).get(tag, {}).get("units", {}).get(unit, [])
+    for key, rows in _needed_unit_rows(document).items():
         kept = [
             row for row in rows
             if isinstance(row, Mapping) and isinstance(row.get("filed"), str) and row["filed"] <= last_filed
@@ -219,14 +213,6 @@ def keep_filed_by(document: Mapping[str, Any], last_filed: str) -> tuple[IssuerF
             result[key] = facts
             counts[f"rows:{key}"] += len(facts)
     return result, counts
-
-
-def read_company_facts(path: Path, development_end: date) -> tuple[IssuerFacts, Counter[str]]:
-    """Parse one issuer and apply rule 2 in the same statement; the full JSON is released on return."""
-    facts, counts = keep_filed_by(json.loads(path.read_bytes()), development_end.isoformat())
-    if any(fact.filed > development_end for items in facts.values() for fact in items):
-        raise SealedPeriodError(f"company facts filed after {development_end} reached memory from {path}")
-    return facts, counts
 
 
 def first_reported(facts: Iterable[Fact], tag_order: Sequence[str]) -> dict[tuple[date | None, date], Period]:
@@ -340,4 +326,3 @@ def gross_profit_quarters(gross: Sequence[Period], revenue: Sequence[Period], co
 
 def instants(periods: Mapping[tuple[date | None, date], Period]) -> list[Period]:
     return sorted((p for p in periods.values() if p.start is None and not p.conflict), key=lambda p: p.end)
-

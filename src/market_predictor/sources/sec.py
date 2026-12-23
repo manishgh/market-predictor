@@ -17,7 +17,6 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from market_predictor.config import Settings
-from market_predictor.schemas import NewsEvent
 from market_predictor.sources.http import HttpByteResponse, HttpClient
 
 _MAX_SEC_RESPONSE_BYTES = 64 * 1024 * 1024
@@ -145,6 +144,13 @@ class SecSource:
     submissions_url = "https://data.sec.gov/submissions/CIK{cik}.json"
     historical_submission_url = "https://data.sec.gov/submissions/{name}"
 
+    def fetch_cik_submissions(self, cik: str) -> Mapping[str, object]:
+        """Company identity and its latest filings (at least one year or 1,000 filings)."""
+        payload, _ = self._get_archived_json(self.submissions_url.format(cik=_normalized_cik(cik)))
+        if str(payload.get("cik", "")).zfill(10) != _normalized_cik(cik):
+            raise RuntimeError("SEC submissions response differs from requested issuer")
+        return payload
+
     def fetch_cik_company_facts(self, cik: str) -> tuple[Mapping[str, object], SecRawResponse]:
         """Archive entity-wide XBRL facts; retrieval does not establish historical availability."""
         if not cik.isascii() or not cik.isdigit() or len(cik) > 10:
@@ -172,9 +178,6 @@ class SecSource:
         )
         self._ticker_map: dict[str, tuple[str, str]] | None = None
         self._raw_response_sink: list[SecRawResponse] | None = None
-
-    def cik_for_ticker(self, ticker: str) -> str:
-        return self.identity_for_ticker(ticker)[0]
 
     def identity_for_ticker(self, ticker: str) -> tuple[str, str]:
         ticker_upper = _normalized_symbol(ticker)
@@ -322,60 +325,6 @@ class SecSource:
             raw_responses=tuple(raw_responses),
             source_row_count=source_row_count,
         )
-
-    def fetch_filing_history(
-        self,
-        ticker: str,
-        start: datetime,
-        end: datetime,
-        *,
-        forms: set[str] | None = None,
-    ) -> SecFilingHistory:
-        ticker_upper = _normalized_symbol(ticker)
-        cik, _ = self.identity_for_ticker(ticker_upper)
-        return self.fetch_cik_filing_history(
-            cik,
-            start,
-            end,
-            forms=forms,
-            ticker_hint=ticker_upper,
-        )
-
-    def fetch_filings(
-        self,
-        ticker: str,
-        start: datetime,
-        end: datetime | None = None,
-        *,
-        forms: set[str] | None = None,
-        limit: int = 100,
-    ) -> list[NewsEvent]:
-        if limit <= 0:
-            raise ValueError("limit must be positive")
-        history = self.fetch_filing_history(ticker, start, end or datetime.now(UTC), forms=forms)
-        events: list[NewsEvent] = []
-        for filing in reversed(history.filings[-limit:]):
-            title = f"{filing.ticker} SEC {filing.form}"
-            summary = f"SEC filing {filing.form}, filed {filing.filing_date}"
-            events.append(
-                NewsEvent(
-                    ticker=filing.ticker,
-                    timestamp=filing.accepted_at_utc,
-                    source=f"sec:{filing.form.lower()}",
-                    title=title,
-                    url=filing.document_url,
-                    summary=summary,
-                    text=f"{title}. {summary}.",
-                    raw={
-                        "cik": filing.cik,
-                        "form": filing.form,
-                        "accession_number": filing.accession_number,
-                        "amends_accession_number": filing.amends_accession_number,
-                        "raw_sha256": filing.raw_sha256,
-                    },
-                )
-            )
-        return events
 
     def _get_archived_json(self, url: str) -> tuple[Mapping[str, object], SecRawResponse]:
         response = self.client.get_bytes_with_metadata(

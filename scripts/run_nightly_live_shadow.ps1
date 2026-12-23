@@ -3,12 +3,10 @@ param(
     [string]$ProjectDir = "",
     [string]$FreeFeedsConfig = "configs/runs/free_data_collectors.toml",
     [string]$MidcapConfig = "configs/runs/midcap_liquid.toml",
-    [string]$Sp500Config = "configs/runs/sp500_two_signal.toml",
     [string]$ExclusionsConfig = "configs/runs/exclusions.toml",
     [string]$OutputDir,
     [string]$DecisionDate,
-    [switch]$SkipCollect,
-    [switch]$NoFetchLiveBars
+    [switch]$SkipCollect
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,7 +19,7 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw "Project Python is missing: $python"
 }
 
-foreach ($cfgPath in @($FreeFeedsConfig, $MidcapConfig, $Sp500Config, $ExclusionsConfig)) {
+foreach ($cfgPath in @($FreeFeedsConfig, $MidcapConfig, $ExclusionsConfig)) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $cfgPath) -PathType Leaf)) {
         throw "Required run configuration is missing: $cfgPath"
     }
@@ -74,17 +72,22 @@ try {
     if ($exitCode -eq 0) {
         $shadowArgs = @(
             "-B", "-m", "market_predictor.commands.live_shadow",
-            "--mode", "live",
             "--midcap-config", (Join-Path $root $MidcapConfig),
-            "--sp500-config", (Join-Path $root $Sp500Config),
             "--exclusions-config", (Join-Path $root $ExclusionsConfig)
         )
         if ($OutputDir) { $shadowArgs += @("--output-dir", $OutputDir) }
         if ($DecisionDate) { $shadowArgs += @("--decision-date", $DecisionDate) }
-        if ($NoFetchLiveBars) { $shadowArgs += "--no-fetch-live-bars" } else { $shadowArgs += "--fetch-live-bars" }
 
+        # Exit code 2 means "STOPPED": an input is stale or missing, nothing was saved, and the log says why.
         $shadowRc = Invoke-WithShadowRetry -Arguments $shadowArgs
         if ($shadowRc -ne 0) { $exitCode = $shadowRc }
+    }
+
+    if ($exitCode -eq 0 -and -not $OutputDir) {
+        # Display-only outlook for the API. If it stops, the log says why; the snapshot above stays valid.
+        $outlookArgs = @("-B", "-m", "market_predictor.commands.stock_outlook")
+        if ($DecisionDate) { $outlookArgs += @("--decision-date", $DecisionDate) }
+        $null = Invoke-WithShadowRetry -Arguments $outlookArgs
     }
 } finally {
     $ErrorActionPreference = "Stop"

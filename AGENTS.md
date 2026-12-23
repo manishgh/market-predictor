@@ -14,10 +14,10 @@ Mandatory guardrails for humans and coding agents working in `C:\project\market-
 
 ## 2. Code Architecture & Design Standards
 
-- **One canonical path:** Maintain one authoritative implementation per concern (`core/`, `evidence/`, `sources/`, `collection/`, `canonical/`, `universe/`, `catalysts/`, `features/`, `modeling/`, `cohorts/`, `research_api/`, `serving/`, `governance/`). Do not preserve dead code, obsolete aliases, or parallel shadow logic.
+- **One canonical path:** Maintain one authoritative implementation per concern (`core/`, `evidence/`, `sources/`, `collection/`, `canonical/`, `universe/`, `catalysts/`, `features/`, `modeling/`, `cohorts/`, `evaluation/`, `research_api/`). Do not preserve dead code, obsolete aliases, or parallel shadow logic.
 - **Self-describing names:** Name packages, modules, and classes strictly for what they do in plain domain words — no milestone labels (`w4_`, `d2_`, `step8_`), version suffixes (`v2`, `v3`), or vague grab-bags.
 - **File size default (`<= 400` lines):** Split new or refactored Python modules into cohesive files of `<= 400` lines unless a single indivisible contract genuinely requires more (document exceptions in `docs/code_design.md`).
-- **Stable `/v1/` API & layer boundaries:** Keep communicating HTTP APIs at `/v1/`. Keep `features/`, `modeling/bundles/`, `research_api/`, and `api.py` startup free of heavy ML fitters (`xgboost`, `sklearn`) and free of `research_lane` imports. Keep `serving/` strictly isolated from `research_api/` and `cohorts/`.
+- **Stable `/v1/` API & layer boundaries:** Keep communicating HTTP APIs at `/v1/`. Keep `features/`, `modeling/bundles/`, `research_api/`, and `api.py` startup free of heavy ML fitters (`xgboost`, `sklearn`). `tests/test_import_boundaries.py` lists which package may import which.
 
 ---
 
@@ -25,7 +25,8 @@ Mandatory guardrails for humans and coding agents working in `C:\project\market-
 
 - **Strict causal clocks:** Every price bar, membership span, SEC filing, news item, short-interest record, and macro print must carry an explicit availability timestamp/date and be used strictly when `available_at_utc <= cutoff_utc` (e.g., FINRA short interest aligns to **dissemination/publication date**, never settlement date; never backdate a feature to an earlier event date).
 - **Explicit missingness:** Keep unavailable values explicitly `null`/`NaN` — never silently zero-fill or substitute neutral sentiment.
-- **Time-ordered validation only:** Use purged, embargoed time-block CV and separate unseen-issuer CV (random cross-validation is prohibited). Apply transaction costs exactly once on executable intervals, and always compare against matched `SPY` (and peer benchmarks) with daily-close maximum drawdown.
+- **One judge, all start days:** Judge every strategy with `python -m market_predictor.evaluation` on all 21 possible start days. A fitted score may use only trades that had already closed when it was made. Never report a single start day. Costs are the broker fee per order plus half the bid-ask spread plus market impact. Compare with `SPY` and with owning every eligible stock, using daily-close maximum drawdown.
+- **Stop on stale data:** A live run with any stale or missing input stops and saves nothing. News may only block or remove a stock, never add one.
 - **Universe discipline:** Use point-in-time S&P 500 membership and dated operating-stock / exclusion authorities (`configs/runs/exclusions.toml` with machine-readable `reason_code`, applied strictly on dates `>= excluded_from_date` so historical backtests stay free of survivorship bias).
 
 ---
@@ -34,7 +35,7 @@ Mandatory guardrails for humans and coding agents working in `C:\project\market-
 
 - **Chief Quant honesty:** Treat every claim as a hypothesis requiring reproducible evidence. Never manufacture confidence, profitability, or readiness. Mocks and synthetic fixtures belong in unit tests only — actual runs, backtests, and integration evidence must use real retained/provider data.
 - **No fake passes:** Missing credentials, unreachable external gateways (e.g., IBKR Gateway, Azure), or unmatured live outcomes must stay explicitly `environment_pending` — never simulated into a pass.
-- **Hard promotion gate:** All unpromoted models, shadow snapshots, and `/v1/research/*` routes must remain explicitly `research_only = true` and `actionable = false` until prospective shadow results pass and the owner explicitly approves promotion. `serving/` (`/v1/predictions`) loads only a formally promoted, hash-verified release.
+- **Hard promotion gate:** All unpromoted models, shadow snapshots, and `/v1/research/*` routes must remain explicitly `research_only = true` and `actionable = false` until prospective shadow results pass and the owner explicitly approves promotion.
 - **Plain-English reporting:** Explain what a strategy actually bought, how much it invested, where unused cash went, and when it sold. State exact units, denominators, comparison periods, `SPY` (the fund tracking the S&P 500), and maximum drawdown (largest drop from a prior daily closing peak) instead of vague jargon.
 
 ---

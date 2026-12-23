@@ -163,18 +163,7 @@ def classify_issuer_sector(
     ).sector
 
 
-def sic_to_sector(sic_value: str | int | float | None) -> str:
-    """Pure SIC-only convenience wrapper delegating to ``classify_issuer_sector`` (never defaults to Industrials)."""
-    return classify_issuer_sector(sic_value)
-
-
 __all__ = [
-    "ISSUER_SECTOR_OVERRIDES",
-    "IssuerSectorOverride",
-    "SectorClassification",
-    "classify_issuer_sector",
-    "classify_issuer_sector_with_basis",
-    "normalize_cik",
-    "parse_sic_code",
-    "sic_to_sector",
+    "ISSUER_SECTOR_OVERRIDES", "IssuerSectorOverride", "SectorClassification", "classify_issuer_sector",
+    "classify_issuer_sector_with_basis", "normalize_cik", "parse_sic_code",
 ]

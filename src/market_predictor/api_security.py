@@ -21,7 +21,6 @@ API_SCOPES = frozenset(
         "predictions.read",
         "operations.read",
         "metrics.read",
-        "replay.execute",
     }
 )
 _BEARER_PATTERN = re.compile(r"^Bearer[ \t]+([^ \t]+)$", re.IGNORECASE)
@@ -105,10 +104,6 @@ class ApiAuthenticator:
             )
             else None
         )
-
-    @classmethod
-    def disabled_for_tests(cls) -> ApiAuthenticator:
-        return cls(ApiSecurityConfig(mode="disabled"))
 
     def authenticate(
         self,
@@ -238,10 +233,6 @@ class PrincipalRateLimiter:
             self._buckets[key] = bucket
             while len(self._buckets) > self.maximum_principals * len(API_SCOPES):
                 self._buckets.popitem(last=False)
-
-    def tracked_bucket_count(self) -> int:
-        with self._lock:
-            return len(self._buckets)
 
 
 def _bearer_token(authorization: str | None, maximum_bytes: int) -> str:

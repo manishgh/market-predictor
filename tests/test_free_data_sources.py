@@ -1,7 +1,8 @@
-"""Offline unit tests for $0/month free data source adapters (FRED, FINRA, Finviz, IBKR, OPRA)."""
+"""Offline unit tests for $0/month free data source adapters (FRED, FINRA, Finviz, OPRA)."""
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
@@ -28,12 +29,6 @@ from market_predictor.sources.fred_macro import (
     shift_xnys_sessions,
 )
 from market_predictor.sources.http import HttpByteResponse
-from market_predictor.sources.ibkr_short_and_events import (
-    IbkrShortBorrowSource,
-    IbkrWshEventsSource,
-    parse_ibkr_shortstock_file,
-    parse_wsh_earnings_events,
-)
 
 
 def _byte_response(body: bytes, url: str) -> HttpByteResponse:
@@ -203,6 +198,25 @@ def test_finra_short_interest_enforces_dissemination_date_and_rejects_settlement
         )
 
 
+def test_finra_short_interest_reads_every_page() -> None:
+    rows = [
+        {"symbolCode": symbol, "settlementDate": "2024-05-15", "disseminationDate": "2024-05-29", "currentShortPositionQuantity": 100}
+        for symbol in ("A", "DAKT", "NET", "SHOP", "W")
+    ]
+
+    class Pages:
+        offsets: list[int] = []
+
+        def post_bytes_with_metadata(self, url: str, *, payload: dict[str, Any], headers: dict[str, str]) -> HttpByteResponse:
+            self.offsets.append(payload["offset"])
+            page = rows[payload["offset"]:payload["offset"] + payload["limit"]]
+            return _byte_response(json.dumps(page).encode(), url)
+
+    fetched = FinraShortSource(client=Pages()).fetch_short_interest(settlement_date=date(2024, 5, 15), limit=2)  # type: ignore[arg-type]
+    assert [r.symbol for r in fetched.records] == ["A", "DAKT", "NET", "SHOP", "W"]
+    assert Pages.offsets == [0, 2, 4]
+
+
 def test_finra_source_fetch_short_volume_uses_expected_url() -> None:
     body = b"Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n20240515|NVDA|300|0|600|Q\n"
     stub = _StubHttpClient(response=_byte_response(body, "https://cdn.finra.org/equity/regsho/daily/CNMSshvol20240515.txt"))
@@ -255,91 +269,6 @@ def test_finviz_screener_csv_parsing_explicit_nones_and_auth_redaction() -> None
     with pytest.raises(DataReadinessError) as exc_info:
         err_src.fetch_screener(view=152)
     assert secret_token not in str(exc_info.value)
-
-
-def test_ibkr_shortstock_and_wsh_parsing_and_fail_closed_gateway() -> None:
-    obs = datetime(2026, 12, 10, 14, 0, tzinfo=UTC)
-    usa_txt = (
-        "#BOF|2026.12.10|08:15:00\n"
-        "#SYM|CUR|NAME|CON|ISIN|REBATERATE|FEERATE|AVAILABLE|\n"
-        "AAPL|USD|APPLE INC|265598|US0378331005|4.25|0.25|>10000000|\n"
-        "MEME|USD|MEME CORP|999999|US9999999999|NA|NA|25000|\n"
-        "#EOF|2\n"
-    )
-    borrow_rows = parse_ibkr_shortstock_file(usa_txt, observed_at_utc=obs)
-    assert [r.symbol for r in borrow_rows] == ["AAPL", "MEME"]
-    assert borrow_rows[0].fee_rate_pct == pytest.approx(0.25)
-    assert borrow_rows[0].available_shares == 10_000_000
-    assert borrow_rows[0].available_shares_is_lower_bound is True
-    assert borrow_rows[0].file_timestamp_utc is not None
-    assert borrow_rows[1].fee_rate_pct is None
-    assert borrow_rows[1].rebate_rate_pct is None
-    assert borrow_rows[1].available_shares == 25_000
-    assert borrow_rows[1].available_shares_is_lower_bound is False
-
-    class _FakeFtp:
-        def __init__(self, host: str, timeout: float = 30.0) -> None:
-            self.host = host
-            self.timeout = timeout
-
-        def __enter__(self) -> _FakeFtp:
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        def login(self, user: str = "", passwd: str = "") -> str:
-            assert user == "shortstock"
-            return "230 OK"
-
-        def retrbinary(self, cmd: str, callback: Any) -> str:
-            assert cmd == "RETR usa.txt"
-            callback(usa_txt.encode("utf-8"))
-            return "226 OK"
-
-    ftp_src = IbkrShortBorrowSource(ftp_factory=_FakeFtp)
-    ftp_res = ftp_src.fetch_usa_shortstock()
-    assert len(ftp_res.records) == 2
-
-    wsh_payload = {
-        "events": [
-            {
-                "symbol": "NVDA",
-                "conid": "4815747",
-                "earningsDate": "2027-02-24",
-                "timeOfDay": "AFTER_CLOSE",
-                "confirmed": True,
-            },
-            {
-                "symbol": "MSFT",
-                "conid": "272093",
-                "earningsDate": "2027-01-27",
-                "timing": "BMO",
-                "status": "ESTIMATED",
-            },
-        ]
-    }
-    wsh_events = parse_wsh_earnings_events(wsh_payload, observed_at_utc=obs)
-    assert len(wsh_events) == 2
-    assert wsh_events[0].symbol == "MSFT"
-    assert wsh_events[0].timing == "BMO"
-    assert wsh_events[0].confirmation_status == "UNCONFIRMED"
-    assert wsh_events[1].symbol == "NVDA"
-    assert wsh_events[1].timing == "AMC"
-    assert wsh_events[1].confirmation_status == "CONFIRMED"
-
-    # Fail closed when IBKR_GATEWAY_URL unset
-    unset_wsh = IbkrWshEventsSource(gateway_url=None)
-    with pytest.raises(DataReadinessError, match="IBKR_GATEWAY_URL"):
-        unset_wsh.fetch_earnings_events()
-
-    # Fail closed when Gateway unreachable
-    unreachable_wsh = IbkrWshEventsSource(
-        gateway_url="https://localhost:5000/v1/api",
-        client=_StubHttpClient(error=RuntimeError("connection refused")),  # type: ignore[arg-type]
-    )
-    with pytest.raises(DataReadinessError, match="unreachable"):
-        unreachable_wsh.fetch_earnings_events()
 
 
 def test_alpaca_opra_snapshot_payload_parser() -> None:

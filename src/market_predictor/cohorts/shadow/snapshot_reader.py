@@ -14,10 +14,10 @@ from typing import Any
 from market_predictor.cohorts.shadow.contracts import (
     _COHORT_FILE_NAMES,
     DEFAULT_SHADOW_DIR,
-    DEFAULT_SHADOW_OUTPUT_DIR,
     LIVE_SCORES_FILENAME,
     SHADOW_OBSERVATION_MODE,
     SHADOW_SNAPSHOT_SCHEMA,
+    SNAPSHOT_TABLES,
     CohortShadowPayload,
     ShadowCandidateRow,
     _is_sha256_hex,
@@ -27,7 +27,7 @@ from market_predictor.cohorts.shadow.contracts import (
 )
 from market_predictor.core.calendar import parse_optional_utc_timestamp as parse_utc_timestamp
 from market_predictor.evidence.hashing import file_sha256
-from market_predictor.modeling.bundles.contracts import THREE_COHORT_NAMES
+from market_predictor.modeling.bundles.contracts import COHORT_NAMES
 
 
 def _raise_bad_candidate(fpath: Path) -> ShadowCandidateRow:
@@ -104,7 +104,7 @@ def verify_shadow_snapshot(
     if not isinstance(raw_files, dict):
         raise ValueError("Shadow snapshot _manifest.json missing files mapping")
     required_file_set = set(_COHORT_FILE_NAMES)
-    allowed_file_set = required_file_set | {LIVE_SCORES_FILENAME}
+    allowed_file_set = required_file_set | {*SNAPSHOT_TABLES, "sp500.json", "catalyst_earnings.json"}  # retired, old snapshots
     actual_file_set = set(raw_files.keys())
     missing_files = sorted(required_file_set - actual_file_set)
     unexpected_files = sorted(actual_file_set - allowed_file_set)
@@ -112,10 +112,9 @@ def verify_shadow_snapshot(
         raise ValueError(
             f"Shadow snapshot files mapping invalid: missing={missing_files}, unexpected={unexpected_files}"
         )
-    if LIVE_SCORES_FILENAME not in actual_file_set and (snapshot_dir / LIVE_SCORES_FILENAME).exists():
-        raise ValueError(
-            f"Shadow snapshot contains unmanifested {LIVE_SCORES_FILENAME} in {snapshot_dir}"
-        )
+    for table in SNAPSHOT_TABLES:
+        if table not in actual_file_set and (snapshot_dir / table).exists():
+            raise ValueError(f"Shadow snapshot contains unmanifested {table} in {snapshot_dir}")
 
     raw_cohorts_meta = manifest.get("cohorts")
     if not isinstance(raw_cohorts_meta, dict):
@@ -123,7 +122,7 @@ def verify_shadow_snapshot(
 
     verified_files: dict[str, str] = {}
     candidate_counts: dict[str, int] = {}
-    for cohort_name in THREE_COHORT_NAMES:
+    for cohort_name in COHORT_NAMES:
         fname = f"{cohort_name}.json"
         expected_sha = raw_files.get(fname)
         if not _is_sha256_hex(expected_sha):
@@ -220,22 +219,18 @@ def verify_shadow_snapshot(
 
         candidate_counts[cohort_name] = len(validated_payload.candidates)
 
-    if LIVE_SCORES_FILENAME in raw_files:
-        expected_ls_sha = raw_files.get(LIVE_SCORES_FILENAME)
-        if not _is_sha256_hex(expected_ls_sha):
+    for table in (name for name in SNAPSHOT_TABLES if name in raw_files):
+        expected_table_sha = raw_files[table]
+        if not _is_sha256_hex(expected_table_sha):
+            raise ValueError(f"Shadow snapshot declares invalid SHA-256 for {table}: {expected_table_sha!r}")
+        table_path = _resolve_contained_file(snapshot_dir, table, label=f"shadow_snapshot.{table}")
+        actual_table_sha = file_sha256(table_path)
+        if actual_table_sha.lower() != str(expected_table_sha).strip().lower():
             raise ValueError(
-                f"Shadow snapshot declares invalid SHA-256 for {LIVE_SCORES_FILENAME}: {expected_ls_sha!r}"
+                f"SHA-256 tamper detected on {table_path}: expected {str(expected_table_sha).strip().lower()!r}, "
+                f"observed {actual_table_sha!r}"
             )
-        ls_path = _resolve_contained_file(
-            snapshot_dir, LIVE_SCORES_FILENAME, label=f"shadow_snapshot.{LIVE_SCORES_FILENAME}"
-        )
-        actual_ls_sha = file_sha256(ls_path)
-        if actual_ls_sha.lower() != str(expected_ls_sha).strip().lower():
-            raise ValueError(
-                f"SHA-256 tamper detected on {ls_path}: expected {str(expected_ls_sha).strip().lower()!r}, "
-                f"observed {actual_ls_sha!r}"
-            )
-        verified_files[LIVE_SCORES_FILENAME] = actual_ls_sha
+        verified_files[table] = actual_table_sha
 
     verified_policy: dict[str, str | float] | None = None
     if "policy_provenance" in manifest:
@@ -282,10 +277,6 @@ def verify_shadow_snapshot(
 
 
 __all__ = [
-    "DEFAULT_SHADOW_DIR",
-    "DEFAULT_SHADOW_OUTPUT_DIR",
-    "LIVE_SCORES_FILENAME",
-    "SHADOW_OBSERVATION_MODE",
-    "SHADOW_SNAPSHOT_SCHEMA",
+    "DEFAULT_SHADOW_DIR", "LIVE_SCORES_FILENAME", "SHADOW_OBSERVATION_MODE", "SHADOW_SNAPSHOT_SCHEMA",
     "verify_shadow_snapshot",
 ]

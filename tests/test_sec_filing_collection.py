@@ -14,7 +14,6 @@ from market_predictor.catalysts.sec_filings.collection import (
     collect_historical_sec_filings,
     conservative_sec_daily_swing_availability,
     load_sec_filing_collection,
-    load_sec_filing_collection_config,
     normalize_sec_identity_relations,
 )
 from market_predictor.core.errors import DataReadinessError
@@ -159,15 +158,6 @@ def _config() -> SecFilingCollectionConfig:
         forms=("8-K",),
         max_workers=1,
     )
-
-
-def test_repository_sec_policy_is_rate_limited_and_conservative() -> None:
-    config = load_sec_filing_collection_config(Path("configs/edge_rebuild_sec_filings.toml"))
-    assert 0 < config.requests_per_second < 10
-    assert config.forbidden_cooldown_seconds >= 600
-    assert config.rate_limit_cooldown_seconds >= 60
-    assert config.dissemination_lag_minutes >= 5
-    assert {"3", "3/A", "4", "4/A", "5", "5/A"}.issubset(config.forms)
 
 
 def test_collection_fetches_once_per_unique_cik_and_archives_failed_responses(

@@ -20,7 +20,7 @@ from market_predictor.core.path_integrity import verify_no_reparse_ancestry
 from market_predictor.core.system_memory import assert_system_memory_available
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.heavy_jobs import heavy_job_lease, heavy_job_runtime_dir
-from market_predictor.resources import assert_memory_budget
+from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.swing.datasets.alpaca_incremental.config import FAMILIES, Config, load_config
 from market_predictor.swing.datasets.alpaca_incremental.pages import MAX_BODY, MAX_LINE, Unit, page_record, validate_record
@@ -28,8 +28,8 @@ from market_predictor.swing.datasets.alpaca_incremental.storage import Integrity
 
 
 def guard_memory() -> None:
+    release_unused_process_memory()
     assert_system_memory_available()
-    assert_memory_budget(hard_budget_gib=5.0, headroom_gib=0.25, stage="alpaca incremental page")
 
 
 def _http_status(error: Exception) -> int | None:

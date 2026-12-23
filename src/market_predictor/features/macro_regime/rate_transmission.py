@@ -46,10 +46,6 @@ _INTEREST_TAGS: Final[tuple[str, ...]] = ("InterestExpense", "InterestExpenseDeb
 _OCF_TAGS: Final[tuple[str, ...]] = ("NetCashProvidedByUsedInOperatingActivities",)
 _CAPEX_TAGS: Final[tuple[str, ...]] = ("PaymentsToAcquirePropertyPlantAndEquipment",)
 
-RATE_BALANCE_SHEET_TAGS: Final[tuple[tuple[str, str], ...]] = tuple(
-    ("us-gaap", tag)
-    for tag in ("Assets", "StockholdersEquity", *_LT_DEBT_TAGS, *_ST_DEBT_TAGS, *_CASH_TAGS, *_INTEREST_TAGS, *_OCF_TAGS, *_CAPEX_TAGS)
-)
 
 _REQUIRED_FRED_RATE_SERIES: Final[tuple[str, ...]] = ("DFII10", "T10YIE", "DGS10", "DGS2", "DFF")
 _RATE_BETA_WINDOW: Final[int] = 126
@@ -368,10 +364,6 @@ def compute_rate_transmission_matrix_for_rows(
 
 
 __all__ = [
-    "IssuerBalanceSheetTimeline",
-    "RATE_BALANCE_SHEET_TAGS",
-    "RATE_TRANSMISSION_FEATURE_NAMES",
-    "compute_rate_transmission_matrix_for_rows",
-    "extract_issuer_rate_balance_sheet_timeline",
-    "load_causal_fred_rate_panel",
+    "IssuerBalanceSheetTimeline", "RATE_TRANSMISSION_FEATURE_NAMES", "compute_rate_transmission_matrix_for_rows",
+    "extract_issuer_rate_balance_sheet_timeline", "load_causal_fred_rate_panel",
 ]

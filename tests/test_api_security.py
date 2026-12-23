@@ -126,7 +126,7 @@ class PrincipalRateLimiterTests(unittest.TestCase):
             for scope in API_SCOPES:
                 limiter.acquire(principal, scope)
         self.assertLessEqual(
-            limiter.tracked_bucket_count(),
+            len(limiter._buckets),
             2 * len(API_SCOPES),
         )
 
@@ -158,16 +158,16 @@ class SecuredPredictionApiTests(unittest.TestCase):
 
         missing = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["MSFT"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["MSFT"]},
         )
         valid = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["MSFT"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["MSFT"]},
             headers=self._authorization(),
         )
         limited = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["MSFT"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["MSFT"]},
             headers=self._authorization(),
         )
         oversized = client.post(
@@ -235,12 +235,12 @@ class SecuredPredictionApiTests(unittest.TestCase):
 
         invalid = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["../../MSFT"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["../../MSFT"]},
             headers=self._authorization(),
         )
         too_many = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": [f"A{index:03d}" for index in range(101)]},
+            json={"cohort": "midcap_liquid", "watchlist": [f"A{index:03d}" for index in range(101)]},
             headers=self._authorization(),
         )
 
@@ -265,7 +265,7 @@ class SecuredPredictionApiTests(unittest.TestCase):
         with self.assertLogs("market_predictor.telemetry", level="INFO") as captured:
             response = client.post(
                 "/v1/research/cohorts/monitor",
-                json={"cohort": "sp500", "watchlist": ["MSFT"]},
+                json={"cohort": "midcap_liquid", "watchlist": ["MSFT"]},
                 headers={
                     **self._authorization(),
                     "x-correlation-id": "trading-flow:security-test",

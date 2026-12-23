@@ -19,13 +19,7 @@ from market_predictor.catalysts.sec_filings.content_features import (
     SecFilingRecord,
 )
 from market_predictor.core.calendar import MARKET_TIMEZONE
-from market_predictor.evidence.hashing import file_sha256
-from market_predictor.features.panel import SealedPeriodError
-from market_predictor.modeling.portfolio.settlement_ledger import (
-    DocumentarySettlement,
-    build_alpaca_cash_merger_settlements,
-    load_verified_settlement_ledger,
-)
+from market_predictor.features.panel import SEALED_PERIOD_START, SealedPeriodError
 from market_predictor.universe.operating_stocks import (
     FALLBACK_SHARE_TAGS,
     PRIMARY_SHARE_TAGS,
@@ -161,12 +155,12 @@ def _build_pit_ticker_lookup(
 
 def _load_sec_filings_and_8k_maps(
     all_8k_events: pd.DataFrame,
-    non8k_path: Path,
+    non8k_paths: Sequence[Path],
     *,
     development_end: date,
 ) -> tuple[dict[str, list[SecFilingRecord]], dict[str, list[tuple[datetime, str]]]]:
     cutoff_utc = (pd.Timestamp(development_end, tz=MARKET_TIMEZONE) + pd.Timedelta(days=1)).tz_convert("UTC")
-    sealed_start_utc = pd.Timestamp(date(2024, 5, 29), tz=MARKET_TIMEZONE).tz_convert("UTC")
+    sealed_start_utc = pd.Timestamp(SEALED_PERIOD_START, tz=MARKET_TIMEZONE).tz_convert("UTC")
 
     filings_by_sid: dict[str, list[SecFilingRecord]] = {}
     ev_8k_by_sid: dict[str, list[tuple[datetime, str]]] = {}
@@ -194,13 +188,15 @@ def _load_sec_filings_and_8k_maps(
                 )
             )
 
-    if non8k_path.is_file():
+    for non8k_path in non8k_paths:
+        if not non8k_path.is_file():
+            continue
         n_tbl = cast(Any, pq).read_table(non8k_path, use_threads=False)
         ndf = n_tbl.to_pandas()
         del n_tbl
         if not ndf.empty:
             ndf["available_at_utc"] = pd.to_datetime(ndf["available_at_utc"], utc=True)
-            if bool((ndf["available_at_utc"] >= sealed_start_utc).any()):
+            if development_end < SEALED_PERIOD_START and bool((ndf["available_at_utc"] >= sealed_start_utc).any()):
                 raise SealedPeriodError(f"{non8k_path} contains timestamps >= 2024-05-29")
             ndf = ndf.loc[ndf["available_at_utc"] < cutoff_utc]
             for raw_n_row in ndf.itertuples(index=False):
@@ -222,80 +218,6 @@ def _load_sec_filings_and_8k_maps(
     return filings_by_sid, ev_8k_by_sid
 
 
-def _load_documentary_settlements(
-    *,
-    settlement_ledger_path: Path | None,
-    corporate_actions_json_path: Path | None,
-    ticker_to_sid: dict[str, str],
-) -> tuple[DocumentarySettlement, ...]:
-    records: list[DocumentarySettlement] = []
-    if settlement_ledger_path is not None and settlement_ledger_path.is_file():
-        records.extend(load_verified_settlement_ledger(settlement_ledger_path))
-    if corporate_actions_json_path is not None and corporate_actions_json_path.is_file():
-        raw = json.loads(corporate_actions_json_path.read_text(encoding="utf-8"))
-        blocks = raw if isinstance(raw, list) else [raw]
-        records.extend(
-            build_alpaca_cash_merger_settlements(
-                blocks,
-                ticker_to_security_id=ticker_to_sid,
-                source_reference=corporate_actions_json_path.as_posix(),
-                source_sha256=file_sha256(corporate_actions_json_path),
-            )
-        )
-    deduped: dict[tuple[str, str], DocumentarySettlement] = {}
-    for rec in records:
-        deduped.setdefault((rec.security_id, rec.effective_date), rec)
-    return tuple(deduped.values())
-
-
-def _load_vix_backwardation_dates(
-    path: Path,
-    *,
-    development_end: date,
-) -> tuple[frozenset[str], dict[str, Any]]:
-    """Load strictly causal ``VIX > VIX3M`` backwardation dates (``<= development_end``) from CBOE parquet."""
-    if not path.is_file():
-        return frozenset(), {
-            "available": False,
-            "path": path.as_posix(),
-            "sha256": None,
-            "total_rows_le_development_end": 0,
-            "backwardation_dates_count": 0,
-            "first_date": None,
-            "last_date": None,
-        }
-
-    dev_end_iso = development_end.isoformat()
-    df = cast(Any, pq).read_table(path, use_threads=False).to_pandas()
-    if df.empty or "session_date" not in df.columns or "vix" not in df.columns or "vix3m" not in df.columns:
-        return frozenset(), {
-            "available": False,
-            "path": path.as_posix(),
-            "sha256": file_sha256(path),
-            "total_rows_le_development_end": 0,
-            "backwardation_dates_count": 0,
-            "first_date": None,
-            "last_date": None,
-        }
-
-    df = df.copy()
-    df["session_date"] = df["session_date"].astype(str).str.slice(0, 10)
-    df = df.loc[df["session_date"] <= dev_end_iso]
-    vix = pd.to_numeric(df["vix"], errors="coerce")
-    vix3m = pd.to_numeric(df["vix3m"], errors="coerce")
-    mask = vix.notna() & vix3m.notna() & (vix > vix3m)
-    dates = frozenset(str(d) for d in df.loc[mask, "session_date"].tolist())
-    return dates, {
-        "available": True,
-        "path": path.as_posix(),
-        "sha256": file_sha256(path),
-        "total_rows_le_development_end": int(len(df)),
-        "backwardation_dates_count": len(dates),
-        "first_date": min(dates) if dates else None,
-        "last_date": max(dates) if dates else None,
-    }
-
-
 def _make_company_facts_loader(
     company_facts_paths: Mapping[str, Path],
 ) -> Callable[[str], Mapping[str, Any] | None]:
@@ -313,11 +235,6 @@ def _make_company_facts_loader(
 
 
 __all__ = [
-    "_build_pit_ticker_lookup",
-    "_load_documentary_settlements",
-    "_load_sec_filings_and_8k_maps",
-    "_load_submissions_meta_map",
-    "_load_vix_backwardation_dates",
-    "_make_company_facts_loader",
-    "_slim_company_facts_for_date_queries",
+    "_build_pit_ticker_lookup", "_load_sec_filings_and_8k_maps", "_load_submissions_meta_map",
+    "_make_company_facts_loader", "_slim_company_facts_for_date_queries",
 ]

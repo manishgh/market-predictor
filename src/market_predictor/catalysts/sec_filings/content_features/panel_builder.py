@@ -13,13 +13,8 @@ import numpy as np
 
 from market_predictor.catalysts.sec_filings.content_features.filing_signals import (
     FUNDAMENTAL_SURPRISE_FEATURE_NAMES,
-    SEC_CONTENT_FEATURE_NAMES,
-    SecFilingRecord,
-    compute_dilution_and_distress_features,
-    compute_insider_cluster_features,
 )
 from market_predictor.catalysts.sec_filings.content_features.form4_parser import (
-    Form4OpenMarketBuy,
     parse_iso_date,
 )
 
@@ -337,58 +332,8 @@ def compute_causal_fundamental_surprise(
     }
 
 
-def assemble_sec_content_features(
-    *,
-    decision_cutoff_utc: datetime,
-    as_of_date: date,
-    form4_buys: Sequence[Form4OpenMarketBuy] | None = None,
-    median_dollar_vol_20d: float | None = None,
-    form4_queried: bool = False,
-    insider_window_start_utc: datetime | None = None,
-    session_dates: Sequence[date] | None = None,
-    sec_filings: Sequence[SecFilingRecord | Mapping[str, Any]] | None = None,
-    sec_queried: bool = False,
-    company_facts_payload: Mapping[str, Any] | None = None,
-    max_staleness_days: int | None = None,
-) -> dict[str, float | None]:
-    """Assemble all 10 ordered SEC content features matching ``SEC_CONTENT_FEATURE_NAMES``."""
-    insider = compute_insider_cluster_features(
-        form4_buys,
-        decision_cutoff_utc=decision_cutoff_utc,
-        median_dollar_vol_20d=median_dollar_vol_20d,
-        window_start_utc=insider_window_start_utc,
-        session_dates=session_dates,
-        form4_queried=form4_queried,
-    )
-    distress = compute_dilution_and_distress_features(
-        sec_filings,
-        decision_cutoff_utc=decision_cutoff_utc,
-        sec_queried=sec_queried,
-    )
-    fundamental = compute_causal_fundamental_surprise(
-        company_facts_payload,
-        as_of_date=as_of_date,
-        max_staleness_days=max_staleness_days,
-    )
-    combined: dict[str, float | None] = {**insider, **distress, **fundamental}
-    return {name: combined[name] for name in SEC_CONTENT_FEATURE_NAMES}
-
-
 __all__ = [
-    "COST_OF_REVENUE_TAGS",
-    "EPS_TAGS",
-    "GROSS_PROFIT_TAGS",
-    "PREV_QUARTER_MAX_DAYS",
-    "PREV_QUARTER_MIN_DAYS",
-    "QuarterlyFact",
-    "REVENUE_TAGS",
-    "SINGLE_QUARTER_MAX_DAYS",
-    "SINGLE_QUARTER_MIN_DAYS",
-    "SUE_MAX_HISTORY_SPAN_DAYS",
-    "SUE_MAX_QUARTERS",
-    "SUE_MIN_QUARTERS",
-    "YOY_MAX_DAYS",
-    "YOY_MIN_DAYS",
-    "assemble_sec_content_features",
-    "compute_causal_fundamental_surprise",
+    "COST_OF_REVENUE_TAGS", "EPS_TAGS", "GROSS_PROFIT_TAGS", "PREV_QUARTER_MAX_DAYS", "PREV_QUARTER_MIN_DAYS",
+    "QuarterlyFact", "REVENUE_TAGS", "SINGLE_QUARTER_MAX_DAYS", "SINGLE_QUARTER_MIN_DAYS", "SUE_MAX_HISTORY_SPAN_DAYS",
+    "SUE_MAX_QUARTERS", "SUE_MIN_QUARTERS", "YOY_MAX_DAYS", "YOY_MIN_DAYS", "compute_causal_fundamental_surprise",
 ]

@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
 
-import pandas as pd
 import pytest
 
 from market_predictor.catalysts.issuer_events.earnings_surprise_parser import (
     extract_structured_earnings_surprise,
 )
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
-from market_predictor.cohorts.shadow.contracts import LIVE_SCORES_FILENAME
-from market_predictor.cohorts.shadow.live_data_loader import LiveMacroState
-from market_predictor.cohorts.shadow.live_scorer import run_live_three_cohort_shadow
-from tests.test_cohorts_live_shadow_scorer import _create_synthetic_bundle, _make_fixture_universe
 
 
 def test_structured_earnings_surprise_big_double_beat_and_future_poison() -> None:
@@ -70,40 +64,6 @@ def test_structured_earnings_surprise_vetoes_revenue_miss() -> None:
     assert res.revenue_miss is True
     assert res.double_beat is False
     assert res.big_double_beat is False
-
-
-def test_catalyst_earnings_live_prioritizes_big_double_beat_with_pullback_zone(tmp_path: Path) -> None:
-    bundle_dir, shadow_dir = tmp_path / "bundle", tmp_path / "shadow"
-    _create_synthetic_bundle(bundle_dir)
-    screener, bars, si_df, news = _make_fixture_universe()
-    # Replace EBET headline with a structured Big Double Beat
-    upgraded_news = [
-        n for n in news if n.ticker != "EBET"
-    ] + [
-        NewsArticleRecord(
-            event_id="ev_ebet_big",
-            ticker="EBET",
-            headline="EBET Q3 Adj. EPS $2.40 Beats $2.00 Estimate, Sales $1.20B Beat $1.10B Estimate; Raises Guidance",
-            summary="Strong quarter.",
-            available_at_utc=datetime(2026, 12, 9, 13, 0, tzinfo=UTC),
-            source="benzinga",
-            relation_channel="direct_issuer",
-        )
-    ]
-    run_live_three_cohort_shadow(
-        root=tmp_path, bundle_dir=bundle_dir, output_dir=shadow_dir, decision_date="2026-12-09",
-        recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
-        finviz_df=screener, bars_df=bars, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
-        short_interest_df=si_df,
-        macro_override=LiveMacroState(datetime(2026, 12, 9, tzinfo=UTC).date(), False, False, True, None, {}),
-        news_articles=upgraded_news,
-    )
-    ls_df = pd.read_parquet(shadow_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
-    ce = ls_df.loc[ls_df["cohort"] == "catalyst_earnings"].set_index("ticker")
-    assert ce.loc["EBET", "combined_signal_action"] == "BUY_PULLBACK_EARNINGS_CONFIRMATION"
-    assert "Big Double Beat" in str(ce.loc["EBET", "explanation"])
-    assert "Pullback zone (D1 mid):" in str(ce.loc["EBET", "explanation"])
-    assert bool(ce.loc["EBET", "actionable"]) is False
 
 
 def test_alpaca_trailing_news_fetcher_causal_cutoff_and_dedup() -> None:
@@ -204,61 +164,6 @@ def test_alpaca_trailing_news_fetcher_missing_credentials(monkeypatch: pytest.Mo
     assert res.articles_returned == 0
 
 
-def test_live_shadow_scorer_invokes_news_fetcher_callback(tmp_path: Path) -> None:
-    import json
-    from datetime import date
-
-    from market_predictor.collection.free_feeds.alpaca_news_fetcher import (
-        AlpacaNewsFetchResult,
-        AlpacaNewsItem,
-    )
-
-    bundle_dir, shadow_dir = tmp_path / "bundle", tmp_path / "shadow"
-    _create_synthetic_bundle(bundle_dir)
-    screener, bars, si_df, _ = _make_fixture_universe()
-    fetched_calls: list[tuple[list[str], date]] = []
-
-    from collections.abc import Sequence
-
-    def _fake_news_fetcher(symbols: Sequence[str], d: date) -> AlpacaNewsFetchResult:
-        fetched_calls.append((list(symbols), d))
-        rec = AlpacaNewsItem(
-            event_id="ev_live_cb",
-            ticker="EBET",
-            headline="EBET Q3 EPS $2.50 Beats $2.00 Estimate, Sales $1.30B Beat $1.15B Estimate",
-            summary="Beat",
-            available_at_utc=datetime(2026, 12, 9, 14, 0, tzinfo=UTC),
-            source="benzinga",
-            relation_channel="direct_issuer",
-        )
-        return AlpacaNewsFetchResult(
-            articles=(rec,),
-            news_source="alpaca_news",
-            batches_attempted=1,
-            batches_failed=0,
-            symbols_requested=len(symbols),
-            articles_returned=1,
-        )
-
-    result = run_live_three_cohort_shadow(
-        root=tmp_path, bundle_dir=bundle_dir, output_dir=shadow_dir, decision_date="2026-12-09",
-        recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
-        finviz_df=screener, bars_df=bars, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
-        short_interest_df=si_df,
-        macro_override=LiveMacroState(date(2026, 12, 9), False, False, True, None, {}),
-        fetch_live_news=True,
-        news_fetcher=_fake_news_fetcher,
-    )
-    assert len(fetched_calls) == 1
-    assert result["macro_regime_summary"]["news_source"] == "alpaca_news"
-    assert result["macro_regime_summary"]["news_audit"]["articles_returned"] == 1
-    manifest = json.loads((shadow_dir / "2026-12-09" / "_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["macro_regime_summary"]["news_source"] == "alpaca_news"
-    ls_df = pd.read_parquet(shadow_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
-    ce = ls_df.loc[ls_df["cohort"] == "catalyst_earnings"].set_index("ticker")
-    assert ce.loc["EBET", "combined_signal_action"] == "BUY_PULLBACK_EARNINGS_CONFIRMATION"
-
-
 def test_structured_earnings_parser_rejects_cross_article_stitch_and_honors_correction() -> None:
     cutoff = datetime(2026, 12, 9, 21, 0, tzinfo=UTC)
     split_articles = [
@@ -330,26 +235,6 @@ def test_structured_earnings_parser_rejects_cross_article_stitch_and_honors_corr
     assert partial_corr.double_beat is False
     assert partial_corr.big_double_beat is False
     assert partial_corr.eps_surprise_pct == pytest.approx(2.5)
-
-
-def test_catalyst_earnings_live_fails_closed_when_bars_missing(tmp_path: Path) -> None:
-    bundle_dir, shadow_dir = tmp_path / "bundle", tmp_path / "shadow"
-    _create_synthetic_bundle(bundle_dir)
-    screener, bars, si_df, news = _make_fixture_universe()
-    bars_no_ebet = bars.loc[bars["symbol"] != "EBET"].copy()
-
-    run_live_three_cohort_shadow(
-        root=tmp_path, bundle_dir=bundle_dir, output_dir=shadow_dir, decision_date="2026-12-09",
-        recorded_at_utc=datetime(2026, 12, 9, 22, 0, tzinfo=UTC),
-        finviz_df=screener, bars_df=bars_no_ebet, sp500_tickers=[f"SP{i:02d}" for i in range(1, 11)],
-        short_interest_df=si_df,
-        macro_override=LiveMacroState(datetime(2026, 12, 9, tzinfo=UTC).date(), False, False, True, None, {}),
-        news_articles=news,
-    )
-    ls_df = pd.read_parquet(shadow_dir / "2026-12-09" / LIVE_SCORES_FILENAME)
-    ce = ls_df.loc[ls_df["cohort"] == "catalyst_earnings"].set_index("ticker")
-    assert ce.loc["EBET", "combined_signal_action"] == "HOLD"
-    assert float(ce.loc["EBET", "target_weight"]) == 0.0
 
 
 def test_fetch_alpaca_trailing_news_bisects_overflow_batch_and_fails_single_overflow() -> None:

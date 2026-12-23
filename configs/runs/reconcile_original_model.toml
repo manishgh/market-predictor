@@ -1,0 +1,26 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "judge_strategies"
+purpose = "reconciliation"
+description = "Repeats the 14 December 2026 mid-cap model with past data only and changes one thing at a time. Nothing is chosen from it."
+# The first collection lacked index companies outside their membership. Set to true to measure what that changed.
+with_index_companies = false
+
+development_end = 2024-05-28
+report_dir = "data/reports/strategy_judging"
+
+account_usd = 50000.0
+names = 15
+strategies = [
+  "original_model", "midcap_rows_only", "original_rows_every_5", "midcap_rows_every_5", "current_model",
+  "original_first_short_interest", "current_first_short_interest",
+  "original_first_account_rules", "original_first_account_rules_and_cost", "original_stop_from_first_price",
+  "original_model_noon", "current_model_noon", "price_only",
+]
+minimum_order_usd = 3000.0
+
+fee_per_order_usd = 1.0
+impact_coefficient = 1.0
+stress_rate_per_side = 0.0025
+
+max_days_to_cover = 10.0
+use_heavy_job_lease = true

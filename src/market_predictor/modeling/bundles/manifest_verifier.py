@@ -10,9 +10,9 @@ import pyarrow.parquet as pq
 
 from market_predictor.evidence.hashing import file_sha256
 from market_predictor.modeling.bundles.contracts import (
+    COHORT_NAMES,
     OOS_PREDICTIONS_REQUIRED_COLUMNS,
     THREE_COHORT_BUNDLE_SCHEMA,
-    THREE_COHORT_NAMES,
     compute_feature_contract_sha256,
 )
 
@@ -57,7 +57,7 @@ def verify_three_cohort_bundle(bundle_dir: Path) -> dict[str, Any]:
         raise ValueError("manifest.json missing cohorts mapping")
 
     verified_cohorts: dict[str, Any] = {}
-    for cohort_name in THREE_COHORT_NAMES:
+    for cohort_name in COHORT_NAMES:
         entry = cohorts_obj.get(cohort_name)
         if not isinstance(entry, dict):
             raise ValueError(f"manifest.json missing cohort entry {cohort_name!r}")

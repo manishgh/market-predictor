@@ -1,7 +1,7 @@
 [project]
 name = "market-predictor"
 version = "0.1.0"
-description = "Ticker-level market prediction pipeline using news, filings, sentiment, and price movement."
+description = "Nightly mid-cap research score, honest strategy judging, and a read-only research API."
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=43,<50",
@@ -16,39 +16,11 @@ dependencies = [
     "PyJWT[crypto]>=2.13,<3",
     "python-dotenv>=1.0.1,<2",
     "requests>=2.32.3,<3",
-    "rich>=13.7.1,<16",
     "scikit-learn>=1.5.1,<2",
-    "threadpoolctl>=3.2,<4",
-    "typer>=0.12.3,<1",
     "uvicorn>=0.30,<1",
 ]
 
 [project.optional-dependencies]
-collection = [
-    "azure-identity>=1.17,<2",
-    "azure-storage-blob>=12.20,<13",
-    "beautifulsoup4>=4.12.3,<5",
-    "pypdf>=6.14.2,<7",
-    "yfinance>=0.2.40,<2",
-]
-training = [
-    "torch>=2.3.1,<3",
-    "transformers>=4.43.3,<6",
-    "xgboost>=3,<4",
-]
-ranking = [
-    "xgboost>=3,<4",
-]
-research = [
-    "azure-identity>=1.17,<2",
-    "azure-storage-blob>=12.20,<13",
-    "beautifulsoup4>=4.12.3,<5",
-    "pypdf>=6.14.2,<7",
-    "torch>=2.3.1,<3",
-    "transformers>=4.43.3,<6",
-    "xgboost>=3,<4",
-    "yfinance>=0.2.40,<2",
-]
 dev = [
     "editables>=0.6,<1",
     "hatchling==1.31.0",
@@ -60,11 +32,6 @@ dev = [
     "ruff>=0.11,<1",
     "uv==0.11.32",
 ]
-
-[project.scripts]
-market-predictor-prod = "market_predictor.production_cli:app"
-market-predictor-collect = "market_predictor.collection_cli:app"
-market-predictor-research = "market_predictor.research_cli:app"
 
 [build-system]
 requires = ["hatchling==1.31.0"]
@@ -80,7 +47,7 @@ extend-exclude = [".test-tmp", ".pytest-*"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
-ignore = ["B008"] # Typer declares CLI metadata through Option/Argument defaults.
+ignore = ["B008"] # FastAPI reads Query/Depends declared as parameter defaults.
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -96,5 +63,5 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["exchange_calendars", "exchange_calendars.*", "joblib.*", "pandas.*", "pyarrow.*", "sklearn.*", "threadpoolctl", "xgboost", "xgboost.*", "yfinance", "yfinance.*"]
+module = ["exchange_calendars", "exchange_calendars.*", "joblib.*", "pandas.*", "pyarrow.*", "sklearn.*"]
 ignore_missing_imports = true

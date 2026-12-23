@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import math
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from pathlib import Path
@@ -14,6 +16,12 @@ from market_predictor.catalysts.sec_filings.content_features import (
     SecFilingRecord,
     compute_causal_fundamental_surprise,
 )
+from market_predictor.cohorts.training.compressed_issuer_facts import (
+    compress_facts,
+    compress_slim_facts,
+    decompress_facts,
+    decompress_slim_facts,
+)
 from market_predictor.cohorts.training.contracts import BoolArray, FloatArray, IntArray, _session_iso_strings
 from market_predictor.cohorts.training.matrix_features import (
     _compute_trailing_median_dv_20d_matrix,
@@ -24,6 +32,7 @@ from market_predictor.features.fundamentals import (
     IssuerFacts,
     build_quality_and_market_cap,
     keep_filed_by,
+    project_needed_rows,
 )
 from market_predictor.features.macro_regime import (
     IssuerBalanceSheetTimeline,
@@ -166,6 +175,47 @@ def _prepare_verified_panel_and_liquidity(
     )
 
 
+def _change_days(
+    slim_classify: Mapping[str, Any] | None,
+    slim_numeric: Mapping[str, Any] | None,
+    dated_forms: Sequence[tuple[str, date]],
+) -> list[date]:
+    """Sorted days on which any filed fact, reported period or form can start to count."""
+    days = {day for _, day in dated_forms}
+    for document in (slim_classify, slim_numeric):
+        for concepts in ((document or {}).get("facts") or {}).values():
+            for concept in concepts.values():
+                for rows in (concept.get("units") or {}).values():
+                    for row in rows:
+                        for key in ("filed", "end"):
+                            text = row.get(key)
+                            if isinstance(text, str) and len(text) >= 10:
+                                days.add(date.fromisoformat(text[:10]))
+    return sorted(days)
+
+
+def _issuer_values(
+    as_of: date,
+    slim_classify: Mapping[str, Any] | None,
+    slim_numeric: Mapping[str, Any] | None,
+    dated_forms: Sequence[tuple[str, date]],
+    name: str | None,
+    sic: str | int | None,
+) -> tuple[bool, str | None, float, float, float, float]:
+    is_common, reason = classify_us_operating_common_stock(
+        entity_name=name, sic=sic, dated_sec_forms=dated_forms, company_facts_payload=slim_classify, as_of_date=as_of,
+    )
+    if slim_numeric is None:
+        return is_common, reason, math.nan, math.nan, math.nan, math.nan
+    surprise = compute_causal_fundamental_surprise(slim_numeric, as_of_date=as_of)
+    values = (
+        latest_causal_common_shares(slim_numeric, as_of_date=as_of),
+        surprise["sue_eps_surprise"], surprise["revenue_acceleration_yoy"], surprise["gross_margin_delta_yoy"],
+    )
+    shares, sue, acceleration, margin = (math.nan if value is None else float(value) for value in values)
+    return is_common, reason, shares, sue, acceleration, margin
+
+
 def _extract_issuer_company_facts_features(
     panel: ResearchPanel,
     verified_panel: ResearchPanel,
@@ -191,8 +241,9 @@ def _extract_issuer_company_facts_features(
     class_reason_samp: list[list[str | None]] = [[None] * n_sec for _ in range(n_samp)]
 
     last_filed_iso = panel.development_end.isoformat()
-    slim_facts_by_cik: dict[str, tuple[dict[str, Any] | None, dict[str, Any] | None]] = (
-        precomputed_panel_cache.setdefault("slim_facts_by_cik", {})
+    # Only compressed projections outlive an issuer's iteration (see ``compressed_issuer_facts``).
+    compressed_slim_by_cik: dict[str, bytes] = (
+        precomputed_panel_cache.setdefault("compressed_slim_facts_by_cik", {})
         if precomputed_panel_cache is not None
         else {}
     )
@@ -202,10 +253,14 @@ def _extract_issuer_company_facts_features(
         else {}
     )
     need_quality_slow = precomputed_panel_cache is None or "quality_slow_mat" not in precomputed_panel_cache
-    issuer_facts_cache: dict[str, IssuerFacts | None] = {}
+    compressed_quality_rows_by_cik: dict[str, bytes] = {}
 
     def _load_issuer_facts_for_quality(cik_key: str) -> IssuerFacts | None:
-        return issuer_facts_cache.get(cik_key)
+        blob = compressed_quality_rows_by_cik.get(cik_key)
+        if blob is None:
+            return None
+        kept_facts, _ = keep_filed_by(decompress_facts(blob), last_filed_iso)
+        return kept_facts
 
     sec_issuer_map: dict[str, str] = {}
     processed_ciks = 0
@@ -217,15 +272,14 @@ def _extract_issuer_company_facts_features(
         slim_classify: dict[str, Any] | None = None
         slim_numeric: dict[str, Any] | None = None
         if cik is not None and active_samp_indices:
-            if not need_quality_slow and cik in slim_facts_by_cik:
-                slim_classify, slim_numeric = slim_facts_by_cik[cik]
+            if not need_quality_slow and cik in compressed_slim_by_cik:
+                slim_classify, slim_numeric = decompress_slim_facts(compressed_slim_by_cik[cik])
             else:
                 payload = company_facts_loader(cik)
                 if payload is not None:
                     if need_quality_slow:
                         sec_issuer_map[sid] = cik
-                        kept_facts, _ = keep_filed_by(payload, last_filed_iso)
-                        issuer_facts_cache[cik] = kept_facts
+                        compressed_quality_rows_by_cik[cik] = compress_facts(project_needed_rows(payload))
                     if col_i not in rate_timelines_by_col:
                         rate_timelines_by_col[col_i] = extract_issuer_rate_balance_sheet_timeline(
                             payload, max_filed_iso=last_filed_iso
@@ -233,36 +287,27 @@ def _extract_issuer_company_facts_features(
                 slim_classify, slim_numeric = _slim_company_facts_for_date_queries(payload)
                 del payload
                 if precomputed_panel_cache is not None:
-                    slim_facts_by_cik[cik] = (slim_classify, slim_numeric)
+                    compressed_slim_by_cik[cik] = compress_slim_facts(slim_classify, slim_numeric)
 
         filings_list = sec_filings_by_sid.get(sid, ())
         dated_forms_for_sid: list[tuple[str, date]] = [
             (rec.sec_form, rec.available_at_utc.date()) for rec in filings_list
         ]
 
+        # Every value below changes only on a day when something was filed, so one answer serves each quiet stretch.
+        change_days = _change_days(slim_classify, slim_numeric, dated_forms_for_sid)
+        known: dict[int, tuple[bool, str | None, float, float, float, float]] = {}
         for s_i in active_samp_indices:
             as_of = session_dates[int(sample_rows[s_i])]
-            is_common, c_reason = classify_us_operating_common_stock(
-                entity_name=name_per_col[col_i],
-                sic=sic_per_col[col_i],
-                dated_sec_forms=dated_forms_for_sid,
-                company_facts_payload=slim_classify,
-                as_of_date=as_of,
-            )
-            is_us_common_samp[s_i, col_i] = is_common
-            class_reason_samp[s_i][col_i] = c_reason
-
-            if slim_numeric is not None:
-                sh = latest_causal_common_shares(slim_numeric, as_of_date=as_of)
-                if sh is not None:
-                    causal_shares_samp[s_i, col_i] = sh
-                fund_s = compute_causal_fundamental_surprise(slim_numeric, as_of_date=as_of)
-                if fund_s["sue_eps_surprise"] is not None:
-                    sue_samp[s_i, col_i] = float(fund_s["sue_eps_surprise"])
-                if fund_s["revenue_acceleration_yoy"] is not None:
-                    rev_acc_samp[s_i, col_i] = float(fund_s["revenue_acceleration_yoy"])
-                if fund_s["gross_margin_delta_yoy"] is not None:
-                    gm_delta_samp[s_i, col_i] = float(fund_s["gross_margin_delta_yoy"])
+            stretch = bisect_right(change_days, as_of)
+            if stretch not in known:
+                known[stretch] = _issuer_values(
+                    as_of, slim_classify, slim_numeric, dated_forms_for_sid, name_per_col[col_i], sic_per_col[col_i]
+                )
+            (
+                is_us_common_samp[s_i, col_i], class_reason_samp[s_i][col_i], causal_shares_samp[s_i, col_i],
+                sue_samp[s_i, col_i], rev_acc_samp[s_i, col_i], gm_delta_samp[s_i, col_i],
+            ) = known[stretch]
 
         processed_ciks += 1
         if processed_ciks % 200 == 0:
@@ -279,12 +324,16 @@ def _extract_issuer_company_facts_features(
                 _load_issuer_facts_for_quality,
             )
             quality_slow_mat = q_res.quality_slow.astype(np.float64)
+            if precomputed_panel_cache is not None:
+                precomputed_panel_cache["quality_members_samp"] = {
+                    name: values[sample_rows].astype(np.float32) for name, values in q_res.members.items()
+                }
             del q_res
         else:
             quality_slow_mat = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
         if precomputed_panel_cache is not None:
             precomputed_panel_cache["quality_slow_mat"] = quality_slow_mat
-    issuer_facts_cache.clear()
+    compressed_quality_rows_by_cik.clear()
     gc.collect()
 
     rate_samp: FloatArray | None = None
@@ -318,7 +367,4 @@ def _extract_issuer_company_facts_features(
     )
 
 
-__all__ = [
-    "_extract_issuer_company_facts_features",
-    "_prepare_verified_panel_and_liquidity",
-]
+__all__ = ["_extract_issuer_company_facts_features", "_prepare_verified_panel_and_liquidity"]

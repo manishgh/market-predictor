@@ -1,8 +1,0 @@
-"""Persisted Alpaca issuer-news evidence schema identities."""
-from __future__ import annotations
-
-from typing import Final
-
-NEWS_HISTORY_REQUEST_SCHEMA: Final = "swing.alpaca_news_history_request"
-NEWS_HISTORY_MANIFEST_SCHEMA: Final = "swing.alpaca_news_history_manifest"
-NEWS_PAGE_SCHEMA: Final = "swing.alpaca_news_page"

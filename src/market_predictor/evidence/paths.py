@@ -157,18 +157,6 @@ class EvidencePaths:
         except OSError as exc:
             raise DataReadinessError(f"evidence authority is unavailable: {root}") from exc
 
-    def child_identity(self, parent: str | Path, raw: str | Path) -> Path:
-        """Return a logical identity strictly below the declared parent authority."""
-        authority = self.identity(parent)
-        path = self.identity(authority / _path(raw))
-        if path == authority or not path.is_relative_to(authority):
-            raise DataReadinessError(f"evidence child escapes its authority: {raw}")
-        return path
-
-    def read_child(self, parent: str | Path, raw: str | Path) -> Path:
-        """Read a child under an explicit authority without following links."""
-        return self.read(self.child_identity(parent, raw))
-
     def write(self, raw: str | Path) -> Path:
         """Resolve a prospective destination under the selected authority."""
         root, relative = self._authority(raw)

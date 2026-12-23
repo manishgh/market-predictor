@@ -342,21 +342,9 @@ def classify_us_operating_common_stock(
 
 
 __all__ = [
-    "DOMESTIC_OPERATING_FORMS",
-    "ETF_COMMODITY_TRUST_SICS",
-    "FOREIGN_PRIVATE_ISSUER_ANNUAL_FORMS",
-    "FOREIGN_PRIVATE_ISSUER_FORMS",
-    "INVESTMENT_COMPANY_FORMS",
-    "MLP_CANDIDATE_SICS",
-    "REASON_ETF_OR_COMMODITY_TRUST",
-    "REASON_FOREIGN_PRIVATE_ISSUER",
-    "REASON_INVESTMENT_COMPANY",
-    "REASON_MLP_OR_PARTNERSHIP",
-    "REASON_ROYALTY_TRUST",
-    "ROYALTY_TRUST_SICS",
-    "classify_us_operating_common_stock",
-    "normalize_entity_name",
-    "normalize_positive_float",
-    "normalize_sic",
-    "parse_iso_date",
+    "DOMESTIC_OPERATING_FORMS", "ETF_COMMODITY_TRUST_SICS", "FOREIGN_PRIVATE_ISSUER_ANNUAL_FORMS",
+    "FOREIGN_PRIVATE_ISSUER_FORMS", "INVESTMENT_COMPANY_FORMS", "MLP_CANDIDATE_SICS", "REASON_ETF_OR_COMMODITY_TRUST",
+    "REASON_FOREIGN_PRIVATE_ISSUER", "REASON_INVESTMENT_COMPANY", "REASON_MLP_OR_PARTNERSHIP", "REASON_ROYALTY_TRUST",
+    "ROYALTY_TRUST_SICS", "classify_us_operating_common_stock", "normalize_entity_name", "normalize_positive_float",
+    "normalize_sic", "parse_iso_date",
 ]

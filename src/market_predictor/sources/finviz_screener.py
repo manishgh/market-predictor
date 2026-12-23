@@ -346,13 +346,7 @@ class FinvizScreenerSource:
 
 
 __all__ = [
-    "EarningsSession",
-    "FINVIZ_ELITE_SCREENER_URL",
-    "FinvizScreenerFetchResult",
-    "FinvizScreenerRow",
-    "FinvizScreenerSource",
-    "parse_finviz_earnings_date",
-    "parse_finviz_screener_csv",
-    "redact_finviz_auth",
+    "EarningsSession", "FINVIZ_ELITE_SCREENER_URL", "FinvizScreenerFetchResult", "FinvizScreenerRow",
+    "FinvizScreenerSource", "parse_finviz_earnings_date", "parse_finviz_screener_csv", "redact_finviz_auth",
     "redact_url_query",
 ]

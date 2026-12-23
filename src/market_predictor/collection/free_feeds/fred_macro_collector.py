@@ -204,7 +204,4 @@ def collect_macro_etf_bars(
     )
 
 
-__all__ = [
-    "collect_fred_macro_series",
-    "collect_macro_etf_bars",
-]
+__all__ = ["collect_fred_macro_series", "collect_macro_etf_bars"]

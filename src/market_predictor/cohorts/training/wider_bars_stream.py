@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -197,7 +198,7 @@ def _stream_adjusted_bars_into_matrices(
     roster_df: pd.DataFrame,
     panel_dir: Path,
     sp500_bf_dir: Path,
-    adj_dir: Path,
+    adjusted_files: Sequence[Path],
     warm_stitch: dict[str, float],
     development_end: date,
     fields: tuple[str, ...] = PRICE_FIELDS,
@@ -281,7 +282,7 @@ def _stream_adjusted_bars_into_matrices(
 
     shard_paths = [
         sp500_bf_dir / "bars" / "missing_members_adjusted_20160104_20240528.parquet",
-        *sorted(adj_dir.glob("shard_*.parquet")),
+        *adjusted_files,
     ]
     for sp_path in shard_paths:
         if not sp_path.is_file():
@@ -331,24 +332,9 @@ def _stream_adjusted_bars_into_matrices(
 
 
 __all__ = [
-    "BACKFILL_DIRECTORY",
-    "EARLY_DECISION_START",
-    "EXTRA_FACTS_DIR",
-    "FILINGS_DIRECTORY",
-    "FILINGS_FILE",
-    "FILING_COLUMNS",
-    "MINIMUM_WARMUP_CLOSES",
-    "MIN_DOLLAR_VOLUME_60D",
-    "MIN_UNADJUSTED_PRICE",
-    "NEWS_DECISION_START",
-    "SEALED_DIRECTORY_PREFIX",
-    "SEC_IDENTITY_RELATIONS",
-    "TOP_LIQUID_COUNT",
-    "UNADJUSTED_DIRECTORY",
-    "WIDER_UNIVERSE_DIRECTORY",
-    "UniverseSubset",
-    "_load_sessions_and_benchmarks",
-    "_stream_adjusted_bars_into_matrices",
-    "_trailing_finite_count",
-    "compute_pit_liquidity_eligibility",
+    "BACKFILL_DIRECTORY", "EARLY_DECISION_START", "EXTRA_FACTS_DIR", "FILINGS_DIRECTORY", "FILINGS_FILE",
+    "FILING_COLUMNS", "MINIMUM_WARMUP_CLOSES", "MIN_DOLLAR_VOLUME_60D", "MIN_UNADJUSTED_PRICE", "NEWS_DECISION_START",
+    "SEALED_DIRECTORY_PREFIX", "SEC_IDENTITY_RELATIONS", "TOP_LIQUID_COUNT", "UNADJUSTED_DIRECTORY",
+    "WIDER_UNIVERSE_DIRECTORY", "UniverseSubset", "_load_sessions_and_benchmarks",
+    "_stream_adjusted_bars_into_matrices", "_trailing_finite_count", "compute_pit_liquidity_eligibility",
 ]

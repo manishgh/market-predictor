@@ -4,7 +4,6 @@ import json
 from datetime import UTC, datetime
 from hashlib import sha256
 
-import pandas as pd
 import pytest
 
 from market_predictor.config import Settings
@@ -105,32 +104,6 @@ def _source(client: _FakeSecClient) -> SecSource:
         Settings(SEC_USER_AGENT="Market Predictor Tests sec-tests@marketpredictor.local"),
         client=client,  # type: ignore[arg-type]
     )
-
-
-def test_acceptance_datetime_is_interpreted_as_eastern_clock_time() -> None:
-    source = _source(_FakeSecClient())
-    events = source.fetch_filings(
-        "MSFT",
-        datetime(2026, 7, 21, 0, 0, tzinfo=UTC),
-        end=datetime(2026, 7, 22, 0, 0, tzinfo=UTC),
-    )
-    assert len(events) == 1
-    assert pd.Timestamp(events[0].timestamp) == pd.Timestamp("2026-07-21T20:05:00Z")
-
-
-def test_historical_files_are_followed_once_only_when_overlapping() -> None:
-    client = _FakeSecClient()
-    history = _source(client).fetch_filing_history(
-        "MSFT",
-        datetime(2020, 1, 1, tzinfo=UTC),
-        datetime(2020, 12, 31, 23, 59, tzinfo=UTC),
-    )
-    assert [filing.form for filing in history.filings] == ["10-Q"]
-    assert pd.Timestamp(history.filings[0].accepted_at_utc) == pd.Timestamp("2020-07-21T20:05:00Z")
-    assert len(history.raw_responses) == 2
-    assert history.source_row_count == 2
-    assert sum(url.endswith("CIK0000789019-submissions-001.json") for url in client.urls) == 1
-    assert not any(url.endswith("CIK0000789019-submissions-002.json") for url in client.urls)
 
 
 def test_malformed_historical_count_is_unknown_and_preserves_raw_responses() -> None:

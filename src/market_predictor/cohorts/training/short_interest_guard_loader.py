@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import date
 from pathlib import Path
 from typing import Any, Final, cast
@@ -21,7 +21,6 @@ from market_predictor.features.short_interest import build_causal_finra_short_in
 FREE_FEEDS_FINRA_SHORT_DIR: Final[Path] = Path("data/raw/free_feeds/finra_short")
 CONSOLIDATED_SI_DIR: Final[Path] = Path("data/raw/free_feeds/finra_short/historical_consolidated_si")
 CONSOLIDATED_SI_GLOB: Final[str] = "midcap_consolidated_si_*.parquet"
-DEFAULT_CONSOLIDATED_SI_REL_PATH: Final[Path] = CONSOLIDATED_SI_DIR / "midcap_consolidated_si_2019_2026.parquet"
 COLLECTOR_SI_GLOB: Final[str] = "short_interest/*/equity_short_interest.parquet"
 FALLBACK_SI_GLOB: Final[str] = "short_interest_*.parquet"
 DEFAULT_MAX_FINRA_SI_STALENESS_DAYS: Final[int] = 60
@@ -151,6 +150,7 @@ def load_causal_midcap_dtc_guard_sets(
     max_days_to_cover: float = 10.0,
     max_staleness_days: int | None = DEFAULT_MAX_FINRA_SI_STALENESS_DAYS,
     short_interest_parquet: Path | None = None,
+    symbols: Collection[str] | None = None,
     data_root: Path | None = None,
 ) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]], dict[str, Any]]:
     """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA allowed (``<= threshold``) and veto sets.
@@ -158,6 +158,7 @@ def load_causal_midcap_dtc_guard_sets(
     Enforces identical freshness (``0 <= (decision_date - dissemination_date).days <= max_staleness_days``)
     and fail-closed missingness semantics between historical training and live shadow scoring:
     a symbol is in ``allowed_keys`` iff it has a fresh, finite causal ``0 <= days_to_cover <= max_days_to_cover``.
+    ``symbols`` limits the work, not the rule: symbols outside it are in neither set.
     """
     if isinstance(max_days_to_cover, bool) or not isinstance(max_days_to_cover, (int, float)):
         raise ValueError(f"max_days_to_cover must be a positive finite float, got {max_days_to_cover!r}")
@@ -197,7 +198,7 @@ def load_causal_midcap_dtc_guard_sets(
                     reason=UNAVAILABLE_REASON_CORRUPT,
                 ),
             )
-        loaded_frames.append(frame)
+        loaded_frames.append(frame if symbols is None else frame.loc[frame["symbol"].isin(list(symbols))])
         loaded_paths.append(path)
         input_hashes[_hash_key_for_path(path, used_hash_keys)] = file_sha256(path)
 
@@ -206,6 +207,7 @@ def load_causal_midcap_dtc_guard_sets(
     allowed_pairs: set[tuple[str, str]] = set()
     veto_pairs: set[tuple[str, str]] = set()
     covered_dates: set[str] = set()
+    iso_of: dict[date, str] = {}
     stale_dropped = 0
 
     if ordered_dates:
@@ -257,7 +259,7 @@ def load_causal_midcap_dtc_guard_sets(
                     ):
                         stale_dropped += 1
                         continue
-                    dec_iso = dec_day.isoformat()
+                    dec_iso = iso_of.setdefault(dec_day, dec_day.isoformat())  # one shared text per day
                     covered_dates.add(dec_iso)
                     if float(dtc_val) > threshold:
                         veto_pairs.add((dec_iso, sym))
@@ -293,38 +295,8 @@ def load_causal_midcap_dtc_guard_sets(
     }
 
 
-def load_causal_midcap_dtc_veto_keys(
-    root: Path,
-    *,
-    decision_dates: Sequence[date],
-    max_days_to_cover: float = 10.0,
-    max_staleness_days: int | None = None,
-    short_interest_parquet: Path | None = None,
-    data_root: Path | None = None,
-) -> tuple[frozenset[tuple[str, str]], dict[str, Any]]:
-    """Load strictly causal ``(decision_date_iso, UPPER_SYMBOL)`` FINRA high-DTC veto keys."""
-    _, veto_keys, audit = load_causal_midcap_dtc_guard_sets(
-        root,
-        decision_dates=decision_dates,
-        max_days_to_cover=max_days_to_cover,
-        max_staleness_days=max_staleness_days,
-        short_interest_parquet=short_interest_parquet,
-        data_root=data_root,
-    )
-    return veto_keys, audit
-
-
 __all__ = [
-    "COLLECTOR_SI_GLOB",
-    "CONSOLIDATED_SI_DIR",
-    "CONSOLIDATED_SI_GLOB",
-    "DEFAULT_CONSOLIDATED_SI_REL_PATH",
-    "DEFAULT_MAX_FINRA_SI_STALENESS_DAYS",
-    "FALLBACK_SI_GLOB",
-    "FREE_FEEDS_FINRA_SHORT_DIR",
-    "UNAVAILABLE_REASON_CORRUPT",
-    "UNAVAILABLE_REASON_MISSING",
-    "UNAVAILABLE_REASON_NO_COVERAGE",
-    "load_causal_midcap_dtc_guard_sets",
-    "load_causal_midcap_dtc_veto_keys",
+    "COLLECTOR_SI_GLOB", "CONSOLIDATED_SI_DIR", "CONSOLIDATED_SI_GLOB", "DEFAULT_MAX_FINRA_SI_STALENESS_DAYS",
+    "FALLBACK_SI_GLOB", "FREE_FEEDS_FINRA_SHORT_DIR", "UNAVAILABLE_REASON_CORRUPT", "UNAVAILABLE_REASON_MISSING",
+    "UNAVAILABLE_REASON_NO_COVERAGE", "load_causal_midcap_dtc_guard_sets",
 ]

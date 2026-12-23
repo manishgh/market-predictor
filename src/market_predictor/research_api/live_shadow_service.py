@@ -25,23 +25,21 @@ from market_predictor.cohorts.shadow.contracts import (
 )
 from market_predictor.cohorts.shadow.snapshot_reader import verify_shadow_snapshot
 from market_predictor.core.calendar import MARKET_TIMEZONE, resolve_xnys_session_clock
-from market_predictor.features.fundamentals import evaluate_fundamental_signal
-from market_predictor.features.signals import evaluate_technical_signal
 from market_predictor.research_api.errors import ResearchModelUnavailableError
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
-_HARD_OVERRIDE_ACTIONS: frozenset[str] = frozenset(
-    {
-        "SELL_MACRO_PANIC",
-        "PARK_SPY_STRESS",
-        "VETO_HIGH_DTC",
-        "AVOID_OVERNIGHT_BINARY",
-        "SELL_NEGATIVE_NEWS",
-        "VETO_NEGATIVE_CATALYST",
-        "BUY_PULLBACK_EARNINGS_CONFIRMATION",
-        "BUY_POST_EARNINGS_DRIFT",
-    }
-)
+# Kept in the response for API readers. Company fundamentals are not served until a model built on them passes.
+_NO_FUNDAMENTALS: dict[str, Any] = {
+    **dict.fromkeys((
+        "operating_profitability", "free_cash_flow_yield", "gross_profit_to_assets", "accruals", "net_share_issuance",
+        "earnings_surprise", "revenue_surprise", "fundamental_growth_rank", "fundamental_quality_rank", "hygiene_ok",
+    )),
+    "unavailable_metrics": [
+        "operating_profitability", "free_cash_flow_yield", "gross_profit_to_assets", "accruals", "net_share_issuance",
+        "earnings_surprise", "revenue_surprise",
+    ],
+    "summary": "SEC company-facts fundamentals unavailable; left null.",
+}
 
 
 def _clean_opt_float(raw: Any) -> float | None:
@@ -162,7 +160,7 @@ def _parse_json_list(raw: Any) -> list[str]:
     return [str(x) for x in parsed] if isinstance(parsed, list) else []
 
 
-def maybe_monitor_from_live_shadow(
+def monitor_from_live_shadow(
     *,
     shadow_dir: Path,
     cohort: str,
@@ -173,9 +171,7 @@ def maybe_monitor_from_live_shadow(
 ) -> dict[str, Any] | None:
     """Monitor positions & watchlist from a SHA-256 verified live shadow snapshot when available.
 
-    Returns ``None`` when no live-scored shadow snapshot matches (allowing seamless fallback to the
-    verified historical three-cohort bundle). Raises ``ResearchModelUnavailableError`` fail-closed
-    if a matching live shadow snapshot fails SHA-256, pre-entry clock, or schema verification.
+    Returns ``None`` when no live snapshot matches. A snapshot that fails verification raises instead.
     """
     target_dir = _resolve_live_shadow_dir(shadow_dir, session_date)
     if target_dir is None:
@@ -227,7 +223,7 @@ def maybe_monitor_from_live_shadow(
                 "upcoming_earnings_date": None,
                 "technical_signal": None,
                 "catalyst_news_signal": None,
-                "fundamental_signal": evaluate_fundamental_signal().to_dict(),
+                "fundamental_signal": dict(_NO_FUNDAMENTALS),
                 "combined_signal_action": "UNAVAILABLE",
                 "explanation": f"Ticker {tk} is not present in live cohort '{cohort}' snapshot on {resolved_iso}.",
                 "unavailable_features": [],
@@ -241,34 +237,7 @@ def maybe_monitor_from_live_shadow(
         unavail = _parse_json_list(rec.get("unavailable_features_json"))
         is_biotech = bool(_clean_opt_bool(rec.get("binary_biotech")) or False)
 
-        # Re-evaluate held vs watchlist technical rank band only for S&P 500 continuous momentum;
-        # midcap_liquid already records exact Stage-2 top_k / hold_rank_buffer hysteresis bands in live_scores.
-        sc = _clean_opt_float(rec.get("score"))
-        rank_pct = _clean_opt_float(rec.get("momentum_rank_pct"))
-        above_50 = _clean_opt_bool(tech_dict.get("above_sma50")) if tech_dict else None
-        above_200 = _clean_opt_bool(tech_dict.get("above_sma200")) if tech_dict else None
         action = raw_action
-        out_tech_dict: dict[str, Any] | None = tech_dict
-        if rank_pct is not None and cohort == "sp500":
-            re_tech = evaluate_technical_signal(
-                score=sc,
-                momentum_rank_pct=rank_pct,
-                above_sma50=above_50,
-                above_sma200=above_200,
-                currently_held=currently_held,
-            )
-            out_tech_dict = re_tech.to_dict()
-            if raw_action not in _HARD_OVERRIDE_ACTIONS:
-                if re_tech.action == "SELL":
-                    action = "SELL_TECHNICAL"
-                elif re_tech.action == "HOLD":
-                    action = "HOLD"
-                elif re_tech.action == "BUY":
-                    action = "BUY"
-                else:
-                    action = "UNAVAILABLE"
-                explanation = re_tech.reason
-
         if (
             not currently_held
             and exclude_binary_biotech
@@ -296,9 +265,9 @@ def maybe_monitor_from_live_shadow(
             "finra_dtc_veto": _clean_opt_bool(rec.get("finra_dtc_veto")),
             "overnight_earnings_binary": _clean_opt_bool(rec.get("overnight_earnings_binary")),
             "upcoming_earnings_date": _clean_opt_str(rec.get("upcoming_earnings_date")),
-            "technical_signal": out_tech_dict,
+            "technical_signal": tech_dict,
             "catalyst_news_signal": cat_dict,
-            "fundamental_signal": evaluate_fundamental_signal().to_dict(),
+            "fundamental_signal": dict(_NO_FUNDAMENTALS),
             "combined_signal_action": action,
             "explanation": explanation,
             "unavailable_features": unavail,
@@ -334,7 +303,4 @@ def maybe_monitor_from_live_shadow(
     }
 
 
-__all__ = [
-    "enrich_latest_shadow_candidate",
-    "maybe_monitor_from_live_shadow",
-]
+__all__ = ["enrich_latest_shadow_candidate", "monitor_from_live_shadow"]

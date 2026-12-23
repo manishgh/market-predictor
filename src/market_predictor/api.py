@@ -21,6 +21,8 @@ from market_predictor.core.prediction_contracts import (
     PredictionServiceError,
 )
 from market_predictor.research_api.routes import register_three_cohort_routes
+from market_predictor.research_api.stock_prediction_routes import register_stock_prediction_routes
+from market_predictor.research_api.stock_predictions_service import StockPredictionsService
 from market_predictor.research_api.three_cohort_service import ThreeCohortResearchService
 from market_predictor.telemetry import RuntimeTelemetry
 
@@ -40,6 +42,7 @@ def create_app(
     telemetry: RuntimeTelemetry | None = None,
     *,
     repository_root: Path | None = None,
+    stock_predictions_service: StockPredictionsService | None = None,
     security_config: ApiSecurityConfig | None = None,
     rate_limiter: PrincipalRateLimiter | None = None,
     maximum_body_bytes: int | None = None,
@@ -71,19 +74,13 @@ def create_app(
         redoc_url=None,
         openapi_url=None if configured_security.mode == "entra" else "/openapi.json",
     )
-    if telemetry is not None:
-        runtime_telemetry = telemetry
-    elif settings is not None:
-        runtime_telemetry = RuntimeTelemetry(
-            memory_budget_gib=settings.runtime_memory_budget_gib,
-            memory_headroom_gib=settings.runtime_memory_headroom_gib,
-        )
-    else:
-        runtime_telemetry = RuntimeTelemetry()
+    runtime_telemetry = telemetry if telemetry is not None else RuntimeTelemetry()
 
     cohorts = three_cohort_service or ThreeCohortResearchService(
         (repository_root or Path(".")).resolve()
     )
+
+    predictions = stock_predictions_service or StockPredictionsService((repository_root or Path(".")).resolve())
 
     @app.middleware("http")
     async def enforce_boundary_and_observe(request: Any, call_next: Any) -> Any:
@@ -225,6 +222,7 @@ def create_app(
         else (settings.runtime_max_tickers_per_request if settings is not None else 100)
     )
     register_three_cohort_routes(app, cohorts, max_tickers_per_request=max_tickers)
+    register_stock_prediction_routes(app, predictions, max_tickers_per_request=max_tickers)
     return app
 
 
@@ -292,6 +290,9 @@ def _required_scope(method: str, path: str) -> str | None:
         ("POST", "/v1/research/cohorts/predict"): "predictions.read",
         ("GET", "/v1/research/cohorts/latest-shadow"): "predictions.read",
         ("POST", "/v1/research/cohorts/monitor"): "predictions.read",
+        ("POST", "/v1/research/predictions"): "predictions.read",
+        ("GET", "/v1/research/predictions/earnings"): "predictions.read",
+        ("GET", "/v1/research/predictions/models"): "predictions.read",
         ("GET", "/v1/operations/health"): "operations.read",
         ("GET", "/v1/metrics"): "metrics.read",
     }.get((method.upper(), path))
@@ -325,9 +326,6 @@ def _rate_limiter_from_settings(settings: Any | None) -> PrincipalRateLimiter:
         ),
         "metrics.read": (
             settings.api_metrics_requests_per_minute if settings is not None else 30
-        ),
-        "replay.execute": (
-            settings.api_replay_requests_per_minute if settings is not None else 5
         ),
     }
     if set(rates) != API_SCOPES:

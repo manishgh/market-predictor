@@ -130,26 +130,6 @@ def load_canonical_artifact(
     return frame, manifest
 
 
-def canonical_artifact_columns(path: Path) -> tuple[str, ...]:
-    """Read the declared column order for planning a verified projected load."""
-
-    manifest_path = manifest_path_for(path)
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"canonical artifact manifest is missing: {manifest_path}")
-    loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict) or loaded.get("schema") != CANONICAL_MANIFEST_SCHEMA:
-        raise DataReadinessError(f"unsupported canonical manifest schema: {manifest_path}")
-    columns = loaded.get("columns")
-    if (
-        not isinstance(columns, list)
-        or not columns
-        or any(not isinstance(column, str) or not column for column in columns)
-        or len(columns) != len(set(columns))
-    ):
-        raise DataReadinessError(f"canonical manifest has invalid columns: {manifest_path}")
-    return tuple(columns)
-
-
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:

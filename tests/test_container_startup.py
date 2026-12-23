@@ -20,11 +20,9 @@ def test_unprovisioned_config_starts_and_reports_not_ready(
     # Use the same checked-in configuration as the container; create no model,
     # market inputs, fabricated metrics, signing keys or promotion evidence.
     for name, value in {
-        "APP_CONFIG_PATH": str(tmp_path / "configs/default.toml"),
         "API_ENVIRONMENT": "development",
         "API_AUTH_MODE": "development",
         "API_DEVELOPMENT_BEARER_TOKEN": "s" * 80,
-        "API_REPLAY_ENABLED": "false",
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(tmp_path)

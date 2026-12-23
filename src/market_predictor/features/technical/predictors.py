@@ -37,12 +37,6 @@ EXPECTED_SIGNS: Final[Mapping[str, int]] = MappingProxyType({
     "volume_ratio_5_60": 1,
 })
 PREDICTOR_NAMES: Final = tuple(EXPECTED_SIGNS)
-COMPOSITE_GROUPS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({
-    "composite_all": PREDICTOR_NAMES,
-    "composite_trend": PREDICTOR_NAMES[0:5],
-    "composite_reversal": PREDICTOR_NAMES[5:7],
-    "composite_risk_liquidity": PREDICTOR_NAMES[7:12],
-})
 
 
 def minimum_present(group_size: int) -> int:
@@ -167,29 +161,7 @@ def centered_rank(values: FloatArray, include: npt.NDArray[np.bool_]) -> FloatAr
     return np.where(np.isfinite(masked), centered, np.nan)
 
 
-def compute_composites(predictors: Mapping[str, FloatArray], eligible: npt.NDArray[np.bool_]) -> dict[str, FloatArray]:
-    """Average signed centered ranks among eligible stocks; already oriented so +1 is the expected direction."""
-    signed_ranks = {name: EXPECTED_SIGNS[name] * centered_rank(predictors[name], eligible) for name in PREDICTOR_NAMES}
-    composites: dict[str, FloatArray] = {}
-    for composite, members in COMPOSITE_GROUPS.items():
-        stack = np.stack([signed_ranks[name] for name in members])
-        present = np.isfinite(stack).sum(axis=0)
-        total = np.where(np.isfinite(stack), stack, 0.0).sum(axis=0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            mean = total / present
-        composites[composite] = np.where(present >= minimum_present(len(members)), mean, np.nan)
-    return composites
-
-
 __all__ = [
-    "COMPOSITE_GROUPS",
-    "EXPECTED_SIGNS",
-    "FloatArray",
-    "PREDICTOR_NAMES",
-    "centered_rank",
-    "compute_composites",
-    "compute_predictors",
-    "daily_returns",
-    "minimum_present",
-    "sector_mean",
+    "EXPECTED_SIGNS", "FloatArray", "PREDICTOR_NAMES", "centered_rank", "compute_predictors", "daily_returns",
+    "minimum_present", "sector_mean",
 ]

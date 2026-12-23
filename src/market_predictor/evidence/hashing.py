@@ -8,13 +8,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
-
-def bytes_sha256(data: bytes) -> str:
-    """Return the lowercase hex SHA-256 digest of raw bytes."""
-    return hashlib.sha256(data).hexdigest()
-
 
 def file_sha256(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
     """Stream a file in fixed-size chunks and return its lowercase hex SHA-256 digest."""
@@ -22,15 +15,6 @@ def file_sha256(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
     with path.open("rb") as handle:
         while chunk := handle.read(chunk_size):
             digest.update(chunk)
-    return digest.hexdigest()
-
-
-def sequence_sha256(values: Sequence[str] | pd.Series) -> str:
-    """Return a null-delimited SHA-256 digest over an ordered sequence of stringifiable values."""
-    digest = hashlib.sha256()
-    for value in values:
-        digest.update(str(value).encode("utf-8"))
-        digest.update(b"\0")
     return digest.hexdigest()
 
 
@@ -56,10 +40,4 @@ def feature_contract_sha256(
     return hashlib.sha256(payload).hexdigest()
 
 
-__all__ = [
-    "bytes_sha256",
-    "feature_contract_sha256",
-    "file_sha256",
-    "json_sha256",
-    "sequence_sha256",
-]
+__all__ = ["feature_contract_sha256", "file_sha256", "json_sha256"]

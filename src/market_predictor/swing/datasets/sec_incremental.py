@@ -48,7 +48,7 @@ from market_predictor.core.path_integrity import verify_no_reparse_ancestry, ver
 from market_predictor.core.system_memory import assert_system_memory_available
 from market_predictor.evidence.paths import EvidencePaths
 from market_predictor.heavy_jobs import HEAVY_JOB_BUSY_EXIT_CODE, HeavyJobBusyError, heavy_job_lease, heavy_job_runtime_dir
-from market_predictor.resources import assert_memory_budget
+from market_predictor.process_memory import release_unused_process_memory
 from market_predictor.sources.http import HttpClient
 from market_predictor.sources.sec import SecRawResponse, SecRequestGovernor, SecSource, SecSourceResponseError, validate_sec_user_agent
 
@@ -161,7 +161,7 @@ def load_config(path: Path, *, root: Path | None = None, paths: EvidencePaths | 
 
 
 def guard_memory() -> None:
-    assert_memory_budget(stage="SEC incremental", hard_budget_gib=4.0, headroom_gib=0.75)
+    release_unused_process_memory()
     assert_system_memory_available()
 
 

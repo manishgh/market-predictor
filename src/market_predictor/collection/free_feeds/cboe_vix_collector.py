@@ -120,10 +120,4 @@ def collect_cboe_vix(
     )
 
 
-__all__ = [
-    "CBOE_FEED_NAME",
-    "CBOE_MANIFEST_FILENAME",
-    "CBOE_PARQUET_FILENAME",
-    "CBOE_SUBDIR",
-    "collect_cboe_vix",
-]
+__all__ = ["CBOE_FEED_NAME", "CBOE_MANIFEST_FILENAME", "CBOE_PARQUET_FILENAME", "CBOE_SUBDIR", "collect_cboe_vix"]

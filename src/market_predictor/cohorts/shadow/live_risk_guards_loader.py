@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -33,10 +32,10 @@ from market_predictor.cohorts.training.short_interest_guard_loader import (
 from market_predictor.core.calendar import get_xnys_calendar
 from market_predictor.evidence.hashing import file_sha256
 from market_predictor.evidence.paths import resolve_relocatable_path
-from market_predictor.features.macro_regime import build_causal_macro_regime_features
 from market_predictor.features.short_interest import build_causal_finra_short_interest_features
 
-MAX_MACRO_STALENESS_DAYS: Final[int] = 10
+MAX_MACRO_STALENESS_DAYS: Final[int] = 7
+_MINIMUM_ETF_SESSIONS: Final[int] = 60
 MAX_FINRA_SI_STALENESS_DAYS: Final[int] = 60
 
 
@@ -89,46 +88,23 @@ def _resolve_vix_backwardation_1d(root: Path, decision_date: date, vix_parquet: 
     return bool(float(latest["vix"]) > float(latest["vix3m"]))
 
 
-def _macro_etf_fresh_and_has_signals(root: Path, trailing_dates: Sequence[date], vix_parquet: Path | None) -> bool:
-    decision_date = trailing_dates[-1]
-    etfs_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_ETFS_DIR)
-    fred_dir = resolve_relocatable_path(root, FREE_FEEDS_MACRO_FRED_DIR)
-    etf_frames = _load_macro_etf_frames(etfs_dir, {})
-    if len(etf_frames) < 4:
-        return False
-    for frame in etf_frames.values():
-        dcol = "available_date" if "available_date" in frame.columns else (
-            "session_date" if "session_date" in frame.columns else "date"
-        )
-        ds = pd.to_datetime(frame[dcol], errors="coerce").dt.date
-        ds = ds.loc[ds.notna() & (ds <= decision_date)]
-        if ds.empty or (decision_date - cast(date, ds.max())).days > MAX_MACRO_STALENESS_DAYS:
-            return False
-
-    fred_cache: dict[str, pd.DataFrame | None] = {}
-    fred_hy = _load_fred_series_frame(
-        fred_dir, series_id="BAMLH0A0HYM2", single_filename="bamlh0a0hym2.parquet",
-        input_hashes={}, combined_cache=fred_cache,
+def _stale_macro_inputs(root: Path, decision_date: date) -> list[str]:
+    """Names of the market-stress inputs that are too old. The ETF bars must include the decision day itself."""
+    stale: list[str] = []
+    for symbol, frame in _load_macro_etf_frames(resolve_relocatable_path(root, FREE_FEEDS_MACRO_ETFS_DIR), {}).items():
+        column = "available_date" if "available_date" in frame.columns else "session_date"
+        days = pd.to_datetime(frame[column], errors="coerce").dt.date
+        days = days.loc[days.notna() & (days <= decision_date)]
+        if days.nunique() < _MINIMUM_ETF_SESSIONS or days.max() != decision_date:
+            stale.append(symbol)
+    spread = _load_fred_series_frame(
+        resolve_relocatable_path(root, FREE_FEEDS_MACRO_FRED_DIR), series_id="BAMLH0A0HYM2",
+        single_filename="bamlh0a0hym2.parquet", input_hashes={}, combined_cache={},
     )
-    fred_yc = _load_fred_series_frame(
-        fred_dir, series_id="T10Y2Y", single_filename="t10y2y.parquet",
-        input_hashes={}, combined_cache=fred_cache,
-    )
-    vix_path = resolve_vix_parquet_path(root, vix_parquet)
-    vix_df = _normalize_vix_frame(_read_parquet_frame(vix_path))
-    macro_df = build_causal_macro_regime_features(
-        trailing_dates, fred_hy_oas=fred_hy, fred_t10y2y=fred_yc, etf_closes=etf_frames, vix_df=vix_df
-    )
-    if macro_df.empty:
-        return False
-    last_row = macro_df.iloc[-1]
-    pillar_cols = (
-        "vix_term_stress_flag",
-        "hyg_ief_credit_stress_flag",
-        "hy_oas_change_20d_bps",
-        "rsp_spy_below_sma50_flag",
-    )
-    return any((v := _opt_float(last_row.get(col))) is not None and math.isfinite(v) for col in pillar_cols)
+    known = [] if spread is None else [d for raw in spread["available_date"] if (d := _opt_date(raw)) and d <= decision_date]
+    if not known or (decision_date - max(known)).days > MAX_MACRO_STALENESS_DAYS:
+        stale.append("credit spread")
+    return stale
 
 
 def load_live_macro_state(
@@ -136,11 +112,8 @@ def load_live_macro_state(
     decision_date: date,
     *,
     vix_parquet: Path | None = None,
-    macro_override: LiveMacroState | None = None,
 ) -> LiveMacroState:
     """Evaluate causal 2-of-3 macro stress and closing VIX > VIX3M state on ``decision_date``."""
-    if macro_override is not None:
-        return macro_override
     cal = get_xnys_calendar()
     end_ts = pd.Timestamp(decision_date)
     sessions = [pd.Timestamp(s).date() for s in cal.sessions_in_range(end_ts - pd.Timedelta(days=120), end_ts)]
@@ -154,8 +127,9 @@ def load_live_macro_state(
         return LiveMacroState(
             decision_date, None, vix_1d, False, str(audit.get("reason") or "macro_unavailable"), hashes
         )
-    if not _macro_etf_fresh_and_has_signals(root, trailing, vix_parquet):
-        return LiveMacroState(decision_date, None, vix_1d, False, "macro_inputs_stale", hashes)
+    stale = _stale_macro_inputs(root, decision_date) + (["VIX"] if vix_1d is None else [])
+    if stale:
+        return LiveMacroState(decision_date, None, vix_1d, False, "out of date: " + ", ".join(stale), hashes)
     return LiveMacroState(decision_date, decision_date.isoformat() in stress_dates, vix_1d, True, None, hashes)
 
 
@@ -235,9 +209,6 @@ def load_live_finra_dtc(
 
 
 __all__ = [
-    "MAX_FINRA_SI_STALENESS_DAYS",
-    "MAX_MACRO_STALENESS_DAYS",
-    "LiveMacroState",
-    "load_live_finra_dtc",
+    "MAX_FINRA_SI_STALENESS_DAYS", "MAX_MACRO_STALENESS_DAYS", "LiveMacroState", "load_live_finra_dtc",
     "load_live_macro_state",
 ]

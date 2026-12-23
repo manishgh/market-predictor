@@ -11,12 +11,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from market_predictor.cohorts.training import (
-    AuxiliaryRatePanel,
-    build_auxiliary_rate_transmission_panel,
-    build_cross_sectional_dataset_from_panel,
-    run_cross_sectional_ablation,
-)
 from market_predictor.core.calendar import get_xnys_calendar
 from market_predictor.evidence.paths import (
     EvidencePaths,
@@ -30,7 +24,6 @@ from market_predictor.features.macro_regime import (
     load_causal_fred_rate_panel,
 )
 from market_predictor.features.panel import ResearchPanel
-from market_predictor.modeling.estimators import Stage2ResidualEstimator
 
 
 def _xnys_sessions(start: date, count: int) -> tuple[date, ...]:
@@ -170,54 +163,6 @@ def test_rate_transmission_features_strict_causality_and_window_start_invariance
         session_isos=sub_isos, fred_panel=p_trailing, timelines_by_col=tl_clean,
     )
     np.testing.assert_allclose(mat_clean, mat_trailing, rtol=0.0, atol=1e-12)
-
-
-def test_auxiliary_rate_panel_fold_purging_and_stage2_fit(tmp_path: Path) -> None:
-    sessions = _xnys_sessions(date(2020, 1, 2), 340)
-    sessions_np = np.asarray([np.datetime64(d, "D") for d in sessions])
-    fred_dir = tmp_path / "fred"
-    _write_fred_parquet(fred_dir, sessions)
-
-    rng = np.random.default_rng(123)
-    n_sec = 8
-    ciks = [f"{700000 + i:010d}" for i in range(n_sec)]
-    sids = tuple(f"cik:{c}" for c in ciks)
-    spy_close = (400.0 * np.cumprod(1.0 + rng.normal(0.0003, 0.008, len(sessions)))).astype(np.float32)
-    close = (60.0 * np.cumprod(1.0 + rng.normal(0.0005, 0.014, (len(sessions), n_sec)), axis=0)).astype(np.float32)
-    panel = ResearchPanel(
-        sessions=sessions_np, security_ids=sids, open=close, high=close * 1.01, low=close * 0.99,
-        close=close, volume=np.full_like(close, 1_500_000.0), eligible=np.ones(close.shape, dtype=bool),
-        sector=np.zeros(close.shape, dtype=np.int16), sector_names=("Industrial",),
-        spy_open=spy_close, spy_close=spy_close, qqq_open=spy_close, qqq_close=spy_close,
-        development_end=sessions[-1],
-    )
-    sp_mask = np.zeros(close.shape, dtype=bool)
-    sp_mask[:, :4] = True
-    meta = {ciks[i]: {"cik": ciks[i], "name": f"ISSUER {i} CORP", "sic": "3531", "ticker": f"TK{i:02d}"} for i in range(n_sec)}
-    q_days = [sessions[15 + 60 * q] for q in range(5)]
-    facts = {c: _sample_balance_sheet_facts(q_days) for c in ciks}
-    cache: dict[str, Any] = {}
-
-    ds, _ = build_cross_sectional_dataset_from_panel(
-        panel, unadjusted_close=close.astype(np.float64), sp500_member_mask=sp_mask,
-        submissions_meta=meta, sec_filings_by_sid={}, sec_8k_events_by_sid={},
-        company_facts_loader=lambda c: facts.get(c), ticker_lookup=lambda sid, _d: f"TK{sids.index(sid):02d}",
-        horizon_sessions=10, decision_start=sessions[255], precomputed_panel_cache=cache, fred_dir=fred_dir,
-    )
-    aux = build_auxiliary_rate_transmission_panel(
-        panel, unadjusted_close=close.astype(np.float64), sp500_member_mask=sp_mask,
-        company_facts_loader=lambda c: facts.get(c), fred_dir=fred_dir,
-        precomputed_panel_cache=cache, horizon_sessions=10, min_stocks_per_date=3,
-    )
-    assert isinstance(aux, AuxiliaryRatePanel) and len(aux.decision_dates) > 0
-    outcomes = run_cross_sectional_ablation(
-        ds, n_splits=3, embargo_sessions=10, min_stocks_per_date=3, top_k=2,
-        hgbr_min_samples_leaf=3, auxiliary_rate_panel=aux,
-    )
-    s2 = outcomes["stage2_bn_sec_ridge"]
-    assert len(s2.feature_names) == 17
-    assert isinstance(s2.fitted_estimator, Stage2ResidualEstimator)
-    assert s2.fitted_estimator.rate_coef_ is not None
 
 
 def test_market_predictor_data_dir_relocates_bulk_namespaces_only_for_main_repo(

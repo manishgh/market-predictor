@@ -1,1 +1,1 @@
-"""Thin CLI registration modules."""
+"""Command entry points."""

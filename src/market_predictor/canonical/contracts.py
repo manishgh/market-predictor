@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -20,60 +20,6 @@ def _utc(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must include a timezone")
     return value.astimezone(UTC)
-
-
-class CanonicalBar(CanonicalContract):
-    ticker: str
-    timeframe: str = Field(min_length=1)
-    bar_start_utc: datetime
-    bar_end_utc: datetime
-    available_at_utc: datetime
-    ingested_at_utc: datetime
-    open: float = Field(gt=0)
-    high: float = Field(gt=0)
-    low: float = Field(gt=0)
-    close: float = Field(gt=0)
-    volume: float = Field(ge=0)
-    source: str = Field(min_length=1)
-    price_feed: Literal["sip", "iex", "unknown"]
-    adjustment: str = Field(min_length=1)
-    availability_policy: AvailabilityPolicy
-    schema_version: str = CANONICAL_SCHEMA_VERSION
-
-    @field_validator("ticker")
-    @classmethod
-    def validate_ticker(cls, value: str) -> str:
-        return normalized_ticker(value)
-
-    @field_validator("timeframe")
-    @classmethod
-    def normalize_timeframe(cls, value: str) -> str:
-        normalized = value.strip().lower()
-        if normalized not in {"1m", "5m", "1h", "1d"}:
-            raise ValueError("timeframe must be 1m, 5m, 1h, or 1d")
-        return normalized
-
-    @field_validator("bar_start_utc", "bar_end_utc", "available_at_utc", "ingested_at_utc")
-    @classmethod
-    def normalize_timestamp(cls, value: datetime) -> datetime:
-        return _utc(value)
-
-    @field_validator("source", "adjustment")
-    @classmethod
-    def normalize_nonempty(cls, value: str) -> str:
-        return value.strip().lower()
-
-    @model_validator(mode="after")
-    def validate_timing_and_prices(self) -> Self:
-        if self.bar_end_utc <= self.bar_start_utc:
-            raise ValueError("bar_end_utc must be later than bar_start_utc")
-        if self.available_at_utc < self.bar_end_utc:
-            raise ValueError("a bar cannot be available before its interval ends")
-        if self.high < max(self.open, self.close, self.low):
-            raise ValueError("bar high is inconsistent with OHLC")
-        if self.low > min(self.open, self.close, self.high):
-            raise ValueError("bar low is inconsistent with OHLC")
-        return self
 
 
 class CanonicalEvent(CanonicalContract):
@@ -142,87 +88,6 @@ class CanonicalEvent(CanonicalContract):
         expected_feature_time = self.sentiment_scored_at_utc or self.available_at_utc
         if self.feature_available_at_utc != expected_feature_time:
             raise ValueError("feature_available_at_utc must include sentiment scoring latency")
-        return self
-
-
-class CanonicalFundamentalFact(CanonicalContract):
-    fact_id: str = Field(min_length=16)
-    ticker: str
-    metric: str = Field(min_length=1)
-    value: float
-    unit: str = Field(min_length=1)
-    fiscal_period_end: date
-    filed_at_utc: datetime
-    first_seen_at_utc: datetime
-    available_at_utc: datetime
-    accession_number: str = Field(min_length=1)
-    form: str = Field(min_length=1)
-    source: str = "sec"
-    availability_policy: AvailabilityPolicy
-    schema_version: str = CANONICAL_SCHEMA_VERSION
-
-    @field_validator("ticker")
-    @classmethod
-    def validate_ticker(cls, value: str) -> str:
-        return normalized_ticker(value)
-
-    @field_validator("filed_at_utc", "first_seen_at_utc", "available_at_utc")
-    @classmethod
-    def normalize_timestamp(cls, value: datetime) -> datetime:
-        return _utc(value)
-
-    @model_validator(mode="after")
-    def validate_availability(self) -> Self:
-        if self.available_at_utc < self.filed_at_utc:
-            raise ValueError("fundamental fact availability precedes filing")
-        if self.availability_policy == "observed" and self.available_at_utc < self.first_seen_at_utc:
-            raise ValueError("observed fact availability precedes first_seen_at_utc")
-        return self
-
-
-class CanonicalUniverseMembership(CanonicalContract):
-    ticker: str
-    security_id: str = Field(min_length=1)
-    effective_from_utc: datetime
-    effective_to_utc: datetime | None = None
-    available_at_utc: datetime
-    sector: str = Field(min_length=1)
-    industry: str = Field(min_length=1)
-    market_cap_bucket: str = Field(min_length=1)
-    liquidity_bucket: str = Field(min_length=1)
-    primary_benchmark: str
-    universe_snapshot_id: str = Field(min_length=1)
-    source: str = Field(min_length=1)
-    availability_policy: AvailabilityPolicy
-    schema_version: str = CANONICAL_SCHEMA_VERSION
-
-    @field_validator("ticker", "primary_benchmark")
-    @classmethod
-    def validate_ticker(cls, value: str) -> str:
-        return normalized_ticker(value)
-
-    @field_validator("effective_from_utc", "effective_to_utc", "available_at_utc")
-    @classmethod
-    def normalize_timestamp(cls, value: datetime | None) -> datetime | None:
-        return None if value is None else _utc(value)
-
-    @field_validator(
-        "security_id",
-        "sector",
-        "industry",
-        "market_cap_bucket",
-        "liquidity_bucket",
-        "universe_snapshot_id",
-        "source",
-    )
-    @classmethod
-    def normalize_text(cls, value: str) -> str:
-        return value.strip()
-
-    @model_validator(mode="after")
-    def validate_membership(self) -> Self:
-        if self.effective_to_utc is not None and self.effective_to_utc <= self.effective_from_utc:
-            raise ValueError("effective_to_utc must be later than effective_from_utc")
         return self
 
 

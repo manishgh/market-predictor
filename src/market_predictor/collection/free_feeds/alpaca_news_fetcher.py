@@ -14,6 +14,7 @@ from typing import Any, Literal
 from market_predictor.core.calendar import get_xnys_calendar, parse_optional_utc_timestamp, resolve_xnys_session_clock
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.alpaca_opra_snapshots import build_alpaca_source_if_configured
+from market_predictor.sources.provider_symbols import PROVIDER_ALPACA, provider_symbol
 
 NewsFetchSource = Literal[
     "alpaca_news",
@@ -86,6 +87,7 @@ def fetch_alpaca_trailing_news(
 ) -> AlpacaNewsFetchResult:
     """Fetch trailing 60-session Alpaca news strictly with ``available_at_utc <= session_close_utc``."""
     cleaned = list(dict.fromkeys(s.strip().upper() for s in symbols if s.strip()))
+    own_name = {provider_symbol(s, PROVIDER_ALPACA): s for s in cleaned}  # Alpaca writes BRK.B, we write BRK-B
     source = alpaca_source if alpaca_source is not None else build_alpaca_source_if_configured()
     if source is None:
         return AlpacaNewsFetchResult(
@@ -147,7 +149,7 @@ def fetch_alpaca_trailing_news(
                 src_name = str(item.get("source") or "alpaca").strip() or "alpaca"
                 raw_syms = item.get("symbols") or ()
                 matched_syms = [
-                    str(s).strip().upper()
+                    own_name[str(s).strip().upper()]
                     for s in raw_syms
                     if str(s).strip().upper() in requested_set
                 ]
@@ -199,8 +201,9 @@ def fetch_alpaca_trailing_news(
                 records.append(rec)
 
     step = max(1, batch_size)
-    for i in range(0, len(cleaned), step):
-        _fetch_with_bisect(tuple(cleaned[i : i + step]))
+    asked = list(own_name)
+    for i in range(0, len(asked), step):
+        _fetch_with_bisect(tuple(asked[i : i + step]))
 
     if batches_failed > 0:
         status: NewsFetchSource = "alpaca_news_failed"
@@ -219,9 +222,4 @@ def fetch_alpaca_trailing_news(
     )
 
 
-__all__ = [
-    "AlpacaNewsFetchResult",
-    "AlpacaNewsItem",
-    "NewsFetchSource",
-    "fetch_alpaca_trailing_news",
-]
+__all__ = ["AlpacaNewsFetchResult", "AlpacaNewsItem", "NewsFetchSource", "fetch_alpaca_trailing_news"]

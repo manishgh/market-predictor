@@ -28,11 +28,19 @@ ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
+def canonical_tickers(tickers: list[str]) -> list[str]:
+    """Upper case, each symbol once, in the order asked."""
+    normalized = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
+    if any(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker) is None for ticker in normalized):
+        raise ValueError("stocks must use canonical US symbol syntax")
+    return normalized
+
+
 class ThreeCohortPredictRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Field(
-        examples=["sp500"],
-        description="One of the three server-owned research cohorts listed by GET /v1/research/cohorts.",
+    cohort: Literal["midcap_liquid"] = Field(
+        examples=["midcap_liquid"],
+        description="The active research cohort. The S&P 500 and earnings cohorts were retired.",
     )
     session_date: date = Field(
         examples=["2019-07-09"],
@@ -64,12 +72,7 @@ class ThreeCohortPredictRequest(BaseModel):
     @field_validator("tickers")
     @classmethod
     def validate_tickers(cls, tickers: list[str] | None) -> list[str] | None:
-        if tickers is None:
-            return None
-        normalized = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
-        if any(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker) is None for ticker in normalized):
-            raise ValueError("tickers must use canonical US symbol syntax")
-        return normalized
+        return None if tickers is None else canonical_tickers(tickers)
 
 
 class MonitoredPositionInput(BaseModel):
@@ -80,16 +83,13 @@ class MonitoredPositionInput(BaseModel):
     @field_validator("ticker")
     @classmethod
     def validate_ticker(cls, ticker: str) -> str:
-        normalized = ticker.strip().upper()
-        if re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", normalized) is None:
-            raise ValueError("ticker must use canonical US symbol syntax")
-        return normalized
+        return canonical_tickers([ticker])[0]
 
 
 class ThreeCohortMonitorRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Field(
-        default="sp500",
+    cohort: Literal["midcap_liquid"] = Field(
+        default="midcap_liquid",
         description="Cohort to evaluate held positions and watchlist candidates against.",
     )
     session_date: date | None = Field(
@@ -99,12 +99,12 @@ class ThreeCohortMonitorRequest(BaseModel):
     positions: list[MonitoredPositionInput] = Field(
         default_factory=list,
         max_length=100,
-        description="Open positions evaluated with currently_held=True (hold threshold 65%).",
+        description="Open positions to look up in the latest live snapshot.",
     )
     watchlist: list[str] = Field(
         default_factory=list,
         max_length=100,
-        description="Watchlist symbols evaluated with currently_held=False (buy threshold 85%).",
+        description="Watchlist symbols to look up in the latest live snapshot.",
     )
     exclude_binary_biotech: bool = Field(
         default=True,
@@ -114,10 +114,7 @@ class ThreeCohortMonitorRequest(BaseModel):
     @field_validator("watchlist")
     @classmethod
     def validate_watchlist(cls, tickers: list[str]) -> list[str]:
-        normalized = list(dict.fromkeys(ticker.strip().upper() for ticker in tickers))
-        if any(re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker) is None for ticker in normalized):
-            raise ValueError("watchlist must use canonical US symbol syntax")
-        return normalized
+        return canonical_tickers(tickers)
 
 
 def register_three_cohort_routes(
@@ -140,10 +137,10 @@ def register_three_cohort_routes(
 
     @app.get(
         "/v1/research/cohorts",
-        summary="List the three verified research equity cohorts",
+        summary="List the active research cohort",
         description=(
-            "Reports integrity, provenance hashes, and saved session date coverage for the three "
-            "equity cohorts (sp500, midcap_liquid, catalyst_earnings). Research-only; actionable is always false."
+            "Reports integrity, provenance hashes, and saved session date coverage for the mid-cap cohort. "
+            "Research-only; actionable is always false."
         ),
         dependencies=auth_docs,
         responses=ERROR_RESPONSES,
@@ -190,7 +187,7 @@ def register_three_cohort_routes(
         responses=ERROR_RESPONSES,
     )
     def cohort_latest_shadow(
-        cohort: Literal["sp500", "midcap_liquid", "catalyst_earnings"] = Query(default="sp500"),
+        cohort: Literal["midcap_liquid"] = Query(default="midcap_liquid"),
         top_k: int = Query(default=5, ge=1, le=100),
         exclude_binary_biotech: bool = Query(default=True),
         decision_date: date | None = Query(default=None),
@@ -205,11 +202,10 @@ def register_three_cohort_routes(
 
     @app.post(
         "/v1/research/cohorts/monitor",
-        summary="Monitor held positions and watchlist candidates with Two-Signal and fundamental scorecards",
+        summary="Look up held and watched stocks in the latest live snapshot",
         description=(
-            "Evaluates open positions (currently_held=true, hold>=65%) and watchlist candidates "
-            "(currently_held=false, buy>=85%) with separate technical_signal, catalyst_news_signal, "
-            "and advisory fundamental_signal. Always research_only=true and actionable=false."
+            "Returns the rank signal, the bad-news signal and the resulting action for each stock. "
+            "Always research_only=true and actionable=false."
         ),
         dependencies=auth_docs,
         responses=ERROR_RESPONSES,

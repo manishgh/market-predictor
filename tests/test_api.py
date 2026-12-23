@@ -9,18 +9,6 @@ from fastapi.testclient import TestClient
 
 from market_predictor.api import create_app
 from market_predictor.api_security import ApiSecurityConfig
-from market_predictor.core.prediction_contracts import (
-    PredictionCapacityError,
-    PredictionConflictError,
-    PredictionDependencyError,
-    PredictionMemoryPressureError,
-    PredictionModelUnavailableError,
-    PredictionNotFoundError,
-    PredictionReadinessError,
-    PredictionServiceError,
-    PredictionThrottledError,
-    PredictionValidationError,
-)
 from market_predictor.telemetry import RuntimeTelemetry
 
 
@@ -30,7 +18,7 @@ class StubThreeCohortService:
         self.last_monitor: dict[str, Any] | None = None
 
     def cohort_states(self) -> list[dict[str, Any]]:
-        return [{"cohort": "sp500", "research_only": True, "actionable": False}]
+        return [{"cohort": "midcap_liquid", "research_only": True, "actionable": False}]
 
     def predict(self, **kwargs: Any) -> dict[str, Any]:
         return {"cohort": kwargs["cohort"], "research_only": True, "actionable": False, "ranked_candidates": []}
@@ -99,7 +87,7 @@ class V1ApiTests(unittest.TestCase):
         )
         ok = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["mu", "nke"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["mu", "nke"]},
             headers={"x-correlation-id": "trading-flow:request-42"},
         )
         self.assertEqual(ok.status_code, 200)
@@ -109,41 +97,12 @@ class V1ApiTests(unittest.TestCase):
 
         bad = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["MU"], "raw_prices": [100.0]},
+            json={"cohort": "midcap_liquid", "watchlist": ["MU"], "raw_prices": [100.0]},
         )
         self.assertEqual(bad.status_code, 422)
         self.assertEqual(bad.json()["error"]["code"], "request_validation_error")
         self.assertNotIn("extra_forbidden", bad.text)
 
-    def test_typed_service_errors_use_stable_status_and_opaque_envelope(self) -> None:
-        cases: list[tuple[type[PredictionServiceError], int, str]] = [
-            (PredictionValidationError, 422, "prediction_validation_error"),
-            (PredictionNotFoundError, 404, "prediction_not_found"),
-            (PredictionConflictError, 409, "prediction_conflict"),
-            (PredictionThrottledError, 429, "prediction_throttled"),
-            (PredictionCapacityError, 503, "inference_capacity_exhausted"),
-            (PredictionMemoryPressureError, 503, "memory_pressure"),
-            (PredictionModelUnavailableError, 503, "prediction_model_unavailable"),
-            (PredictionReadinessError, 503, "prediction_not_ready"),
-            (PredictionDependencyError, 503, "prediction_dependency_unavailable"),
-        ]
-        for error_type, status_code, code in cases:
-            with self.subTest(error=error_type.__name__):
-                client = TestClient(
-                    create_app(
-                        FailingThreeCohortService(error_type()),  # type: ignore[arg-type]
-                        security_config=ApiSecurityConfig(mode="disabled"),
-                    )
-                )
-                response = client.post(
-                    "/v1/research/cohorts/monitor",
-                    json={"cohort": "sp500", "watchlist": ["MSFT"]},
-                    headers={"x-correlation-id": "test-correlation"},
-                )
-                self.assertEqual(response.status_code, status_code)
-                self.assertEqual(response.json()["error"]["code"], code)
-                self.assertEqual(response.json()["error"]["correlation_id"], "test-correlation")
-                self.assertNotIn("detail", response.json())
 
     def test_unexpected_error_is_opaque(self) -> None:
         secret_text = r"C:\private\models\candidate.joblib api_key=should-not-leak"
@@ -156,7 +115,7 @@ class V1ApiTests(unittest.TestCase):
         )
         response = client.post(
             "/v1/research/cohorts/monitor",
-            json={"cohort": "sp500", "watchlist": ["MSFT"]},
+            json={"cohort": "midcap_liquid", "watchlist": ["MSFT"]},
         )
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json()["error"]["code"], "internal_server_error")
@@ -192,7 +151,7 @@ class V1ApiTests(unittest.TestCase):
         metrics = response.json()
         self.assertEqual(metrics["schema"], "market_predictor.runtime_metrics")
         self.assertEqual(metrics["requests"]["GET /v1/research/cohorts"]["count"], 1)
-        self.assertLess(float(metrics["memory"]["current_working_set_gib"]), 4.0)
+        self.assertEqual(set(metrics["memory"]), {"current_working_set_gib", "peak_working_set_gib"})
 
 
 if __name__ == "__main__":

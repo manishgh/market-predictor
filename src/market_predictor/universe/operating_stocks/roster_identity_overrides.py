@@ -156,9 +156,6 @@ def apply_dated_submissions_meta_overrides(
 
 
 __all__ = [
-    "DATED_ROSTER_CIK_OVERRIDES",
-    "DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK",
-    "DatedRosterCikOverride",
-    "apply_dated_roster_cik_overrides",
-    "apply_dated_submissions_meta_overrides",
+    "DATED_ROSTER_CIK_OVERRIDES", "DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK", "DatedRosterCikOverride",
+    "apply_dated_roster_cik_overrides", "apply_dated_submissions_meta_overrides",
 ]

@@ -1,0 +1,7 @@
+schema_version = "market_predictor.run_config.v1"
+run_type = "judge_strategies"
+purpose = "reserved_period"
+description = "One-time check of four fixed strategies on May 2024 to July 2026, approved by the owner on 2026-12-22. Rules are in the handoff."
+first_decision = 2024-05-29
+development_end = 2026-07-08
+strategies = ["fundamentals_midcaps_only", "fundamentals_cash_or_strong_spy", "current_model_noon", "sp500_momentum"]

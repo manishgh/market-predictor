@@ -10,16 +10,7 @@ OUTPUT_DIRECTORY = ROOT / "requirements"
 
 LOCKS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("production.lock", ()),
-    ("collection.lock", ("--extra", "collection")),
-    ("training.lock", ("--extra", "training")),
-    (
-        "validation.lock",
-        ("--extra", "collection", "--extra", "ranking", "--extra", "dev"),
-    ),
-    (
-        "development.lock",
-        ("--extra", "research", "--extra", "dev"),
-    ),
+    ("development.lock", ("--extra", "dev")),
 )
 
 

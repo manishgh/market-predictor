@@ -211,8 +211,6 @@ def extract_structured_earnings_surprise(
 
 
 __all__ = [
-    "BIG_DOUBLE_BEAT_MIN_EPS_SURPRISE_PCT",
-    "BIG_DOUBLE_BEAT_MIN_REV_SURPRISE_PCT",
-    "StructuredEarningsSurprise",
+    "BIG_DOUBLE_BEAT_MIN_EPS_SURPRISE_PCT", "BIG_DOUBLE_BEAT_MIN_REV_SURPRISE_PCT", "StructuredEarningsSurprise",
     "extract_structured_earnings_surprise",
 ]

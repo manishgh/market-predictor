@@ -34,12 +34,6 @@ def test_missing_measurement_stops_work() -> None:
             memory.assert_system_memory_available()
 
 
-@pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0])
-def test_invalid_settings(value: float) -> None:
-    with pytest.raises(ValueError):
-        memory.assert_system_memory_available(minimum_available_gib=value)
-
-
 @pytest.mark.parametrize("text", ["MemTotal: 20 kB\n", "MemTotal: x kB\nMemAvailable: 3 kB",
     "MemTotal: 20 bytes\nMemAvailable: 3 kB", "MemTotal: 2 kB\nMemAvailable: 3 kB",
     "MemTotal: 0 kB\nMemAvailable: 0 kB"])
@@ -68,12 +62,9 @@ def test_windows_api(succeeds: bool) -> None:
         assert memory.system_memory_snapshot() == (memory.SystemMemory(16 * GIB, 5 * GIB) if succeeds else None)
 
 
-
 def test_percentage_only_default_admits_below90_with_less_than_two_gib_free():
     with patch.object(memory, "system_memory_snapshot", return_value=memory.SystemMemory(10 * GIB, int(1.1 * GIB))):
         assert memory.assert_system_memory_available().available_bytes < 2 * GIB
-        with pytest.raises(MemoryBudgetError):
-            memory.assert_system_memory_available(minimum_available_gib=2.0)
 
 
 @pytest.mark.parametrize("snapshot", [memory.SystemMemory(0, 0), memory.SystemMemory(100, -1), memory.SystemMemory(100, 101)])

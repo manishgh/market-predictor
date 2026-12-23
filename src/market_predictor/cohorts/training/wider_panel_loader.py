@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 import pandas as pd
@@ -45,6 +45,7 @@ from market_predictor.features.panel import (
     BAR_MANIFEST,
     PANEL_DIRECTORY,
     PRICE_FIELDS,
+    SEALED_PERIOD_START,
     ResearchPanel,
     SealedPeriodError,
     check_development_end,
@@ -57,6 +58,15 @@ from market_predictor.universe.operating_stocks import (
 )
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
+INDEX_COMPANIES: Final = "index_companies"
+LATER_YEARS: Final = "later_years"  # everything after 2024-05-28; read only when that period is opened on purpose
+
+
+def universe_folders(wider: Path, *, development_end: date, with_index_companies: bool) -> list[Path]:
+    """The first collection and its additions. A later folder wins where two hold the same price."""
+    added = [INDEX_COMPANIES] if with_index_companies else []
+    return [wider, *(wider / name for name in (*added, *([LATER_YEARS] if development_end >= SEALED_PERIOD_START else [])))]
+
 
 def load_wider_universe_data(
     paths: EvidencePaths,
@@ -67,15 +77,22 @@ def load_wider_universe_data(
     sp500_backfill_rel: Path = BACKFILL_DIRECTORY,
     wider_rel: Path = WIDER_UNIVERSE_DIRECTORY,
     unseal_final_test_period: bool = False,
+    with_index_companies: bool = True,
 ) -> WiderUniverseData:
-    """Load the survivorship-checked wider US panel (``all_top1200`` or ``mid_small_ex_sp500``) in low memory."""
+    """Load the survivorship-checked wider US panel (``all_top1200`` or ``mid_small_ex_sp500``) in low memory.
+
+    ``with_index_companies`` adds the prices that index companies had outside their membership, and the companies that
+    joined the index after ``development_end``. Without them the panel misses future winners such as Enphase before 2021.
+    """
     check_development_end(development_end, unseal_final_test_period=unseal_final_test_period)
     panel_dir = paths.directory(panel_rel)
     sp500_bf_dir = paths.directory(sp500_backfill_rel)
     wider_dir = paths.directory(wider_rel)
     end_iso = development_end.isoformat()
 
-    roster_path = wider_dir / "roster_spans.parquet"
+    added = universe_folders(wider_dir, development_end=development_end, with_index_companies=with_index_companies)[1:]
+    later = development_end >= SEALED_PERIOD_START
+    roster_path = (added[-1] if later else wider_dir) / "roster_spans.parquet"
     selected_path = wider_dir / "selected_ciks.json"
     events_8k_path = wider_dir / "wider_8k_events.parquet"
     sectors_path = wider_dir / "cik_sectors.json"
@@ -88,7 +105,14 @@ def load_wider_universe_data(
         "wider_cik_sectors_sha256": file_sha256(sectors_path),
     }
 
-    raw_selected_ciks = tuple(sorted(json.loads(selected_path.read_text(encoding="utf-8"))["selected_ciks"]))
+    selected = set(json.loads(selected_path.read_text(encoding="utf-8"))["selected_ciks"])
+    cik_sectors = json.loads(sectors_path.read_text(encoding="utf-8"))
+    if with_index_companies:
+        left_out = json.loads((wider_dir / INDEX_COMPANIES / "cik_sectors.json").read_text(encoding="utf-8"))
+        selected, cik_sectors = selected | set(left_out), cik_sectors | left_out
+    for folder in added:
+        hashes |= {f"{folder.name}_{f.stem}_sha256": file_sha256(f) for f in sorted(folder.iterdir()) if f.is_file()}
+    raw_selected_ciks = tuple(sorted(selected))
     raw_roster_df = cast(Any, pq).read_table(roster_path, use_threads=False).to_pandas()
     roster_df, selected_ciks, roster_override_audit = apply_dated_roster_cik_overrides(
         raw_roster_df,
@@ -106,7 +130,10 @@ def load_wider_universe_data(
         roster_df=roster_df,
         panel_dir=panel_dir,
         sp500_bf_dir=sp500_bf_dir,
-        adj_dir=wider_dir / "bars_adjusted",
+        adjusted_files=[
+            *sorted((wider_dir / "bars_adjusted").glob("shard_*.parquet")),
+            *(folder / "adjusted.parquet" for folder in added),
+        ],
         warm_stitch=warm_stitch,
         development_end=development_end,
         fields=PRICE_FIELDS,
@@ -192,6 +219,7 @@ def load_wider_universe_data(
     for r_sh_path in [
         sp500_bf_dir / "bars" / "early_and_missing_raw_20180529_20240528.parquet",
         *sorted((wider_dir / "bars_raw").glob("raw_shard_*.parquet")),
+        *(folder / "raw_close.parquet" for folder in added),
     ]:
         if not r_sh_path.is_file():
             continue
@@ -242,7 +270,6 @@ def load_wider_universe_data(
     sp500_mask = np.ascontiguousarray(sp500_mask[:, keep_cols])
     release_unused_process_memory()
 
-    cik_sectors = json.loads(sectors_path.read_text(encoding="utf-8"))
     for ov_cik, ov in DATED_ROSTER_OVERRIDES_BY_VERIFIED_CIK.items():
         cik_sectors.setdefault(ov_cik, ov.sector)
     sec_per_col = [str(cik_sectors.get(c, UNKNOWN_SECTOR)) for c in selected_ciks]
@@ -285,9 +312,12 @@ def load_wider_universe_data(
     )
 
     cutoff_utc = (pd.Timestamp(development_end, tz=MARKET_TIMEZONE) + pd.Timedelta(days=1)).tz_convert("UTC")
-    sealed_start_utc = pd.Timestamp(date(2024, 5, 29), tz=MARKET_TIMEZONE).tz_convert("UTC")
+    sealed_start_utc = pd.Timestamp(SEALED_PERIOD_START, tz=MARKET_TIMEZONE).tz_convert("UTC")
     ev_frames: list[pd.DataFrame] = []
-    w_ev = cast(Any, pq).read_table(events_8k_path, use_threads=False).to_pandas()
+    w_ev = pd.concat([
+        cast(Any, pq).read_table(path, use_threads=False).to_pandas()
+        for path in (events_8k_path, *(folder / "8k_events.parquet" for folder in added))
+    ], ignore_index=True)
     if len(w_ev):
         w_ev["available_at_utc"] = pd.to_datetime(w_ev["available_at_utc"], utc=True)
         w_ev["accepted_at_utc"] = pd.to_datetime(w_ev["accepted_at_utc"], utc=True)
@@ -339,11 +369,11 @@ def load_wider_universe_data(
         extra_sources=extra_f,
         backfill_sources=sp500_bf_dir / "company_facts",
     )
-    w_facts_dir = wider_dir / "company_facts"
-    for c_id in selected_ciks:
-        pw = w_facts_dir / c_id / COMPANY_FACTS_FILE
-        if c_id not in facts_paths and pw.is_file():
-            facts_paths[c_id] = pw
+    for folder in (wider_dir, *added):
+        for c_id in selected_ciks:
+            pw = folder / "company_facts" / c_id / COMPANY_FACTS_FILE
+            if c_id not in facts_paths and pw.is_file():
+                facts_paths[c_id] = pw
 
     active_cik_map = {f"cik:{c}": c for c in selected_ciks if c in facts_paths}
     release_unused_process_memory()
@@ -367,4 +397,4 @@ def load_wider_universe_data(
     )
 
 
-__all__ = ["WIDER_UNIVERSE_DIRECTORY", "load_wider_universe_data"]
+__all__ = ["INDEX_COMPANIES", "LATER_YEARS", "WIDER_UNIVERSE_DIRECTORY", "load_wider_universe_data", "universe_folders"]

@@ -119,8 +119,4 @@ def apply_verified_spinoff_bar_adjustments(
     return audit
 
 
-__all__ = [
-    "VERIFIED_SPINOFF_ADJUSTMENTS",
-    "VerifiedSpinOffAdjustment",
-    "apply_verified_spinoff_bar_adjustments",
-]
+__all__ = ["VERIFIED_SPINOFF_ADJUSTMENTS", "VerifiedSpinOffAdjustment", "apply_verified_spinoff_bar_adjustments"]

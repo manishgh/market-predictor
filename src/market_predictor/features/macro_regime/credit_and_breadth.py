@@ -388,10 +388,6 @@ def build_causal_macro_regime_features(
 
 
 __all__ = [
-    "AdaptiveMacroStressDecision",
-    "HyOasUnit",
-    "MacroRegimeRecommendation",
-    "MacroStressConfig",
-    "build_causal_macro_regime_features",
-    "evaluate_adaptive_macro_stress",
+    "AdaptiveMacroStressDecision", "HyOasUnit", "MacroRegimeRecommendation", "MacroStressConfig",
+    "build_causal_macro_regime_features", "evaluate_adaptive_macro_stress",
 ]

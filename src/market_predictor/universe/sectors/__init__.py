@@ -7,14 +7,12 @@ from market_predictor.universe.sectors.sector_resolver import (
     classify_issuer_sector,
     classify_issuer_sector_with_basis,
     normalize_cik,
-    sic_to_sector,
 )
 from market_predictor.universe.sectors.sic_mapping import (
     EXACT_SIC_TO_SECTOR,
     GICS_SECTORS,
     SIC_RANGE_RULES,
     UNKNOWN_SECTOR,
-    VALID_SECTORS,
     ClassificationSource,
     IssuerSectorOverride,
     SectorClassification,
@@ -22,18 +20,7 @@ from market_predictor.universe.sectors.sic_mapping import (
 )
 
 __all__ = [
-    "ClassificationSource",
-    "EXACT_SIC_TO_SECTOR",
-    "GICS_SECTORS",
-    "ISSUER_SECTOR_OVERRIDES",
-    "IssuerSectorOverride",
-    "SIC_RANGE_RULES",
-    "SectorClassification",
-    "UNKNOWN_SECTOR",
-    "VALID_SECTORS",
-    "classify_issuer_sector",
-    "classify_issuer_sector_with_basis",
-    "normalize_cik",
-    "parse_sic_code",
-    "sic_to_sector",
+    "ClassificationSource", "EXACT_SIC_TO_SECTOR", "GICS_SECTORS", "ISSUER_SECTOR_OVERRIDES", "IssuerSectorOverride",
+    "SIC_RANGE_RULES", "SectorClassification", "UNKNOWN_SECTOR", "classify_issuer_sector",
+    "classify_issuer_sector_with_basis", "normalize_cik", "parse_sic_code",
 ]

@@ -28,7 +28,6 @@ GICS_SECTORS: Final[tuple[str, ...]] = (
 )
 
 UNKNOWN_SECTOR: Final[str] = "Unknown"
-VALID_SECTORS: Final[frozenset[str]] = frozenset((*GICS_SECTORS, UNKNOWN_SECTOR))
 
 ClassificationSource = Literal["dated_issuer_override", "sic_exact", "sic_range", "unknown"]
 
@@ -204,13 +203,6 @@ def parse_sic_code(sic_value: str | int | float | None) -> int | None:
 
 
 __all__ = [
-    "ClassificationSource",
-    "EXACT_SIC_TO_SECTOR",
-    "GICS_SECTORS",
-    "IssuerSectorOverride",
-    "SIC_RANGE_RULES",
-    "SectorClassification",
-    "UNKNOWN_SECTOR",
-    "VALID_SECTORS",
-    "parse_sic_code",
+    "ClassificationSource", "EXACT_SIC_TO_SECTOR", "GICS_SECTORS", "IssuerSectorOverride", "SIC_RANGE_RULES",
+    "SectorClassification", "UNKNOWN_SECTOR", "parse_sic_code",
 ]

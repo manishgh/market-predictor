@@ -2,25 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import date
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.features.macro_regime import (
-    MacroStressConfig,
-    build_causal_macro_regime_features,
-    compute_cash_carry_daily_returns,
-    evaluate_adaptive_macro_stress,
-)
-from market_predictor.features.short_interest import (
-    ShortBorrowGuardConfig,
-    build_causal_finra_short_interest_features,
-    build_causal_finra_short_volume_features,
-    evaluate_short_borrow_eligibility,
-)
+from market_predictor.features.macro_regime import MacroStressConfig, build_causal_macro_regime_features, evaluate_adaptive_macro_stress
+from market_predictor.features.short_interest import build_causal_finra_short_interest_features
 
 
 def _business_dates(start: date, count: int) -> list[date]:
@@ -163,86 +153,6 @@ def test_adaptive_macro_stress_two_of_three_confirmation_rules() -> None:
     )
 
 
-def test_sgov_cash_carry_pre_launch_nan_honesty_and_future_poison() -> None:
-    index = [
-        date(2020, 5, 26),
-        date(2020, 5, 27),
-        date(2020, 5, 28),
-        date(2020, 5, 29),
-        date(2020, 6, 1),
-        date(2020, 6, 2),
-    ]
-    series = pd.Series([np.nan, np.nan, np.nan, 100.00, 100.02, 100.05], index=index)
-
-    # Default: NO silent 0-coercion when SGOV is absent before May 29, 2020
-    res = compute_cash_carry_daily_returns(series)
-    assert res.loc[0, "cash_carry_source"] == "unavailable"
-    assert bool(res.loc[0, "sgov_available"]) is False
-    assert np.isnan(res.loc[0, "sgov_daily_return"])
-    assert np.isnan(res.loc[0, "effective_carry_return"])
-    # First trading day (2020-05-29) has close but no prior close -> still NaN return
-    assert np.isnan(res.loc[3, "sgov_daily_return"])
-    # Second trading day (2020-06-01) has exact observed return
-    assert bool(res.loc[4, "sgov_available"]) is True
-    assert res.loc[4, "cash_carry_source"] == "sgov_observed"
-    assert res.loc[4, "sgov_daily_return"] == pytest.approx(0.0002)
-
-    # Explicit fallback_daily_rate=0.0 keeps sgov_daily_return NaN and tags explicit fallback
-    res_fb = compute_cash_carry_daily_returns(series, fallback_daily_rate=0.0)
-    assert res_fb.loc[0, "cash_carry_source"] == "explicit_fallback_rate"
-    assert np.isnan(res_fb.loc[0, "sgov_daily_return"])
-    assert res_fb.loc[0, "effective_carry_return"] == pytest.approx(0.0)
-
-    # Future-poison check: poisoning 2020-06-02 produces 0.0 change on <= 2020-06-01
-    poisoned = series.copy()
-    poisoned.iloc[-1] = 250.0
-    res_p = compute_cash_carry_daily_returns(poisoned)
-    pd.testing.assert_frame_equal(res.iloc[:5], res_p.iloc[:5], check_exact=True)
-
-
-def test_finra_short_volume_causality_and_future_poison() -> None:
-    days = _business_dates(date(2024, 1, 2), 30)
-    rows = []
-    for i, d in enumerate(days):
-        # FINRA publishes at 22:00 UTC (after 20:00/21:00 UTC close)
-        avail = datetime(d.year, d.month, d.day, 22, 0, tzinfo=UTC)
-        rows.append(
-            {
-                "symbol": "AAPL",
-                "session_date": d,
-                "short_volume": 400 + 5 * i,
-                "total_volume": 1000,
-                "available_at_utc": avail,
-            }
-        )
-    df = pd.DataFrame(rows)
-
-    # Decision cutoff at 20:00 UTC on days[24] (market close) MUST NOT see days[24] FINRA volume (avail 22:00 UTC)!
-    decision_day = days[24]
-    close_cutoff = datetime(decision_day.year, decision_day.month, decision_day.day, 20, 0, tzinfo=UTC)
-    post_pub_cutoff = datetime(decision_day.year, decision_day.month, decision_day.day, 22, 30, tzinfo=UTC)
-
-    feat_at_close = build_causal_finra_short_volume_features(
-        df, decision_cutoffs={decision_day: close_cutoff}
-    )
-    assert feat_at_close.loc[0, "latest_short_vol_session_date"] == days[23]
-
-    feat_after_pub = build_causal_finra_short_volume_features(
-        df, decision_cutoffs={decision_day: post_pub_cutoff}
-    )
-    assert feat_after_pub.loc[0, "latest_short_vol_session_date"] == days[24]
-    assert np.isfinite(feat_after_pub.loc[0, "short_vol_ratio_20d"])
-    assert np.isfinite(feat_after_pub.loc[0, "short_vol_ratio_zscore_60d"])
-
-    # Future poison: corrupt every row with available_at_utc > close_cutoff
-    poisoned_df = df.copy()
-    poisoned_df.loc[poisoned_df["available_at_utc"] > close_cutoff, "short_volume"] = 999
-    feat_poisoned = build_causal_finra_short_volume_features(
-        poisoned_df, decision_cutoffs={decision_day: close_cutoff}
-    )
-    pd.testing.assert_frame_equal(feat_at_close, feat_poisoned, check_exact=True)
-
-
 def test_finra_short_interest_dissemination_causality_and_future_poison() -> None:
     si_df = pd.DataFrame(
         [
@@ -291,60 +201,6 @@ def test_finra_short_interest_dissemination_causality_and_future_poison() -> Non
             si_df.drop(columns=["dissemination_date"]),
             decision_dates=[date(2024, 5, 20)],
         )
-
-
-def test_short_borrow_guard_blocks_high_fee_squeeze_low_shares_and_missing_inputs() -> None:
-    cfg = ShortBorrowGuardConfig(
-        max_annual_borrow_fee_pct=3.5,
-        max_short_interest_pct_float=15.0,
-        min_available_shares=50_000,
-    )
-
-    ok = evaluate_short_borrow_eligibility(
-        fee_rate_pct=0.75,
-        available_shares=250_000,
-        short_interest_pct_float=4.2,
-        config=cfg,
-    )
-    assert ok.eligible is True
-    assert ok.reasons == ()
-
-    high_fee = evaluate_short_borrow_eligibility(
-        fee_rate_pct=8.5,
-        available_shares=250_000,
-        short_interest_pct_float=4.2,
-        config=cfg,
-    )
-    assert high_fee.eligible is False
-    assert any("borrow_fee_exceeds_limit" in r for r in high_fee.reasons)
-
-    crowded = evaluate_short_borrow_eligibility(
-        fee_rate_pct=1.0,
-        available_shares=250_000,
-        short_interest_pct_float=22.0,
-        config=cfg,
-    )
-    assert crowded.eligible is False
-    assert any("short_interest_crowded" in r for r in crowded.reasons)
-
-    scarce = evaluate_short_borrow_eligibility(
-        fee_rate_pct=1.0,
-        available_shares=10_000,
-        short_interest_pct_float=5.0,
-        config=cfg,
-    )
-    assert scarce.eligible is False
-    assert any("available_shares_below_minimum" in r for r in scarce.reasons)
-
-    # Fail-closed when borrow fee is None (NA in IBKR file)
-    missing = evaluate_short_borrow_eligibility(
-        fee_rate_pct=None,
-        available_shares=float("nan"),
-        short_interest_pct_float=None,
-        config=cfg,
-    )
-    assert missing.eligible is False
-    assert len(missing.reasons) == 3
 
 
 def test_macro_mapping_input_and_finra_snapshot_deduplication() -> None:

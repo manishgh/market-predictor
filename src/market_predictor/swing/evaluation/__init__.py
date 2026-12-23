@@ -1,1 +1,0 @@
-"""Swing evaluation implementations."""

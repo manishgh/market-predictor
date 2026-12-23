@@ -1,8 +1,7 @@
-"""Shared bounded memory-pressure policy for news and saved-return workloads.
+"""The one memory limit for heavy work: total system RAM strictly below 90 percent.
 
-System memory must be strictly below 90 percent, with no absolute free-memory
-floor. Preserve the 5 GiB process budget, 0.75 GiB headroom, 120-second maximum
-pause and 5-second polling used by these workloads.
+There is no per-process budget and no free-memory floor. Under pressure, work
+pauses for at most 120 seconds, polling every 5 seconds, and then stops.
 """
 from __future__ import annotations
 
@@ -17,17 +16,15 @@ from market_predictor.core.system_memory import (
     system_memory_snapshot,
     validate_system_memory_snapshot,
 )
-from market_predictor.resources import assert_memory_budget
+from market_predictor.process_memory import release_unused_process_memory
 
 MAXIMUM_SYSTEM_PAUSE_SECONDS = 120.0
 SYSTEM_MEMORY_POLL_SECONDS = 5.0
 
 
-def _used_percent(stage: str, *, reclaim_unused_memory: bool = True) -> float:
+def _used_percent(*, reclaim_unused_memory: bool = True) -> float:
     if reclaim_unused_memory:
-        assert_memory_budget(stage=stage, hard_budget_gib=5.0, headroom_gib=0.75)
-    else:
-        assert_memory_budget(stage=stage, hard_budget_gib=5.0, headroom_gib=0.75, reclaim_unused_memory=False)
+        release_unused_process_memory()
     return validate_system_memory_snapshot(system_memory_snapshot()).used_percent
 
 
@@ -42,12 +39,11 @@ def _event(event: str, stage: str, used: float, elapsed: float) -> None:
 def guard(stage: str = "news source links", *, reclaim_unused_memory: bool = True) -> None:
     """Pause only valid system pressure; callers retain their lease and transaction.
 
-    No caller data work runs during the bounded wait. Invalid measurements and
-    process-budget failures propagate immediately, including during a pause.
-    Opting out skips only initial explicit reclamation. Every pressure poll
-    retains full reclamation and every process/system measurement and refusal.
+    No caller data work runs during the bounded wait. Invalid measurements
+    propagate immediately, including during a pause. Opting out skips only the
+    initial explicit reclamation; every pressure poll still reclaims and measures.
     """
-    used = _used_percent(stage) if reclaim_unused_memory else _used_percent(stage, reclaim_unused_memory=False)
+    used = _used_percent(reclaim_unused_memory=reclaim_unused_memory)
     if used < MAXIMUM_SYSTEM_USED_PERCENT:
         return
     started = time.monotonic()
@@ -63,7 +59,7 @@ def guard(stage: str = "news source links", *, reclaim_unused_memory: bool = Tru
                 f"within {MAXIMUM_SYSTEM_PAUSE_SECONDS:g} seconds"
             )
         time.sleep(min(SYSTEM_MEMORY_POLL_SECONDS, deadline - now))
-        used = _used_percent(stage)
+        used = _used_percent()
         now = time.monotonic()
         if used < MAXIMUM_SYSTEM_USED_PERCENT and now <= deadline:
             _event("resume", stage, used, now - started)

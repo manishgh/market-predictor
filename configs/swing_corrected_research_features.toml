@@ -1,5 +1,0 @@
-schema_version = "market_predictor.corrected_research_features"
-outcome_source_config = { path = "configs/swing_corrected_outcomes.toml", sha256 = "2be2077ae44a1cddfb02feeac139a23246f481d9159455955a956fd94ecbecdf" }
-strategy_contract = { path = "configs/edge_rebuild_strategy_contract.toml", sha256 = "428fa7c5580c91e3b1736c929d33a19d6baba30d376a3fca90ab21f32f52f860" }
-adjusted_plan_authority = { path = "data/research/swing_initial_fit_adjusted_price_requirements/_authority.json", sha256 = "2c1e5d141e5f17f93f0977c2a98e3f69aa7751425b6e23bb583ede3f08a64d73" }
-adjusted_archive_authority = { path = "data/raw/swing_initial_fit_adjusted_canonical/_authority.json", sha256 = "e1095ace476c4bca02511b857be5b377e99dee224936751c92915150ad4dcabc" }

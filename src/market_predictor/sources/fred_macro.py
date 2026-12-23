@@ -232,10 +232,6 @@ class FredMacroSource:
         resolved = settings or get_settings()
         return cls(api_key=resolved.fred_api_key_value)
 
-    @property
-    def uses_api_key(self) -> bool:
-        return self._api_key is not None
-
     def fetch_series(
         self,
         series_id: str,
@@ -315,14 +311,6 @@ class FredMacroSource:
 
 
 __all__ = [
-    "FRED_API_OBSERVATIONS_URL",
-    "FRED_GRAPH_CSV_URL",
-    "FredMacroSource",
-    "FredObservation",
-    "FredSeriesFetchResult",
-    "parse_fred_api_observations",
-    "parse_fred_csv",
-    "redact_fred_secret",
-    "redact_fred_url",
-    "shift_xnys_sessions",
+    "FRED_API_OBSERVATIONS_URL", "FRED_GRAPH_CSV_URL", "FredMacroSource", "FredObservation", "FredSeriesFetchResult",
+    "parse_fred_api_observations", "parse_fred_csv", "redact_fred_secret", "redact_fred_url", "shift_xnys_sessions",
 ]

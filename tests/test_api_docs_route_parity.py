@@ -21,6 +21,9 @@ EXPECTED_DOCUMENTED_V1_ROUTES: tuple[str, ...] = (
     "/v1/research/cohorts/predict",
     "/v1/research/cohorts/latest-shadow",
     "/v1/research/cohorts/monitor",
+    "/v1/research/predictions",
+    "/v1/research/predictions/earnings",
+    "/v1/research/predictions/models",
 )
 
 RETIRED_V1_ROUTES: tuple[str, ...] = (

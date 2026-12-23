@@ -164,7 +164,4 @@ def collect_finra_short_interest(
     )
 
 
-__all__ = [
-    "collect_finra_daily_short_volume",
-    "collect_finra_short_interest",
-]
+__all__ = ["collect_finra_daily_short_volume", "collect_finra_short_interest"]

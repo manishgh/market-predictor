@@ -286,35 +286,3 @@ FDA_CLINICAL_NEG_RE: Final[re.Pattern[str]] = re.compile(
     r"unfavorable\s+review|deficiencies\s+identified)\b",
     re.IGNORECASE,
 )
-
-BINARY_SIGNAL_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
-    ("signal:fda_review_or_pdufa", re.compile(r"\b(?:fda|pdufa)\b", re.IGNORECASE)),
-    ("signal:advisory_committee_odac", re.compile(r"\b(?:advisory\s+committee|adcom|odac)\b", re.IGNORECASE)),
-    (
-        "signal:phase2_phase3_clinical_readout",
-        re.compile(
-            r"\b(?:phase\s*(?:2|3|ii|iii|2\/3|2a|2b|3a|3b)|phase\s+(?:two|three)|"
-            r"clinical\s+trial(?:\s+(?:readout|results|data|update))?|"
-            r"pivotal\s+(?:trial|study|readout|data)|topline\s+(?:data|results|readout)|primary\s+endpoint)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "signal:bla_nda_filing",
-        re.compile(
-            r"\b(?:s?bla|s?nda|biologics\s+license\s+application|new\s+drug\s+application)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "signal:complete_response_letter_or_clinical_hold",
-        re.compile(r"\b(?:complete\s+response\s+letter|crl|clinical\s+hold|refusal\s+to\s+file)\b", re.IGNORECASE),
-    ),
-)
-
-
-def match_binary_fda_signals(text: str) -> list[str]:
-    """Return ordered binary clinical/FDA risk signal tags matched in ``text``."""
-    if not text.strip():
-        return []
-    return [tag for tag, pattern in BINARY_SIGNAL_PATTERNS if pattern.search(text)]

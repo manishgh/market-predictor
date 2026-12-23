@@ -260,46 +260,6 @@ class HttpClient:
                     response.close()
         raise RuntimeError(_http_error_message(method, url, last_error)) from last_error
 
-    def post_json_with_headers(
-        self,
-        url: str,
-        *,
-        payload: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-        retries: int = 3,
-        pause: float = 1.0,
-    ) -> tuple[Any, dict[str, str]]:
-        last_error: Exception | None = None
-        for attempt in range(retries):
-            try:
-                self._before_request()
-                response = self.session.post(
-                    url,
-                    json=payload or {},
-                    headers=headers,
-                    timeout=self.timeout,
-                )
-                self._after_response(response)
-                if self._is_retriable(response.status_code) and attempt < retries - 1:
-                    time.sleep(
-                        _retry_delay(
-                            response,
-                            attempt=attempt,
-                            pause=pause,
-                        )
-                    )
-                    continue
-                response.raise_for_status()
-                return response.json(), dict(response.headers)
-            except requests.RequestException as exc:
-                last_error = exc
-                status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
-                if status is not None and not self._is_retriable(status):
-                    break
-                if attempt < retries - 1:
-                    time.sleep(pause * (2**attempt) + random.uniform(0.0, pause))
-        raise RuntimeError(_http_error_message("POST", url, last_error)) from last_error
-
 
 def _retry_delay(
     response: requests.Response,

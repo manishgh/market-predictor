@@ -13,18 +13,11 @@ from market_predictor.catalysts.issuer_events.catalyst_decay import (
 )
 from market_predictor.catalysts.issuer_events.news_classifier import NewsArticleRecord
 from market_predictor.cohorts.shadow.live_catalyst_decay import enrich_news_summaries_with_decay
-from market_predictor.cohorts.shadow.live_cohort_scorers import score_catalyst_earnings_live
-from market_predictor.cohorts.shadow.live_data_loader import LiveSnapshotInputs
 from market_predictor.cohorts.shadow.live_market_metrics import (
-    LiveTickerMetrics,
     summarize_causal_news_by_ticker,
 )
-from market_predictor.cohorts.shadow.live_risk_guards_loader import LiveMacroState
-from market_predictor.cohorts.shadow.market_context import market_context
 from market_predictor.core.calendar import resolve_xnys_session_clock
 from market_predictor.features.signals.catalyst_signal import evaluate_catalyst_news_signal
-from market_predictor.features.signals.technical_signal import TechnicalSignal
-from market_predictor.features.signals.two_signal_evaluator import combine_two_signals
 
 DEC_17 = date(2026, 12, 17)
 CUTOFF_DEC17 = resolve_xnys_session_clock(DEC_17).session_close_utc.astimezone(UTC)
@@ -176,74 +169,6 @@ def test_slow_pead_earnings_beat_not_inverted_while_structural_dilution_never_wa
     assert sig.state == "NEGATIVE_SELL"
 
 
-def test_mu_and_nke_dec17_end_to_end_replay() -> None:
-    """MU absorbed downgrade + Apple deal stays BUY; NKE speculative miss is ignored while real miss sells."""
-    t_prev = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
-    t_day = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
-    articles = [
-        _article("m1", "MU", "Wells Fargo downgrades Micron to Equalweight on supply concerns", t_prev),
-        _article("m2", "MU", "Wedbush cuts price target on MU to $1,200, maintains Outperform", t_day),
-        _article(
-            "m3", "MU",
-            "Micron and Apple expand strategic partnership with $8.5 billion purchase commitment",
-            t_day,
-        ),
-        _article("n1", "NKE", "Oppenheimer anticipates an earnings miss for Nike ahead of Q2 results", t_day),
-        _article("n2", "NKE", "Telsey maintains Hold, reduces price target on Nike to $35", t_day),
-    ]
-    bars = pd.DataFrame([
-        {"symbol": tk, "date": d, "available_at_utc": resolve_xnys_session_clock(d).session_close_utc,
-         "open": p, "high": p * 1.02, "low": p * 0.98, "close": p, "volume": 1e6}
-        for tk, prices in (
-            ("MU", [100.0, 95.0, 104.5]),
-            ("NVDA", [100.0, 100.0, 103.0]),
-            ("AMD", [100.0, 100.0, 102.0]),
-            ("AVGO", [100.0, 100.0, 102.5]),
-            ("NKE", [33.5, 33.6, 33.85]),
-            ("SPY", [100.0, 100.0, 102.9]),
-        )
-        for d, p in zip((date(2026, 12, 15), date(2026, 12, 16), DEC_17), prices, strict=True)
-    ])
-    industries = {"MU": "semiconductors", "NVDA": "semiconductors", "AMD": "semiconductors", "AVGO": "semiconductors", "NKE": "footwear"}
-    raw_news = summarize_causal_news_by_ticker(articles, decision_cutoff_utc=CUTOFF_DEC17)
-    enriched = enrich_news_summaries_with_decay(
-        raw_news, bars_df=bars, industries=industries, decision_date=DEC_17, cutoff_utc=CUTOFF_DEC17,
-    )
-
-    mu = enriched["MU"]
-    assert mu.decay_summary is not None
-    assert mu.hard_negative_news_flag is False
-    assert mu.soft_negative_news_weight is not None and mu.soft_negative_news_weight < 0.50
-    assert mu.net_decayed_catalyst_score is not None and mu.net_decayed_catalyst_score > 0.5
-    dg_ev = next(e for e in mu.decay_summary.scored_events if e.category == "analyst_downgrade")
-    assert dg_ev.benchmark_used == "industry_peers"
-    assert dg_ev.relative_recovery is True
-
-    tech_buy = TechnicalSignal(score=0.9, momentum_rank_pct=0.92, above_sma50=True, above_sma200=True, action="BUY", reason="Strong trend")
-    mu_cat = evaluate_catalyst_news_signal(
-        negative_news_flag=mu.negative_news_flag,
-        positive_news_flag=mu.positive_news_flag,
-        hard_negative_news_flag=mu.hard_negative_news_flag,
-        soft_negative_news_weight=mu.soft_negative_news_weight,
-        absorbed_catalyst_reasons=mu.decay_summary.absorbed_reasons,
-    )
-    assert mu_cat.state == "POSITIVE"
-    assert combine_two_signals(tech_buy, mu_cat).combined_action == "BUY"
-
-    ctx = market_context(
-        {"MU": 0.045, "NVDA": 0.03, "AMD": 0.02, "AVGO": 0.025, "SPY": 0.029},
-        industries,
-        enriched,
-        cutoff=CUTOFF_DEC17,
-    )
-    assert ctx["MU"]["signal"] == "positive_market_and_catalysts"
-    assert ctx["MU"]["catalyst_decay"] is not None
-
-    nke = enriched["NKE"]
-    assert nke.hard_negative_news_flag is False
-    assert nke.soft_negative_news_weight == pytest.approx(0.0)
-
-
 def test_strict_causality_future_poison_is_ignored() -> None:
     """Mutating bars or articles strictly after cutoff_utc must yield bit-for-bit identical output."""
     t_prev = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
@@ -298,73 +223,6 @@ def test_stale_news_beyond_5d_does_not_trigger_hard_sell_override() -> None:
         absorbed_catalyst_reasons=summary.absorbed_reasons,
     )
     assert sig.state == "NEUTRAL"
-
-
-def test_live_earnings_scorer_ignores_absorbed_downgrade_but_vetoes_guidance_cut() -> None:
-    """An absorbed prior downgrade must not veto a fresh Big Double Beat; a guidance cut still vetoes."""
-    t_prev = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)
-    t_day = datetime(2026, 12, 17, 13, 0, tzinfo=UTC)
-    articles = [
-        _article("dg1", "MU", "Wells Fargo downgrades Micron to Sell", t_prev),
-        _article(
-            "beat1", "MU",
-            "Micron reports Q1 EPS of $2.50 beating $2.00 estimate by 25%, revenue beats by 8% and raises guidance",
-            t_day,
-        ),
-        _article("cut1", "NKE", "Nike misses Q2 earnings and cuts full-year guidance", t_day),
-    ]
-    bars = pd.DataFrame([
-        {"symbol": tk, "date": d, "available_at_utc": resolve_xnys_session_clock(d).session_close_utc, "close": p}
-        for tk, prices in (("MU", [100.0, 94.0, 108.0]), ("NKE", [40.0, 40.0, 36.0]), ("SPY", [100.0, 100.0, 101.0]))
-        for d, p in zip((date(2026, 12, 15), date(2026, 12, 16), DEC_17), prices, strict=True)
-    ])
-    enriched = enrich_news_summaries_with_decay(
-        summarize_causal_news_by_ticker(articles, decision_cutoff_utc=CUTOFF_DEC17),
-        bars_df=bars, industries={}, decision_date=DEC_17, cutoff_utc=CUTOFF_DEC17,
-    )
-    metrics = {
-        "MU": LiveTickerMetrics(
-            ref_close_usd=108.0, median_dollar_volume_20d=2e9, atr_14_pct=0.04,
-            above_sma50=True, above_sma200=True, day1_gap_pct=0.06,
-            day1_intraday_follow_through=0.01, day1_close_location=0.80,
-            day1_high_usd=109.0, day1_low_usd=105.0, day1_midpoint_usd=107.0,
-            bars_available=True, has_decision_day_bar=True,
-        ),
-        "NKE": LiveTickerMetrics(
-            ref_close_usd=36.0, median_dollar_volume_20d=1e9, atr_14_pct=0.04,
-            above_sma50=False, above_sma200=False, day1_gap_pct=-0.08,
-            day1_intraday_follow_through=-0.02, day1_close_location=0.15,
-            bars_available=True, has_decision_day_bar=True,
-        ),
-    }
-    inputs = LiveSnapshotInputs(
-        decision_date=DEC_17, intended_entry_date=date(2026, 12, 18),
-        prior_session_date=date(2026, 12, 16), session_after_entry_date=date(2026, 12, 21),
-        screener_df=pd.DataFrame(), screener_audit={}, sp500_tickers=frozenset({"MU", "NKE"}),
-        sp500_meta={}, excluded_tickers=frozenset(), exclusions_sha256=None,
-        macro_state=LiveMacroState(
-            decision_date=DEC_17, available=True, reason="ok", input_sha256={"test": "0" * 64},
-            vix_backwardation=False, macro_2of3_stress=False,
-        ),
-        finra_dtc_by_symbol={}, finra_dtc_veto_symbols=frozenset(), finra_audit={},
-        metrics_by_ticker=metrics, news_by_ticker=enriched, bars_source="test", bars_audit={},
-    )
-    screener = {
-        "MU": {
-            "earnings_date": "2026-12-17", "earnings_session": "BMO",
-            "sector": "Technology", "industry": "Semiconductors", "eps_surprise_pct": 18.0,
-        },
-        "NKE": {
-            "earnings_date": "2026-12-17", "earnings_session": "BMO",
-            "sector": "Consumer Cyclical", "industry": "Footwear", "eps_surprise_pct": -12.0,
-        },
-    }
-    scored, _ = score_catalyst_earnings_live(inputs, top_k=5, screener_by_tk=screener)
-    by_tk = {r["ticker"]: r for r in scored}
-    assert by_tk["MU"]["combined_signal_action"] in {"BUY_POST_EARNINGS_DRIFT", "BUY_PULLBACK_EARNINGS_CONFIRMATION"}
-    assert by_tk["MU"]["catalyst_news_signal"]["state"] == "POSITIVE"
-    assert by_tk["NKE"]["combined_signal_action"] == "VETO_NEGATIVE_CATALYST"
-    assert by_tk["NKE"]["catalyst_news_signal"]["state"] == "NEGATIVE_SELL"
 
 
 def test_decay_bars_reject_naive_timestamps_and_accept_mixed_iso8601_precision() -> None:

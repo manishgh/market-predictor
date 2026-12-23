@@ -13,15 +13,14 @@ import json
 import os
 import shutil
 import threading
-import tomllib
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -43,15 +42,10 @@ from market_predictor.canonical.store import (
     write_canonical_artifact,
 )
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.sources.http import _DEFAULT_MAXIMUM_BODY_BYTES, HttpByteResponse, HttpClient
 from market_predictor.sources.sec import (
     SecFilingHistory,
-    SecFilingRecord,
     SecRawResponse,
-    SecSource,
     SecSourceResponseError,
-    _filing_record,
-    _rows,
 )
 
 SEC_COLLECTION_SCHEMA: Final = "edge_rebuild.sec_filing_collection"
@@ -167,30 +161,6 @@ class SecHistorySource(Protocol):
 
 
 Clock = Callable[[], datetime]
-
-
-def load_sec_filing_collection_config(path: Path) -> SecFilingCollectionConfig:
-    try:
-        payload = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise DataReadinessError(f"SEC filing config is unreadable: {path}") from exc
-    section = payload.get("sec_filings")
-    if not isinstance(section, dict):
-        raise DataReadinessError("SEC filing config requires [sec_filings]")
-    try:
-        config = SecFilingCollectionConfig(
-            start_date=date.fromisoformat(str(section.get("start_date", DEFAULT_START_DATE))),
-            end_date=date.fromisoformat(str(section.get("end_date", DEFAULT_END_DATE))),
-            forms=tuple(str(value) for value in section.get("forms", DEFAULT_FORMS)),
-            max_workers=int(section.get("max_workers", 2)),
-            requests_per_second=float(section.get("requests_per_second", 6.0)),
-            forbidden_cooldown_seconds=float(section.get("forbidden_cooldown_seconds", 600.0)),
-            rate_limit_cooldown_seconds=float(section.get("rate_limit_cooldown_seconds", 60.0)),
-            dissemination_lag_minutes=int(section.get("dissemination_lag_minutes", 5)),
-        )
-    except (TypeError, ValueError) as exc:
-        raise DataReadinessError("SEC filing config contains invalid values") from exc
-    return validate_sec_filing_collection_config(config)
 
 
 def validate_sec_filing_collection_config(config: SecFilingCollectionConfig) -> SecFilingCollectionConfig:
@@ -555,160 +525,6 @@ def load_sec_filing_collection(directory: Path) -> SecFilingCollection:
     ):
         raise DataReadinessError("SEC collection row lineage does not verify")
     return SecFilingCollection(directory, events, coverage, inventory, manifest, authority)
-
-
-@dataclass(frozen=True, slots=True)
-class ReplayedSecIssuer:
-    """One issuer's filings re-derived from its saved responses by the unchanged SEC client."""
-
-    cik: str
-    history: SecFilingHistory
-    events: pd.DataFrame
-
-
-def _payload(response: SecRawResponse) -> Mapping[str, Any]:
-    if (response.content_encoding or "identity").lower() != "identity":
-        raise DataReadinessError("SEC saved submissions responses must be identity encoded")
-    payload = json.loads(response.body)
-    if not isinstance(payload, Mapping):
-        raise DataReadinessError("SEC saved submissions response is not an object")
-    return payload
-
-
-def saved_filings(history: SecFilingHistory) -> dict[str, tuple[SecFilingRecord, Mapping[str, object]]]:
-    """Every saved submissions row by accession, whatever its form or date, with its raw fields.
-
-    Record acceptance is the API's label, not yet a clock. An accession saved on several pages
-    must carry identical content.
-    """
-    rows: dict[str, tuple[SecFilingRecord, Mapping[str, object]]] = {}
-    for name, response in zip(history.submission_files, history.raw_responses, strict=True):
-        section: Any = _payload(response)
-        section = section.get("filings", section)
-        if isinstance(section, Mapping) and "recent" in section:
-            section = section["recent"]
-        for row in _rows(section, expected_count=None, source_name=name):
-            record = _filing_record(row, ticker=history.ticker, cik=history.cik, company_name=history.company_name,
-                                    submission_file=name)
-            seen = rows.get(record.accession_number)
-            if seen is not None and seen[0].raw_sha256 != record.raw_sha256:
-                raise DataReadinessError(f"SEC saved pages disagree on accession {record.accession_number}")
-            rows.setdefault(record.accession_number, (record, row))
-    return rows
-
-
-def unsaved_submission_pages(history: SecFilingHistory, day: date) -> list[str]:
-    """Older submissions pages listing filings dated `day` that were never fetched; their rows are unknown."""
-    listed: list[Mapping[str, Any]] = []
-    for response in history.raw_responses:
-        section = _payload(response).get("filings")
-        if isinstance(section, Mapping):
-            listed += [descriptor for descriptor in section.get("files", []) if isinstance(descriptor, Mapping)]
-    saved = set(history.submission_files)
-    return sorted(str(descriptor["name"]) for descriptor in listed
-                  if date.fromisoformat(str(descriptor["filingFrom"])) <= day <= date.fromisoformat(str(descriptor["filingTo"]))
-                  and str(descriptor["name"]) not in saved)
-
-
-class _ArchivedSecClient(HttpClient):
-    """Serve one issuer's saved EDGAR bodies with their recorded metadata; an unsaved URL fails."""
-
-    def __init__(self, archive: zipfile.ZipFile, responses: pd.DataFrame) -> None:
-        super().__init__(user_agent="market-predictor/sec-archive-replay")
-        if responses["requested_url"].duplicated().any():
-            raise DataReadinessError("SEC raw responses repeat a requested URL")
-        self._archive = archive
-        self._responses = {str(row.requested_url): row for row in responses.itertuples(index=False)}
-        self.served: list[str] = []
-
-    def get_bytes_with_metadata(
-        self,
-        url: str,
-        *,
-        params: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
-        retries: int = 3,
-        pause: float = 1.0,
-        maximum_body_bytes: int = _DEFAULT_MAXIMUM_BODY_BYTES,
-        allow_redirects: bool = True,
-        raise_for_status: bool = True,
-    ) -> HttpByteResponse:
-        row = self._responses.get(url)
-        if row is None or params:
-            raise RuntimeError(f"SEC response was not archived: {url}")
-        body = self._archive.read(str(row.archive_member))
-        if len(body) != int(row.body_length) or hashlib.sha256(body).hexdigest() != str(row.body_sha256):
-            raise DataReadinessError("SEC raw response body does not verify")
-        if len(body) > maximum_body_bytes:
-            raise RuntimeError(f"SEC archived response exceeds maximum_body_bytes: {url}")
-        self.served.append(url)
-        recorded = json.loads(str(row.safe_headers_json))
-        return HttpByteResponse(
-            body=body,
-            requested_url=str(row.requested_url),
-            final_url=str(row.final_url),
-            redirect_chain=(),
-            status_code=int(row.status_code),
-            retrieved_at_utc=pd.Timestamp(row.retrieved_at_utc).to_pydatetime(),
-            content_type=_optional_text(row.content_type),
-            content_encoding=_optional_text(row.content_encoding),
-            etag=_optional_text(row.etag),
-            last_modified=_optional_text(row.last_modified),
-            body_length=len(body),
-            sha256=str(row.body_sha256),
-            body_representation="http_entity_encoded",
-            safe_headers=tuple(sorted((str(key), str(value)) for key, value in recorded.items())),
-        )
-
-
-def replay_sec_filing_collection(collection: SecFilingCollection,
-                                 source: Callable[[HttpClient], SecSource]) -> Iterator[ReplayedSecIssuer]:
-    """Re-derive each issuer's filings, one at a time, from its saved responses only.
-
-    `source` builds the unchanged SEC client around the archive-serving HTTP client.
-
-    The unchanged client walk decides which saved pages overlap the window, reconciles each
-    older page with its ``filingCount`` and rejects conflicting duplicates. Its records must
-    equal the canonical events, every saved response must be served, and the response set
-    must reproduce the recorded hash, so an unsaved overlapping page fails as an unarchived URL.
-    """
-    request = collection.manifest.get("request")
-    if not isinstance(request, Mapping):
-        raise DataReadinessError("SEC filing collection request is malformed")
-    start = pd.Timestamp(str(request["requested_start_utc"])).to_pydatetime()
-    end = pd.Timestamp(str(request["requested_end_utc"])).to_pydatetime()
-    forms = {str(form) for form in request["forms"]}
-    by_issuer = {str(cik): frame for cik, frame in collection.events.groupby(collection.events["sec_cik"].astype(str))}
-    responses_by_issuer = {str(cik): frame for cik, frame in
-                           collection.raw_inventory.groupby(collection.raw_inventory["sec_cik"].astype(str))}
-    with zipfile.ZipFile(collection.directory / "raw_responses.zip") as archive:
-        for coverage in collection.source_collections.sort_values("sec_cik", kind="stable").itertuples(index=False):
-            cik = str(coverage.sec_cik)
-            responses = responses_by_issuer.get(cik, collection.raw_inventory.iloc[:0])
-            client = _ArchivedSecClient(archive, responses)
-            try:
-                history = source(client).fetch_cik_filing_history(
-                    cik, start, end, forms=forms, ticker_hint=str(coverage.ticker))
-            except SecSourceResponseError as exc:
-                raise DataReadinessError(f"SEC saved responses do not replay for {cik}: {exc}") from exc
-            finally:
-                client.session.close()
-            issuer = by_issuer.get(cik, collection.events.iloc[:0])
-            replayed = sorted((filing.accession_number, filing.raw_sha256, filing.form, pd.Timestamp(filing.accepted_at_utc))
-                              for filing in history.filings)
-            expected = sorted(zip(issuer["accession_number"].astype(str), issuer["raw_sha256"].astype(str),
-                                  issuer["sec_form"].astype(str), pd.to_datetime(issuer["accepted_at_utc"], utc=True), strict=True))
-            if replayed != expected:
-                raise DataReadinessError(f"SEC replayed filings differ from canonical events for {cik}")
-            if (sorted(client.served) != sorted(responses["requested_url"].astype(str))
-                    or _response_set_sha256(history.raw_responses) != str(coverage.response_sha256)
-                    or list(history.submission_files) != json.loads(str(coverage.submission_files_json))):
-                raise DataReadinessError(f"SEC replayed responses differ from the saved inventory for {cik}")
-            yield ReplayedSecIssuer(cik, history, issuer)
-
-
-def _optional_text(value: object) -> str | None:
-    return None if value is None or (not isinstance(value, str) and pd.isna(value)) else str(value)
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,20 +15,10 @@ from market_predictor.catalysts.sec_filings.content_features import (
     SecFilingRecord,
 )
 from market_predictor.cohorts.training.contracts import (
-    PRIMARY_MIDCAP_PORTFOLIO_KEY,
-    STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
-    CrossSectionalDataset,
     FloatArray,
     _decision_cutoff_for_session,
     _session_date_objects,
     _session_iso_strings,
-)
-from market_predictor.features.panel import ResearchPanel
-from market_predictor.modeling.portfolio import (
-    CostModel,
-    ScheduledPosition,
-    SleeveConfig,
-    compute_causal_atr14_pct_matrix,
 )
 
 ADVERSE_MIDHOLD_SEC_FORMS: frozenset[str] = frozenset(
@@ -36,32 +26,50 @@ ADVERSE_MIDHOLD_SEC_FORMS: frozenset[str] = frozenset(
 )
 
 
-def extract_dataset_decision_atr14_pct(
-    panel: ResearchPanel,
-    dataset: CrossSectionalDataset,
+def compute_causal_atr14_pct_matrix(
+    high: FloatArray,
+    low: FloatArray,
+    close: FloatArray,
     *,
     window: int = 14,
 ) -> FloatArray:
-    """Return strictly causal ``ATR(window)%`` observed on each row's ``decision_date`` (never ``entry_date``)."""
-    atr_mat = compute_causal_atr14_pct_matrix(
-        panel.high.astype(np.float64),
-        panel.low.astype(np.float64),
-        panel.close.astype(np.float64),
-        window=window,
-    )
-    session_isos = _session_iso_strings(panel.sessions)
-    sess_to_row = {iso: idx for idx, iso in enumerate(session_isos)}
-    sid_to_col = {sid: idx for idx, sid in enumerate(panel.security_ids)}
+    """Compute strictly causal ``window``-session Average True Range divided by closing price ``[n_sess, n_sec]``."""
+    if high.shape != close.shape or low.shape != close.shape or close.ndim != 2:
+        raise ValueError("high, low, and close must share the same 2D (n_sessions, n_securities) shape")
+    n_sess, n_sec = close.shape
+    atr_pct = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+    if n_sess < window or n_sec == 0:
+        return atr_pct
 
-    out = np.full(dataset.n_rows, np.nan, dtype=np.float64)
-    for row_idx, (dec_iso, sid) in enumerate(
-        zip(dataset.decision_dates, dataset.security_ids, strict=True)
-    ):
-        r_i = sess_to_row.get(dec_iso)
-        c_i = sid_to_col.get(sid)
-        if r_i is not None and c_i is not None:
-            out[row_idx] = atr_mat[r_i, c_i]
-    return out
+    tr = np.full((n_sess, n_sec), np.nan, dtype=np.float64)
+    valid0 = np.isfinite(high[0]) & np.isfinite(low[0]) & np.isfinite(close[0]) & (close[0] > 0.0) & (high[0] >= low[0])
+    tr[0] = np.where(valid0, high[0] - low[0], np.nan)
+
+    if n_sess > 1:
+        prev_c = close[:-1]
+        cur_h = high[1:]
+        cur_l = low[1:]
+        valid = (
+            np.isfinite(cur_h)
+            & np.isfinite(cur_l)
+            & np.isfinite(prev_c)
+            & (prev_c > 0.0)
+            & (cur_h >= cur_l)
+        )
+        hl = cur_h - cur_l
+        hpc = np.abs(cur_h - prev_c)
+        lpc = np.abs(cur_l - prev_c)
+        tr[1:] = np.where(valid, np.maximum(hl, np.maximum(hpc, lpc)), np.nan)
+
+    tr_sum = np.cumsum(np.where(np.isfinite(tr), tr, 0.0), axis=0)
+    tr_cnt = np.cumsum(np.isfinite(tr).astype(np.int32), axis=0)
+    for t_idx in range(window - 1, n_sess):
+        win_sum = tr_sum[t_idx] - (tr_sum[t_idx - window] if t_idx >= window else 0.0)
+        win_cnt = tr_cnt[t_idx] - (tr_cnt[t_idx - window] if t_idx >= window else 0)
+        ok = (win_cnt >= window) & np.isfinite(close[t_idx]) & (close[t_idx] > 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            atr_pct[t_idx] = np.where(ok, (win_sum / float(window)) / close[t_idx], np.nan)
+    return atr_pct
 
 
 def build_causal_adverse_filing_exit_keys(
@@ -109,152 +117,4 @@ def build_causal_adverse_filing_exit_keys(
     return frozenset(keys)
 
 
-def build_midcap_guarded_portfolio_specs(
-    *,
-    model_name: str,
-    candidates: list[ScheduledPosition],
-    macro_park_entry_dates: frozenset[str],
-    cost_alpaca_realistic: CostModel,
-    cost_cs_stress: CostModel,
-    has_atr_stop: bool,
-    has_adverse_filing_exit: bool,
-) -> list[tuple[str, str, list[ScheduledPosition], SleeveConfig, frozenset[str], CostModel]]:
-    """Build SPY-parked and Cash-parked 100% Mid-Cap Standalone + Core 70/30 reference specs."""
-    atr_mult = 3.0 if has_atr_stop else None
-    stop_note = ", causal 3.0x ATR(14) stop," if has_atr_stop else ""
-    filing_note = " and mid-hold SEC dilutive/4.02 exit" if has_adverse_filing_exit else ""
-
-    spy_active_cfg = SleeveConfig(
-        initial_capital_usd=10_000.0,
-        idle_mode="spy",
-        core_spy_weight=0.0,
-        max_names=15,
-        max_single_name_weight=0.08,
-        max_binary_biotech_weight=0.0,
-        overlapping_tranches=1,
-        hold_rank_buffer=50,
-        stop_loss_atr_multiple=atr_mult,
-        enable_mid_hold_adverse_filing_exit=has_adverse_filing_exit,
-    )
-    spy_nostop_cfg = SleeveConfig(
-        initial_capital_usd=10_000.0,
-        idle_mode="spy",
-        core_spy_weight=0.0,
-        max_names=15,
-        max_single_name_weight=0.08,
-        max_binary_biotech_weight=0.0,
-        overlapping_tranches=1,
-        hold_rank_buffer=50,
-    )
-    cash_active_cfg = SleeveConfig(
-        initial_capital_usd=10_000.0,
-        idle_mode="cash",
-        core_spy_weight=0.0,
-        max_names=15,
-        max_single_name_weight=0.08,
-        max_binary_biotech_weight=0.0,
-        overlapping_tranches=1,
-        hold_rank_buffer=50,
-        enable_mid_tranche_regime_exit=True,
-        stop_loss_atr_multiple=atr_mult,
-        enable_mid_hold_adverse_filing_exit=has_adverse_filing_exit,
-    )
-    core_ref_cfg = SleeveConfig(
-        initial_capital_usd=10_000.0,
-        idle_mode="spy",
-        core_spy_weight=0.70,
-        max_names=15,
-        max_single_name_weight=0.05,
-        max_binary_biotech_weight=0.0,
-        overlapping_tranches=1,
-        hold_rank_buffer=50,
-    )
-
-    specs: list[tuple[str, str, list[ScheduledPosition], SleeveConfig, frozenset[str], CostModel]] = [
-        (
-            PRIMARY_MIDCAP_PORTFOLIO_KEY,
-            (
-                f"100% Mid-Cap Standalone ($2B floor, {model_name}, hold_rank_buffer=50) "
-                f"with causal Macro 2-of-3 -> SPY shield, fail-closed FINRA DTC <= 10d guard{stop_note}"
-                f"{filing_note} at realistic Alpaca execution costs ($0 commission + 5 bps slippage/side)."
-            ),
-            candidates,
-            spy_active_cfg,
-            macro_park_entry_dates,
-            cost_alpaca_realistic,
-        ),
-        (
-            STRESS_25BPS_MIDCAP_PORTFOLIO_KEY,
-            (
-                f"100% Mid-Cap Standalone ($2B floor, {model_name}, hold_rank_buffer=50) "
-                f"with causal Macro 2-of-3 -> SPY shield, fail-closed FINRA DTC <= 10d guard{stop_note}"
-                f"{filing_note} at conservative 25 bps/side stress costs."
-            ),
-            candidates,
-            spy_active_cfg,
-            macro_park_entry_dates,
-            cost_cs_stress,
-        ),
-    ]
-    if has_atr_stop or has_adverse_filing_exit:
-        specs.extend(
-            [
-                (
-                    "standalone_midcap_no_stop_macro_2of3_spy_alpaca_5bps",
-                    (
-                        f"Reference un-stopped 100% Mid-Cap Standalone ($2B floor, {model_name}, hold_rank_buffer=50) "
-                        "with causal Macro 2-of-3 -> SPY shield and FINRA DTC <= 10d guard (5 bps/side)."
-                    ),
-                    candidates,
-                    spy_nostop_cfg,
-                    macro_park_entry_dates,
-                    cost_alpaca_realistic,
-                ),
-                (
-                    "standalone_midcap_macro_2of3_cash_midtranche_atr_stop_alpaca_5bps",
-                    (
-                        f"100% Mid-Cap + Pure Cash ($2B floor, {model_name}, hold_rank_buffer=50, zero SPY) "
-                        f"with causal Macro 2-of-3 -> Cash + mid-tranche macro exit, FINRA DTC <= 10d guard{stop_note}"
-                        f"{filing_note} at realistic Alpaca execution costs (5 bps/side)."
-                    ),
-                    candidates,
-                    cash_active_cfg,
-                    macro_park_entry_dates,
-                    cost_alpaca_realistic,
-                ),
-                (
-                    "standalone_midcap_macro_2of3_cash_midtranche_atr_stop_stress_25bps",
-                    (
-                        f"100% Mid-Cap + Pure Cash ($2B floor, {model_name}, hold_rank_buffer=50, zero SPY) "
-                        f"with causal Macro 2-of-3 -> Cash + mid-tranche macro exit, FINRA DTC <= 10d guard{stop_note}"
-                        f"{filing_note} at conservative 25 bps/side stress costs."
-                    ),
-                    candidates,
-                    cash_active_cfg,
-                    macro_park_entry_dates,
-                    cost_cs_stress,
-                ),
-            ]
-        )
-    specs.append(
-        (
-            "core_70_spy_30_midcap_buffered_macro_2of3_dtc_veto",
-            (
-                f"Reference 70% SPY + 30% mid-cap liquid ($2B, {model_name}, hold_rank_buffer=50) "
-                "with causal Macro 2-of-3 -> SPY shield and FINRA DTC <= 10d guard (25 bps/side)."
-            ),
-            candidates,
-            core_ref_cfg,
-            macro_park_entry_dates,
-            cost_cs_stress,
-        )
-    )
-    return specs
-
-
-__all__ = [
-    "ADVERSE_MIDHOLD_SEC_FORMS",
-    "build_causal_adverse_filing_exit_keys",
-    "build_midcap_guarded_portfolio_specs",
-    "extract_dataset_decision_atr14_pct",
-]
+__all__ = ["ADVERSE_MIDHOLD_SEC_FORMS", "build_causal_adverse_filing_exit_keys", "compute_causal_atr14_pct_matrix"]

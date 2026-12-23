@@ -3,98 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any, Final, Protocol
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import Ridge
 
 from market_predictor.universe.sectors import UNKNOWN_SECTOR
 
 FloatArray = npt.NDArray[np.float64]
 IntArray = npt.NDArray[np.int64]
-
-MODEL_RANDOM_STATE: Final[int] = 42
-DEFAULT_HGBR_MIN_SAMPLES_LEAF: Final[int] = 80
-
-
-@dataclass(frozen=True)
-class ZeroFitBaselineEstimator:
-    """Serializable deterministic zero-fit estimator for ``equal_rank_24`` fallback bundles."""
-
-    feature_names: tuple[str, ...]
-    random_state: int = MODEL_RANDOM_STATE
-    weights: tuple[float, ...] = field(default=())
-
-    def predict(self, x: npt.ArrayLike) -> FloatArray:
-        arr = np.asarray(x, dtype=np.float64)
-        if arr.ndim != 2:
-            raise ValueError(f"expected 2D array, got shape {arr.shape}")
-        if arr.shape[1] == 0:
-            return np.full(arr.shape[0], np.nan, dtype=np.float64)
-        finite = np.isfinite(arr)
-        counts = finite.sum(axis=1)
-        totals = np.where(finite, arr, 0.0).sum(axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return np.where(counts > 0, totals / np.maximum(counts, 1), np.nan).astype(np.float64)
-
-
-class _FitPredictEstimator(Protocol):
-    def fit(self, x: npt.ArrayLike, y: npt.ArrayLike) -> Any: ...
-    def predict(self, x: npt.ArrayLike) -> Any: ...
-
-
-class NanSafeHistGradientBoostingRegressor:
-    """Deterministic HistGradientBoostingRegressor preserving native NaN handling while dropping all-NaN train columns."""
-
-    def __init__(
-        self,
-        *,
-        max_depth: int = 3,
-        learning_rate: float = 0.05,
-        max_iter: int = 120,
-        min_samples_leaf: int = DEFAULT_HGBR_MIN_SAMPLES_LEAF,
-        l2_regularization: float = 5.0,
-        random_state: int = MODEL_RANDOM_STATE,
-    ) -> None:
-        self.max_depth = max_depth
-        self.learning_rate = learning_rate
-        self.max_iter = max_iter
-        self.min_samples_leaf = min_samples_leaf
-        self.l2_regularization = l2_regularization
-        self.random_state = random_state
-        self.active_cols_: IntArray = np.empty(0, dtype=np.int64)
-        self.fallback_mean_: float = 0.0
-        self.estimator_: HistGradientBoostingRegressor | None = None
-
-    def fit(self, x: npt.ArrayLike, y: npt.ArrayLike) -> NanSafeHistGradientBoostingRegressor:
-        x_arr = np.asarray(x, dtype=np.float64)
-        y_arr = np.asarray(y, dtype=np.float64)
-        self.fallback_mean_ = float(np.mean(y_arr)) if y_arr.size > 0 else 0.0
-        active = np.flatnonzero(np.any(np.isfinite(x_arr), axis=0)).astype(np.int64)
-        self.active_cols_ = active
-        if active.size == 0 or y_arr.size < 2:
-            self.estimator_ = None
-            return self
-        est = HistGradientBoostingRegressor(
-            max_depth=self.max_depth,
-            learning_rate=self.learning_rate,
-            max_iter=self.max_iter,
-            min_samples_leaf=self.min_samples_leaf,
-            l2_regularization=self.l2_regularization,
-            random_state=self.random_state,
-        )
-        est.fit(x_arr[:, active], y_arr)
-        self.estimator_ = est
-        return self
-
-    def predict(self, x: npt.ArrayLike) -> FloatArray:
-        x_arr = np.asarray(x, dtype=np.float64)
-        if self.estimator_ is None or self.active_cols_.size == 0:
-            return np.full(x_arr.shape[0], self.fallback_mean_, dtype=np.float64)
-        return np.asarray(self.estimator_.predict(x_arr[:, self.active_cols_]), dtype=np.float64)
 
 
 class Stage2ResidualEstimator:
@@ -313,13 +231,6 @@ def compute_factor_neutral_rank_target(
 
 
 __all__ = [
-    "DEFAULT_HGBR_MIN_SAMPLES_LEAF",
-    "MODEL_RANDOM_STATE",
-    "NanSafeHistGradientBoostingRegressor",
-    "Stage2ResidualEstimator",
-    "ZeroFitBaselineEstimator",
-    "_FitPredictEstimator",
-    "_centered_rank_1d_finite",
-    "compute_cross_sectional_rank_target",
+    "Stage2ResidualEstimator", "_centered_rank_1d_finite", "compute_cross_sectional_rank_target",
     "compute_factor_neutral_rank_target",
 ]

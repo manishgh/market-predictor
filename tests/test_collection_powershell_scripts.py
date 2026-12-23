@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ("run_swing_data_collection.ps1", "install_swing_collection_task.ps1")
 
 
-@pytest.mark.parametrize("name", SCRIPTS)
+@pytest.mark.parametrize("name", sorted(path.name for path in (ROOT / "scripts").glob("*.ps1")))
 def test_collection_script_parses(name: str) -> None:
     shell = shutil.which("powershell.exe")
     if shell is None:

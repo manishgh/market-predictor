@@ -163,9 +163,4 @@ def _existing_company_facts_paths(
     return found
 
 
-__all__ = [
-    "_existing_company_facts_paths",
-    "_read_panel_membership",
-    "_read_sec_filings_le",
-    "_resolve_all_sp500_ciks",
-]
+__all__ = ["_existing_company_facts_paths", "_read_panel_membership", "_read_sec_filings_le", "_resolve_all_sp500_ciks"]

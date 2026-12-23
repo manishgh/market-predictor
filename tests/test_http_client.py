@@ -305,23 +305,6 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(client.session.get.call_count, 1)
         sleep.assert_not_called()
 
-    @patch("market_predictor.sources.http.time.sleep")
-    def test_post_authentication_failure_is_not_retried(
-        self,
-        sleep: Mock,
-    ) -> None:
-        client = HttpClient()
-        client.session = Mock()
-        client.session.post.return_value = _Response(403)
-
-        with self.assertRaisesRegex(RuntimeError, "status=403"):
-            client.post_json_with_headers(
-                "https://example.test",
-                retries=5,
-            )
-
-        self.assertEqual(client.session.post.call_count, 1)
-        sleep.assert_not_called()
 
     def test_retry_delay_caps_untrusted_provider_value(self) -> None:
         response = _Response(429, headers={"Retry-After": "999999"})

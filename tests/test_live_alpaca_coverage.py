@@ -7,10 +7,8 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from market_predictor.cohorts.shadow.live_data_loader import _resolve_news_input
 from market_predictor.collection.free_feeds.alpaca_bars_fetcher import fetch_alpaca_trailing_daily_bars
 from market_predictor.collection.free_feeds.alpaca_news_fetcher import fetch_alpaca_trailing_news
-from market_predictor.core.errors import DataReadinessError
 from market_predictor.sources.alpaca import AlpacaSource
 
 DAY = date(2026, 11, 27)
@@ -35,24 +33,6 @@ def test_long_news_sequence_keeps_recent_page_and_deduplicates() -> None:
     assert source.fetch_news_page.call_count == 27
 
 
-@pytest.mark.parametrize("failure", ["cycle", "limit", "network"])
-def test_partial_history_never_becomes_a_successful_shadow_snapshot(failure: str) -> None:
-    source = Mock(spec=AlpacaSource)
-    source.fetch_news_page.side_effect = [
-        _page("old", "token"),
-        TimeoutError() if failure == "network" else _page("old2", "token" if failure == "cycle" else "more"),
-    ]
-    result = fetch_alpaca_trailing_news(["ABC"], decision_date=DAY, max_pages_per_batch=2, alpaca_source=source)
-    assert result.news_source == "alpaca_news_failed"
-    assert result.batches_failed == 1
-    assert result.articles == ()
-    with pytest.raises(DataReadinessError, match="Incomplete Alpaca news"):
-        _resolve_news_input(
-            decision_date=DAY, news_articles=(), fetch_live_news=True,
-            news_fetcher=lambda *_: result, req_syms=["ABC"],
-        )
-
-
 def test_daily_bar_clock_uses_actual_early_close() -> None:
     source = Mock(spec=AlpacaSource)
     source.fetch_bars_page.return_value = SimpleNamespace(
@@ -60,6 +40,20 @@ def test_daily_bar_clock_uses_actual_early_close() -> None:
     )
     result = fetch_alpaca_trailing_daily_bars(["ABC"], decision_date=DAY, alpaca_source=source)
     assert result.bars_df["available_at_utc"].tolist() == [datetime(2026, 11, 27, 18, tzinfo=UTC)]
+
+
+def test_share_classes_are_asked_for_in_the_providers_spelling_and_returned_in_ours() -> None:
+    source = Mock(spec=AlpacaSource)
+    source.fetch_bars_page.return_value = SimpleNamespace(
+        bars={"MOG.A": [{"t": "2026-11-27T05:00:00Z", "c": 42.0}]}, next_page_token=None,
+    )
+    page = _page("fresh", None)
+    page.news[0]["symbols"] = ["MOG.A", "OTHER"]
+    source.fetch_news_page.return_value = page
+    bars = fetch_alpaca_trailing_daily_bars(["MOG-A"], decision_date=DAY, alpaca_source=source)
+    news = fetch_alpaca_trailing_news(["MOG-A"], decision_date=DAY, alpaca_source=source)
+    assert source.fetch_bars_page.call_args.args[0] == ("MOG.A", "SPY") and source.fetch_news_page.call_args.args[0] == "MOG.A"
+    assert bars.bars_df["symbol"].tolist() == ["MOG-A"] and [a.ticker for a in news.articles] == ["MOG-A"]
 
 
 def test_decay_bars_fail_closed_on_missing_or_unparseable_available_at_utc() -> None:

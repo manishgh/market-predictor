@@ -68,17 +68,11 @@ def validate_system_memory_snapshot(snapshot: SystemMemory | None) -> SystemMemo
     return snapshot
 
 
-def assert_system_memory_available(*, minimum_available_gib: float = 0.0,
-    maximum_used_percent: float = MAXIMUM_SYSTEM_USED_PERCENT) -> SystemMemory:
-    """Percentage-only by default; explicitly stricter caller limits remain supported."""
-    if (not math.isfinite(minimum_available_gib) or minimum_available_gib < 0
-            or not math.isfinite(maximum_used_percent) or not 0 < maximum_used_percent <= MAXIMUM_SYSTEM_USED_PERCENT):
-        raise ValueError("invalid system memory thresholds")
+def assert_system_memory_available() -> SystemMemory:
+    """Refuse new work unless total system RAM use is strictly below the one shared ceiling."""
     snapshot = validate_system_memory_snapshot(system_memory_snapshot())
-    if (snapshot.available_bytes < minimum_available_gib * 1024**3
-            or snapshot.used_percent >= maximum_used_percent):
-        floor = f" and at least {minimum_available_gib:.2f} GiB free" if minimum_available_gib > 0 else ""
+    if snapshot.used_percent >= MAXIMUM_SYSTEM_USED_PERCENT:
         raise MemoryBudgetError(f"system memory pressure: {snapshot.used_percent:.1f}% used, "
             f"{snapshot.available_bytes / 1024**3:.2f} GiB available; "
-            f"requires strictly below {maximum_used_percent:.1f}%{floor}")
+            f"requires strictly below {MAXIMUM_SYSTEM_USED_PERCENT:.1f}%")
     return snapshot

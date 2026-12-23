@@ -10,18 +10,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final
 from uuid import uuid4
 
-from market_predictor.modeling.bundles.contracts import THREE_COHORT_NAMES
+from market_predictor.modeling.bundles.contracts import COHORT_NAMES
 
 SHADOW_SNAPSHOT_SCHEMA: Final[str] = "market_predictor.research_lane.three_cohort_shadow.v1"
-FILLABILITY_GUARD_SCHEMA: Final[str] = "market_predictor.research_lane.fillability_guard.v1"
 DEFAULT_SHADOW_DIR: Final[Path] = Path("data/research/research_lane/three_cohort_shadow")
-DEFAULT_SHADOW_OUTPUT_DIR: Final[Path] = DEFAULT_SHADOW_DIR
 SHADOW_LOG_NAME: Final[str] = "shadow_log.jsonl"
 SHADOW_OBSERVATION_MODE: Final[str] = "prospective_shadow_only"
 LIVE_SCORES_FILENAME: Final[str] = "live_scores.parquet"
+INDEX_MOMENTUM_FILENAME: Final[str] = "sp500_momentum.parquet"
+SNAPSHOT_TABLES: Final = (LIVE_SCORES_FILENAME, INDEX_MOMENTUM_FILENAME)
 DEFAULT_MAX_UNFAVORABLE_GAP_PCT: Final[float] = -0.05
 DEFAULT_MAX_CHASE_GAP_PCT: Final[float] = 0.04
 EXECUTION_GUARDRAIL_FIELDS: Final[tuple[str, ...]] = (
@@ -31,7 +31,7 @@ EXECUTION_GUARDRAIL_FIELDS: Final[tuple[str, ...]] = (
 )
 
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
-_COHORT_FILE_NAMES: Final[tuple[str, ...]] = tuple(f"{cohort}.json" for cohort in THREE_COHORT_NAMES)
+_COHORT_FILE_NAMES: Final[tuple[str, ...]] = tuple(f"{cohort}.json" for cohort in COHORT_NAMES)
 _VALID_MACRO_SHIELD_MODES: Final[frozenset[str]] = frozenset({"none", "vix_1d", "macro_2of3"})
 _VALID_DEFENSIVE_ASSETS: Final[frozenset[str]] = frozenset({"SPY", "SGOV"})
 
@@ -124,16 +124,6 @@ def _resolve_contained_file(root_dir: Path, rel_path: str, *, label: str) -> Pat
     return candidate
 
 
-def _opt_positive_finite_float(raw: object) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(cast(Any, raw))
-    except (TypeError, ValueError):
-        return None
-    return val if (math.isfinite(val) and val > 0.0) else None
-
-
 def _parse_opt_float(raw: object, *, field: str) -> float | None:
     if raw is None:
         return None
@@ -202,8 +192,8 @@ class ShadowCandidateRow:
             raise ValueError("security_id must be a non-empty string")
         if not isinstance(self.ticker, str) or not self.ticker.strip():
             raise ValueError("ticker must be a non-empty string")
-        if self.cohort not in THREE_COHORT_NAMES:
-            raise ValueError(f"cohort must be one of {THREE_COHORT_NAMES}, got {self.cohort!r}")
+        if self.cohort not in COHORT_NAMES:
+            raise ValueError(f"cohort must be one of {COHORT_NAMES}, got {self.cohort!r}")
         if not isinstance(self.sector, str) or not self.sector.strip():
             raise ValueError("sector must be a non-empty string (use 'Unknown' when unmapped)")
         if isinstance(self.score, bool) or not math.isfinite(self.score):
@@ -326,8 +316,8 @@ class CohortShadowPayload:
     candidates: tuple[ShadowCandidateRow, ...]
 
     def __post_init__(self) -> None:
-        if self.cohort not in THREE_COHORT_NAMES:
-            raise ValueError(f"cohort must be one of {THREE_COHORT_NAMES}, got {self.cohort!r}")
+        if self.cohort not in COHORT_NAMES:
+            raise ValueError(f"cohort must be one of {COHORT_NAMES}, got {self.cohort!r}")
         decision_day = _require_iso_date(self.decision_date, field_name="decision_date")
         entry_day = _require_iso_date(self.intended_entry_date, field_name="intended_entry_date")
         if entry_day < decision_day:
@@ -373,9 +363,9 @@ class CohortShadowPayload:
 
 __all__ = [
     "DEFAULT_MAX_CHASE_GAP_PCT", "DEFAULT_MAX_UNFAVORABLE_GAP_PCT", "DEFAULT_SHADOW_DIR",
-    "DEFAULT_SHADOW_OUTPUT_DIR", "EXECUTION_GUARDRAIL_FIELDS", "FILLABILITY_GUARD_SCHEMA",
-    "LIVE_SCORES_FILENAME", "SHADOW_LOG_NAME", "SHADOW_OBSERVATION_MODE", "SHADOW_SNAPSHOT_SCHEMA",
+    "EXECUTION_GUARDRAIL_FIELDS", "INDEX_MOMENTUM_FILENAME",
+    "LIVE_SCORES_FILENAME", "SHADOW_LOG_NAME", "SHADOW_OBSERVATION_MODE", "SHADOW_SNAPSHOT_SCHEMA", "SNAPSHOT_TABLES",
     "CohortShadowPayload", "ShadowCandidateRow", "_COHORT_FILE_NAMES", "_is_sha256_hex", "_json_safe",
-    "_normalize_policy_provenance", "_opt_positive_finite_float", "_require_aware_utc",
+    "_normalize_policy_provenance", "_require_aware_utc",
     "_require_iso_date", "_resolve_contained_file", "_write_json_atomic",
 ]

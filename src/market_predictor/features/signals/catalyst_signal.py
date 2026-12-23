@@ -7,8 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from market_predictor.features.signals.technical_signal import finite_float_or_none
-
 CatalystState = Literal["POSITIVE", "NEUTRAL", "NEGATIVE_VETO", "NEGATIVE_SELL", "UNAVAILABLE"]
 
 DEFAULT_SHOCK_DROP_THRESHOLD = -0.07
@@ -16,6 +14,10 @@ DEFAULT_SHOCK_VOLUME_RATIO = 2.0
 NEGATIVE_EARNINGS_REACTION_THRESHOLD = -0.05
 POSITIVE_EARNINGS_REACTION_THRESHOLD = 0.02
 DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD = 0.50
+
+
+def finite_float_or_none(value: float | None) -> float | None:
+    return float(value) if value is not None and math.isfinite(value) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,12 +234,7 @@ def evaluate_catalyst_news_signal(
 
 
 __all__ = [
-    "CatalystNewsSignal",
-    "CatalystState",
-    "DEFAULT_SHOCK_DROP_THRESHOLD",
-    "DEFAULT_SHOCK_VOLUME_RATIO",
-    "DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD",
-    "NEGATIVE_EARNINGS_REACTION_THRESHOLD",
-    "POSITIVE_EARNINGS_REACTION_THRESHOLD",
-    "evaluate_catalyst_news_signal",
+    "CatalystNewsSignal", "CatalystState", "DEFAULT_SHOCK_DROP_THRESHOLD", "DEFAULT_SHOCK_VOLUME_RATIO",
+    "DEFAULT_SOFT_NEGATIVE_SELL_THRESHOLD", "NEGATIVE_EARNINGS_REACTION_THRESHOLD",
+    "POSITIVE_EARNINGS_REACTION_THRESHOLD", "evaluate_catalyst_news_signal",
 ]

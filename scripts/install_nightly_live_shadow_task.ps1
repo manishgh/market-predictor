@@ -15,7 +15,6 @@ foreach ($required in @(
     (Join-Path $root ".venv\Scripts\python.exe"),
     (Join-Path $root "configs\runs\free_data_collectors.toml"),
     (Join-Path $root "configs\runs\midcap_liquid.toml"),
-    (Join-Path $root "configs\runs\sp500_two_signal.toml"),
     (Join-Path $root "configs\runs\exclusions.toml")
 )) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
@@ -31,7 +30,7 @@ foreach ($task in $existing) {
     }
 }
 
-if ($PSCmdlet.ShouldProcess($root, "Install nightly 3-cohort live shadow scoring task ($taskName at $At)")) {
+if ($PSCmdlet.ShouldProcess($root, "Install nightly mid-cap live shadow scoring task ($taskName at $At)")) {
     $backup = Join-Path $root ("data\runtime\scheduler_migrations\" + (Get-Date -Format "yyyyMMddTHHmmss"))
     New-Item -ItemType Directory -Path $backup -Force | Out-Null
     foreach ($task in $existing) {
@@ -63,7 +62,7 @@ if ($PSCmdlet.ShouldProcess($root, "Install nightly 3-cohort live shadow scoring
         -Trigger $trigger `
         -Settings $settings `
         -Principal $principal `
-        -Description "Nightly free-feeds refresh and SHA-256 three-cohort live shadow snapshot (sp500, midcap_liquid, catalyst_earnings; research_only=true, actionable=false)." `
+        -Description "Nightly free-feed refresh and one mid-cap research snapshot. Stops without a snapshot when an input is stale (research_only=true, actionable=false)." `
         -Force | Out-Null
 
     $installed = Get-ScheduledTask -TaskName $taskName -TaskPath "\"

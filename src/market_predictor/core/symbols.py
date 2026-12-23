@@ -6,6 +6,11 @@ def canonical_symbol(symbol: str) -> str:
     return cleaned.replace(".", "-")
 
 
+def company_symbol(symbol: str) -> str:
+    """The symbol without its share class: BRK for both BRK-A and BRK-B."""
+    return canonical_symbol(symbol).partition("-")[0]
+
+
 def normalized_ticker(value: str) -> str:
     ticker = value.strip().upper().replace("/", ".")
     if not ticker or len(ticker) > 16 or not all(character.isalnum() or character in ".-" for character in ticker):

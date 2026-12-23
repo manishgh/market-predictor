@@ -17,6 +17,7 @@ import pandas as pd
 from market_predictor.core.calendar import is_xnys_session, parse_optional_utc_timestamp, resolve_xnys_session_clock
 from market_predictor.sources.alpaca import AlpacaSource
 from market_predictor.sources.alpaca_opra_snapshots import build_alpaca_source_if_configured
+from market_predictor.sources.provider_symbols import PROVIDER_ALPACA, provider_symbol
 
 BarsFetchSource = Literal[
     "alpaca_sip",
@@ -69,6 +70,7 @@ def fetch_alpaca_trailing_daily_bars(
     """Fetch trailing Alpaca SIP daily bars ending ``decision_date``; never fabricates missing prices."""
     cleaned = list(dict.fromkeys([*(s.strip().upper() for s in symbols if s.strip()), "SPY"]))
     empty_df = pd.DataFrame(columns=list(_BAR_COLUMNS))
+    own_name = {provider_symbol(s, PROVIDER_ALPACA): s for s in cleaned}  # Alpaca writes BRK.B, we write BRK-B
     source = alpaca_source if alpaca_source is not None else build_alpaca_source_if_configured()
     if source is None:
         return AlpacaBarsFetchResult(
@@ -118,7 +120,7 @@ def fetch_alpaca_trailing_daily_bars(
                 adjustment="all",
             )
             for sym, bar_list in page.bars.items():
-                sym_u = sym.upper()
+                sym_u = own_name.get(sym.upper(), sym.upper())
                 for item in bar_list:
                     ts = parse_optional_utc_timestamp(item.get("t"))
                     if ts is None or ts > end_utc:
@@ -170,8 +172,9 @@ def fetch_alpaca_trailing_daily_bars(
             _fetch_with_bisect(batch_syms[:mid])
             _fetch_with_bisect(batch_syms[mid:])
 
-    for i in range(0, len(cleaned), 50):
-        _fetch_with_bisect(tuple(cleaned[i : i + 50]))
+    asked = list(own_name)
+    for i in range(0, len(asked), 50):
+        _fetch_with_bisect(tuple(asked[i : i + 50]))
 
     bars_df = pd.DataFrame(rows, columns=list(_BAR_COLUMNS))
     if bars_df.empty and batches_failed > 0:
@@ -191,8 +194,4 @@ def fetch_alpaca_trailing_daily_bars(
     )
 
 
-__all__ = [
-    "AlpacaBarsFetchResult",
-    "BarsFetchSource",
-    "fetch_alpaca_trailing_daily_bars",
-]
+__all__ = ["AlpacaBarsFetchResult", "BarsFetchSource", "fetch_alpaca_trailing_daily_bars"]

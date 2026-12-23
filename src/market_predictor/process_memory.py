@@ -37,19 +37,6 @@ def release_unused_process_memory() -> None:
             pass
 
 
-def release_process_memory() -> None:
-    release_unused_process_memory()
-    if os.name != "nt":
-        return
-    kernel32, psapi = _windows_dlls()
-    get_current_process = kernel32.GetCurrentProcess
-    get_current_process.restype = ctypes.c_void_p
-    empty_working_set = psapi.EmptyWorkingSet
-    empty_working_set.argtypes = [ctypes.c_void_p]
-    empty_working_set.restype = ctypes.c_int
-    empty_working_set(get_current_process())
-
-
 def process_memory_snapshot() -> tuple[int, int] | None:
     if os.name == "nt":
         return _windows_memory_snapshot()

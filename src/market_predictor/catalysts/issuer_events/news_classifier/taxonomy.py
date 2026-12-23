@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any, Final, Literal
-
-NEWS_CATALYST_SCHEMA_VERSION: Final[str] = "market_predictor.research_lane.news_catalyst_classifier.v1"
 
 SentimentLabel = Literal["positive", "negative", "mixed", "neutral"]
 
@@ -34,47 +30,6 @@ NEWS_CATALYST_CATEGORIES: Final[tuple[str, ...]] = (
 
 BINARY_BIOTECH_PHARMA_SICS: Final[frozenset[int]] = frozenset({2834, 2836})
 
-DEFAULT_SHORT_WINDOW_DAYS: Final[int] = 5
-DEFAULT_LONG_WINDOW_DAYS: Final[int] = 21
-DEFAULT_BINARY_RISK_LOOKBACK_DAYS: Final[int] = 90
-DEFAULT_QA_MAX_PER_BUCKET: Final[int] = 25
-DEFAULT_QA_SEED: Final[int] = 20261008
-
-_CORE_SNAPSHOT_FEATURE_NAMES: Final[tuple[str, ...]] = (
-    "news_volume_5d",
-    "news_volume_21d",
-    "positive_catalyst_count_5d",
-    "negative_catalyst_count_5d",
-    "positive_catalyst_count_21d",
-    "negative_catalyst_count_21d",
-    "mixed_sentiment_flag_5d",
-    "mixed_sentiment_flag_21d",
-    "net_catalyst_sentiment_5d",
-    "net_catalyst_sentiment_21d",
-    "multi_category_article_count_5d",
-    "other_material_count_21d",
-)
-
-NEWS_CATALYST_FEATURE_NAMES: Final[tuple[str, ...]] = (
-    *_CORE_SNAPSHOT_FEATURE_NAMES,
-    *(f"cat_{cat}_count_5d" for cat in NEWS_CATALYST_CATEGORIES),
-    *(f"cat_{cat}_flag_21d" for cat in NEWS_CATALYST_CATEGORIES),
-)
-
-
-def news_catalyst_feature_contract_sha256() -> str:
-    """Return deterministic SHA-256 hex digest of the ordered news catalyst feature contract."""
-    payload = json.dumps(
-        {
-            "schema_version": NEWS_CATALYST_SCHEMA_VERSION,
-            "categories": list(NEWS_CATALYST_CATEGORIES),
-            "feature_names": list(NEWS_CATALYST_FEATURE_NAMES),
-        },
-        separators=(",", ":"),
-        ensure_ascii=True,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
 
 def parse_utc_timestamp(value: datetime | str, *, field_name: str) -> datetime:
     """Parse or normalize a timezone-aware timestamp to UTC, failing closed on naive values."""
@@ -92,19 +47,6 @@ def parse_utc_timestamp(value: datetime | str, *, field_name: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field_name} must be timezone-aware (naive timestamps are rejected fail-closed)")
     return parsed.astimezone(UTC)
-
-
-def normalize_sic_code(sic_code: int | str | None) -> int | None:
-    """Normalize a 4-digit SEC SIC code; return None fail-closed on missing or malformed values."""
-    if sic_code is None or isinstance(sic_code, bool):
-        return None
-    if isinstance(sic_code, int):
-        return sic_code if 100 <= sic_code <= 9999 else None
-    cleaned = sic_code.strip()
-    if not cleaned or not cleaned.isdigit():
-        return None
-    parsed = int(cleaned)
-    return parsed if 100 <= parsed <= 9999 else None
 
 
 def normalize_ticker(ticker: str) -> str:
@@ -153,26 +95,6 @@ class NewsArticleRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class SecFilingMention:
-    """Point-in-time SEC 8-K (or related filing) mention with explicit UTC acceptance timestamp."""
-
-    event_id: str
-    ticker: str
-    available_at_utc: datetime
-    text: str
-    form_type: str = "8-K"
-    items: tuple[str, ...] = ()
-
-    def __post_init__(self) -> None:
-        if not self.event_id.strip():
-            raise ValueError("SecFilingMention.event_id must be non-empty")
-        object.__setattr__(self, "event_id", self.event_id.strip())
-        object.__setattr__(self, "ticker", normalize_ticker(self.ticker))
-        avail = parse_utc_timestamp(self.available_at_utc, field_name="available_at_utc")
-        object.__setattr__(self, "available_at_utc", avail)
-
-
-@dataclass(frozen=True, slots=True)
 class ClassifiedNewsCatalyst:
     """Multi-label catalyst and mixed-sentiment classification result for one article."""
 
@@ -193,57 +115,6 @@ class ClassifiedNewsCatalyst:
     published_at_utc: datetime | None = None
     first_observed_utc: datetime | None = None
     described_event_date: date | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class BinaryEventRiskAssessment:
-    """Causal assessment of binary clinical-biotech / FDA regulatory event exposure."""
-
-    is_binary_clinical_biotech_risk: bool
-    risk_reasons: tuple[str, ...]
-    matched_event_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class QaSampleItem:
-    """One deterministic QA review item selected strictly via ``(event_id, seed)`` hashing."""
-
-    event_id: str
-    ticker: str
-    source: str
-    year: int
-    available_at_utc: datetime
-    headline: str
-    summary: str
-    categories: tuple[str, ...]
-    sentiment_label: SentimentLabel
-    mixed_sentiment: bool
-    is_uncertain: bool
-    selection_hash: str
-
-
-@dataclass(frozen=True, slots=True)
-class QaSampleBuckets:
-    """Bounded, reproducible QA review buckets stratified across categories, sources, years, and edge cases."""
-
-    seed: int
-    max_per_bucket: int
-    total_input_articles: int
-    by_category: dict[str, tuple[QaSampleItem, ...]]
-    by_source: dict[str, tuple[QaSampleItem, ...]]
-    by_year: dict[int, tuple[QaSampleItem, ...]]
-    mixed_sentiment: tuple[QaSampleItem, ...]
-    uncertain_or_other_material: tuple[QaSampleItem, ...]
-    multi_category: tuple[QaSampleItem, ...]
-
-
-def is_article_causally_available(
-    article: NewsArticleRecord | SecFilingMention,
-    decision_cutoff_utc: datetime,
-) -> bool:
-    """Return True iff ``article.available_at_utc <= decision_cutoff_utc`` (strict UTC causal clock)."""
-    cutoff = parse_utc_timestamp(decision_cutoff_utc, field_name="decision_cutoff_utc")
-    return article.available_at_utc <= cutoff
 
 
 def deduplicate_causal_articles(
@@ -285,26 +156,6 @@ def deduplicate_causal_articles(
 
 
 __all__ = [
-    "BINARY_BIOTECH_PHARMA_SICS",
-    "BinaryEventRiskAssessment",
-    "ClassifiedNewsCatalyst",
-    "DEFAULT_BINARY_RISK_LOOKBACK_DAYS",
-    "DEFAULT_LONG_WINDOW_DAYS",
-    "DEFAULT_QA_MAX_PER_BUCKET",
-    "DEFAULT_QA_SEED",
-    "DEFAULT_SHORT_WINDOW_DAYS",
-    "NEWS_CATALYST_CATEGORIES",
-    "NEWS_CATALYST_FEATURE_NAMES",
-    "NEWS_CATALYST_SCHEMA_VERSION",
-    "NewsArticleRecord",
-    "QaSampleBuckets",
-    "QaSampleItem",
-    "SecFilingMention",
-    "SentimentLabel",
-    "deduplicate_causal_articles",
-    "is_article_causally_available",
-    "news_catalyst_feature_contract_sha256",
-    "normalize_sic_code",
-    "normalize_ticker",
-    "parse_utc_timestamp",
+    "BINARY_BIOTECH_PHARMA_SICS", "ClassifiedNewsCatalyst", "NEWS_CATALYST_CATEGORIES", "NewsArticleRecord",
+    "SentimentLabel", "deduplicate_causal_articles", "normalize_ticker", "parse_utc_timestamp",
 ]

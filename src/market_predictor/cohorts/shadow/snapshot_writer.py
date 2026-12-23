@@ -12,10 +12,10 @@ from typing import Any, cast
 from uuid import uuid4
 
 from market_predictor.cohorts.shadow.contracts import (
-    LIVE_SCORES_FILENAME,
     SHADOW_LOG_NAME,
     SHADOW_OBSERVATION_MODE,
     SHADOW_SNAPSHOT_SCHEMA,
+    SNAPSHOT_TABLES,
     CohortShadowPayload,
     ShadowCandidateRow,
     _json_safe,
@@ -26,9 +26,9 @@ from market_predictor.cohorts.shadow.contracts import (
 )
 from market_predictor.core.calendar import resolve_xnys_session_clock
 from market_predictor.core.errors import DataReadinessError
-from market_predictor.core.run_config import DefensiveAsset, MacroStressShieldMode
+from market_predictor.core.run_config import MacroStressShieldMode
 from market_predictor.evidence.hashing import file_sha256
-from market_predictor.modeling.bundles.contracts import THREE_COHORT_NAMES
+from market_predictor.modeling.bundles.contracts import COHORT_NAMES
 from market_predictor.modeling.bundles.manifest_verifier import verify_three_cohort_bundle
 
 
@@ -43,16 +43,13 @@ def record_three_cohort_shadow_snapshot(
     intended_entry_open_utc: datetime | None = None,
     expected_bundle_manifest_sha256: str | None = None,
     midcap_macro_shield_mode: MacroStressShieldMode | None = None,
-    sp500_defensive_asset: DefensiveAsset | None = None,
     midcap_max_finra_days_to_cover: float | None = None,
-    live_scores_parquet_bytes: bytes | None = None,
+    tables: Mapping[str, bytes] | None = None,
     macro_regime_summary: Mapping[str, Any] | None = None,
-    fillability_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record an immutable, SHA-256-verified pre-entry three-cohort shadow snapshot."""
     policy_provenance = _normalize_policy_provenance(
         midcap_macro_shield_mode=midcap_macro_shield_mode,
-        sp500_defensive_asset=sp500_defensive_asset,
         midcap_max_finra_days_to_cover=midcap_max_finra_days_to_cover,
     )
     verified_bundle = verify_three_cohort_bundle(bundle_dir)
@@ -101,16 +98,16 @@ def record_three_cohort_shadow_snapshot(
             "Recording a shadow snapshot after entry open would contaminate prospective evidence with post-entry data."
         )
 
-    missing_cohorts = [c for c in THREE_COHORT_NAMES if c not in cohort_candidates]
+    missing_cohorts = [c for c in COHORT_NAMES if c not in cohort_candidates]
     if missing_cohorts:
         raise ValueError(f"cohort_candidates missing required cohorts: {missing_cohorts!r}")
-    extra_cohorts = sorted(set(cohort_candidates.keys()) - set(THREE_COHORT_NAMES))
+    extra_cohorts = sorted(set(cohort_candidates.keys()) - set(COHORT_NAMES))
     if extra_cohorts:
         raise ValueError(f"cohort_candidates contains unrecognized cohorts: {extra_cohorts!r}")
 
     verified_cohorts = cast(Mapping[str, Mapping[str, Any]], verified_bundle["cohorts"])
     payloads: dict[str, CohortShadowPayload] = {}
-    for cohort_name in THREE_COHORT_NAMES:
+    for cohort_name in COHORT_NAMES:
         raw_rows = cohort_candidates[cohort_name]
         rows_tuple = tuple(raw_rows)
         for row in rows_tuple:
@@ -148,7 +145,7 @@ def record_three_cohort_shadow_snapshot(
     try:
         files_sha256: dict[str, str] = {}
         cohort_summaries: dict[str, dict[str, Any]] = {}
-        for cohort_name in THREE_COHORT_NAMES:
+        for cohort_name in COHORT_NAMES:
             payload = payloads[cohort_name]
             fname = f"{cohort_name}.json"
             fpath = staging_dir / fname
@@ -167,15 +164,11 @@ def record_three_cohort_shadow_snapshot(
                 "candidate_count": len(payload.candidates),
             }
 
-        if live_scores_parquet_bytes is not None:
-            ls_path = staging_dir / LIVE_SCORES_FILENAME
-            ls_tmp = ls_path.with_name(f".{ls_path.name}.{uuid4().hex}.tmp")
-            try:
-                ls_tmp.write_bytes(live_scores_parquet_bytes)
-                os.replace(ls_tmp, ls_path)
-            finally:
-                ls_tmp.unlink(missing_ok=True)
-            files_sha256[LIVE_SCORES_FILENAME] = file_sha256(ls_path)
+        for name, body in (tables or {}).items():
+            if name not in SNAPSHOT_TABLES:
+                raise ValueError(f"a snapshot has no table called {name!r}")
+            (staging_dir / name).write_bytes(body)
+            files_sha256[name] = file_sha256(staging_dir / name)
 
         manifest: dict[str, Any] = {
             "schema": SHADOW_SNAPSHOT_SCHEMA,
@@ -195,8 +188,6 @@ def record_three_cohort_shadow_snapshot(
             manifest["policy_provenance"] = policy_provenance
         if macro_regime_summary is not None:
             manifest["macro_regime_summary"] = _json_safe(dict(macro_regime_summary))
-        if fillability_guard is not None:
-            manifest["fillability_guard"] = _json_safe(dict(fillability_guard))
         staging_manifest_path = staging_dir / "_manifest.json"
         _write_json_atomic(staging_manifest_path, manifest)
         manifest_sha256 = file_sha256(staging_manifest_path)
@@ -232,7 +223,7 @@ def record_three_cohort_shadow_snapshot(
         "bundle_manifest_sha256": top_manifest_sha256,
         "snapshot_manifest_sha256": manifest_sha256,
         "snapshot_dir": snapshot_dir.as_posix(),
-        "candidate_counts": {c: len(payloads[c].candidates) for c in THREE_COHORT_NAMES},
+        "candidate_counts": {c: len(payloads[c].candidates) for c in COHORT_NAMES},
     }
     if policy_provenance:
         log_entry["policy_provenance"] = policy_provenance

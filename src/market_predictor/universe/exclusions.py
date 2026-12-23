@@ -12,7 +12,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 
 from market_predictor.core.run_config import (
     ExclusionEntry,
@@ -38,35 +38,6 @@ def load_security_exclusions(
     return None, None
 
 
-def format_exclusion_audit_record(
-    entry: ExclusionEntry,
-    *,
-    terminal_valid_to: date,
-) -> dict[str, Any]:
-    """Build a canonical JSON-serializable audit record for an applied forward exclusion."""
-    record: dict[str, Any] = {
-        "cik": entry.cik,
-        "ticker": entry.ticker,
-        "excluded_from_date": entry.excluded_from_date.isoformat(),
-        "terminal_valid_to": terminal_valid_to.isoformat(),
-        "reason_code": entry.reason_code,
-    }
-    if entry.detail:
-        record["detail"] = entry.detail
-    return record
-
-
-def _normalize_cik(cik: str) -> str:
-    cleaned = cik.strip()
-    if cleaned and cleaned.isascii() and cleaned.isdigit() and len(cleaned) <= 10:
-        return cleaned.zfill(10)
-    return cleaned
-
-
-def _normalize_ticker(ticker: str) -> str:
-    return ticker.strip().upper()
-
-
 @dataclass(frozen=True)
 class SecurityExclusionRegistry:
     """Reusable point-in-time registry for dated forward security exclusions."""
@@ -83,10 +54,6 @@ class SecurityExclusionRegistry:
         """Load a registry from an explicit or default ``configs/runs/exclusions.toml``."""
         config, resolved = load_security_exclusions(root, exclusions_path)
         return cls(config=config, source_path=resolved)
-
-    @property
-    def is_empty(self) -> bool:
-        return self.config is None or len(self.config.exclusions) == 0
 
     @property
     def config_sha256(self) -> str | None:
@@ -108,36 +75,12 @@ class SecurityExclusionRegistry:
             return {}
         return self.config.active_by_reason(as_of_date, reason_codes)
 
-    def exclusion_for(
-        self,
-        *,
-        cik: str,
-        ticker: str,
-        as_of_date: date,
-    ) -> ExclusionEntry | None:
-        """Return the active exclusion for ``(cik, ticker)`` on ``as_of_date``, if any."""
-        active = self.active_for_date(as_of_date)
-        return active.get((_normalize_cik(cik), _normalize_ticker(ticker)))
-
-    def is_excluded(self, *, cik: str, ticker: str, as_of_date: date) -> bool:
-        """Return True iff ``(cik, ticker)`` is actively excluded on ``as_of_date``."""
-        return self.exclusion_for(cik=cik, ticker=ticker, as_of_date=as_of_date) is not None
-
-    def active_ciks(self, as_of_date: date) -> set[str]:
-        """Return all CIKs with at least one active exclusion on ``as_of_date``."""
-        return {cik for cik, _ticker in self.active_for_date(as_of_date)}
-
     def active_tickers(self, as_of_date: date) -> set[str]:
         """Return all tickers with at least one active exclusion on ``as_of_date``."""
         return {ticker for _cik, ticker in self.active_for_date(as_of_date)}
 
 
 __all__ = [
-    "DEFAULT_EXCLUSIONS_REL",
-    "ExclusionEntry",
-    "ExclusionReasonCode",
-    "ExclusionsRunConfig",
-    "SecurityExclusionRegistry",
-    "format_exclusion_audit_record",
-    "load_security_exclusions",
+    "DEFAULT_EXCLUSIONS_REL", "ExclusionEntry", "ExclusionReasonCode", "ExclusionsRunConfig",
+    "SecurityExclusionRegistry", "load_security_exclusions",
 ]

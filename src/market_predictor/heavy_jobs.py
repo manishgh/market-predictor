@@ -1,24 +1,19 @@
 """Cross-process exclusion for memory-heavy dataset and model commands."""
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import os
 import socket
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar
+from typing import Any
 from uuid import uuid4
-
-import typer
 
 from market_predictor.locking import LockTimeout, file_lock
 
-P = ParamSpec("P")
-R = TypeVar("R")
 HEAVY_JOB_BUSY_EXIT_CODE = 75
 
 
@@ -65,31 +60,6 @@ def heavy_job_lease(
         raise HeavyJobBusyError(
             f"another heavy market-predictor job owns the workspace lease: {detail}"
         ) from exc
-
-
-def serialized_heavy_job(
-    command: str,
-) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Typer decorator that exits with EX_TEMPFAIL before a competing load."""
-
-    def decorate(function: Callable[P, R]) -> Callable[P, R]:
-        @functools.wraps(function)
-        def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-            raw_config = kwargs.get("config_path")
-            config_path = raw_config if isinstance(raw_config, Path) else None
-            try:
-                with heavy_job_lease(
-                    command,
-                    config_path=config_path,
-                ):
-                    return function(*args, **kwargs)
-            except HeavyJobBusyError as exc:
-                typer.echo(str(exc), err=True)
-                raise typer.Exit(code=HEAVY_JOB_BUSY_EXIT_CODE) from exc
-
-        return wrapped
-
-    return decorate
 
 
 def _write_owner(path: Path, owner: dict[str, object]) -> None:

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-TRIAL_LOG_NAME = "trials.jsonl"
 
 
 def git_identity(root: Path) -> dict[str, Any]:
@@ -33,41 +32,6 @@ def git_identity(root: Path) -> dict[str, Any]:
     return {"commit": commit, "dirty": bool(status.strip())}
 
 
-def headline(scoreboard: dict[str, Any]) -> dict[str, Any]:
-    """Mean rank correlation, its Newey-West t-statistic, and top-tenth spread per predictor and horizon."""
-    result: dict[str, Any] = {}
-    if "predictors" in scoreboard:
-        for name, horizons in scoreboard["predictors"].items():
-            result[name] = {
-                horizon: {
-                    "mean_rank_correlation": entry["rank_correlation"]["mean"],
-                    "newey_west_t": entry["rank_correlation"]["t"],
-                    "top_tenth_mean_spread_per_period_fraction": entry["top_tenth"][
-                        "mean_spread_per_period_fraction"
-                    ],
-                }
-                for horizon, entry in horizons.items()
-            }
-    if "universe" in scoreboard:
-        result["universe"] = {
-            horizon: {
-                "known_label_share": facts["known_label_share"],
-                "average_stock_minus_spy_fraction": facts["average_stock_minus_spy"]["mean"],
-                "average_stock_minus_qqq_fraction": facts["average_stock_minus_qqq"]["mean"],
-            }
-            for horizon, facts in scoreboard["universe"].items()
-        }
-    if "technical_models" in scoreboard:
-        result["technical_models_summary"] = scoreboard["technical_models"]["summary"]
-    if "swing_setups" in scoreboard:
-        result["swing_setups_summary"] = scoreboard["swing_setups"]["reading_summary"]
-    if "benchmark_tilt" in scoreboard:
-        result["benchmark_tilt_summary"] = scoreboard["benchmark_tilt"]["reading_summary"]
-    if "two_stage" in scoreboard:
-        result["two_stage_summary"] = scoreboard["two_stage"]["acceptance_summary"]
-    return result
-
-
 def append_trial(
     log_path: Path,
     *,
@@ -76,7 +40,7 @@ def append_trial(
     output: Path,
     input_sha256: dict[str, str],
     settings: dict[str, Any],
-    scoreboard: dict[str, Any],
+    headline: dict[str, Any],
 ) -> dict[str, Any]:
     """Append one immutable JSONL run record and return the written payload."""
     record = {
@@ -86,7 +50,7 @@ def append_trial(
         "code": git_identity(root),
         "inputs": input_sha256,
         "settings": settings,
-        "headline": headline(scoreboard),
+        "headline": headline,
         "label_kind": "research label (provider split- and dividend-adjusted prices)",
     }
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,4 +59,19 @@ def append_trial(
     return record
 
 
-__all__ = ["TRIAL_LOG_NAME", "append_trial", "git_identity", "headline"]
+def count_experiments(log_path: Path, judged_now: Iterable[str] = ()) -> int:
+    """Different ideas tried so far. Repeating a run adds nothing; each judged strategy counts once."""
+    tried = {("judge-strategies", name) for name in judged_now}
+    if log_path.is_file():
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            run = json.loads(line)
+            if run["command"] == "reconcile-strategies":
+                continue  # explains an earlier result; nothing is chosen from it
+            if run["command"] in {"judge-strategies", "judge-reserved-period"}:
+                tried |= {("judge-strategies", name) for name in run["headline"]}
+            else:
+                tried.add((run["command"], json.dumps(run["settings"], sort_keys=True)))
+    return len(tried)
+
+
+__all__ = ["append_trial", "count_experiments", "git_identity"]

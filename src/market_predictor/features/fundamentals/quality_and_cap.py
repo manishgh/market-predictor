@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -57,6 +56,7 @@ class QualityAndCapResult:
     market_value_reason: ReasonArray
     split_blanked: BoolArray
     report: dict[str, Any] = field(default_factory=dict)
+    members: dict[str, FloatArray] = field(default_factory=dict)  # each measure before ranking
 
 
 def first_reason(*reasons: ReasonArray) -> ReasonArray:
@@ -116,37 +116,6 @@ def market_value(
     reason = np.where(blanked, SPLIT_AFTER_SHARE_COUNT, reason).astype(np.int8)
     value = np.where(reason == PRESENT, unadjusted * shares, np.nan)
     return value, reason, blanked, events
-
-
-def map_security_ciks(
-    security_ids: tuple[str, ...],
-    recorded_ciks: Mapping[str, tuple[str, ...]],
-    has_facts: Callable[[str], bool],
-) -> tuple[dict[str, str], dict[str, Any]]:
-    """Map panel ``security_id`` to 10-digit CIK when a ``company_facts.json`` file exists."""
-    mapping: dict[str, str] = {}
-    counts: Counter[str] = Counter()
-    for security in security_ids:
-        parts = security.split(":")
-        kind = parts[0]
-        if kind == "cik" and len(parts) >= 2:
-            cik, source = parts[1], "cik_security_id"
-        else:
-            ciks = recorded_ciks.get(security, ())
-            if len(ciks) != 1:
-                counts[f"{kind}:no_single_recorded_cik"] += 1
-                continue
-            cik, source = ciks[0], "filing_inventory_recorded_cik"
-        if not has_facts(cik):
-            counts[f"{kind}:{source}:no_company_facts_file"] += 1
-            continue
-        counts[f"{kind}:{source}:mapped"] += 1
-        mapping[security] = cik
-    return mapping, {
-        "panel_securities": len(security_ids),
-        "mapped_securities": len(mapping),
-        "by_id_kind_and_source": dict(sorted(counts.items())),
-    }
 
 
 def _ratio_checked(
@@ -293,17 +262,11 @@ def build_quality_and_market_cap(
         market_value_reason=mv_reason,
         split_blanked=blanked,
         report=report,
+        members=quality_raw,
     )
 
 
 __all__ = [
-    "QUALITY_EXPECTED_SIGNS",
-    "QUALITY_MEMBERS",
-    "SPLIT_RETURN_GAP",
-    "QualityAndCapResult",
-    "build_quality_and_market_cap",
-    "first_reason",
-    "map_security_ciks",
-    "market_value",
-    "split_events",
+    "QUALITY_EXPECTED_SIGNS", "QUALITY_MEMBERS", "SPLIT_RETURN_GAP", "QualityAndCapResult",
+    "build_quality_and_market_cap", "first_reason", "market_value", "split_events",
 ]

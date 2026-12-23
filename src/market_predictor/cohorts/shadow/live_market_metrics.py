@@ -228,12 +228,6 @@ def classify_overnight_earnings_binary(
     return is_binary, upcoming_iso
 
 
-def is_binary_biotech_stock(industry_raw: object) -> bool:
-    """Flag binary clinical biotechnology issuers from observed industry taxonomy."""
-    ind = (_clean_text(industry_raw) or "").lower()
-    return "biotechnology" in ind or "biotech" in ind
-
-
 def summarize_causal_news_by_ticker(
     articles: Sequence[NewsArticleRecord],
     *,
@@ -283,13 +277,6 @@ def summarize_causal_news_by_ticker(
 
 
 __all__ = [
-    "LiveNewsSummary",
-    "LiveTickerMetrics",
-    "_clean_text",
-    "_opt_date",
-    "_opt_float",
-    "classify_overnight_earnings_binary",
-    "compute_ticker_technical_metrics",
-    "is_binary_biotech_stock",
-    "summarize_causal_news_by_ticker",
+    "LiveNewsSummary", "LiveTickerMetrics", "_clean_text", "_opt_date", "_opt_float",
+    "classify_overnight_earnings_binary", "compute_ticker_technical_metrics", "summarize_causal_news_by_ticker",
 ]
