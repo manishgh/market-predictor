@@ -23,7 +23,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     root, last = Path.cwd(), date(2024, 5, 28)
     data = load_wider_universe_data(EvidencePaths(root, None), development_end=last, with_index_companies=False)
     ciks = [sid.removeprefix("cik:") for sid in data.panel.security_ids]
-    index_ciks = {cik for cik, ever in zip(ciks, data.sp500_member_mask.any(axis=0), strict=True) if ever}
+    index_ciks = {cik for cik, ever in zip(ciks, np.asarray(data.sp500_member_mask.any(axis=0)), strict=True) if ever}
     roster = cast(Any, pq).read_table(root / UNIVERSE / "roster_spans.parquet").to_pandas()
     for column in ("valid_from", "valid_to"):
         roster[column] = pd.to_datetime(roster[column]).dt.date
