@@ -3,6 +3,7 @@
 ## December 22, 2026: new judge, live SEC data, retrain paused
 
 - **State.** All work up to 23 December, including the rewrite, was committed and pushed to `main` on that day at the owner's request. The uncommitted edits that were there before the rewrite are saved in `data/runtime/before_2026-12-22_rewrite.patch` (apply on `becf822`).
+- **Packages.** On 23 December `certifi`, `cryptography`, `PyJWT` and `urllib3` were updated because the audit found 22 known vulnerabilities. `cryptography` stays below 51, because the installed `msal` does not accept 51.
 - **Retrain: PAUSED.** The planned clean retrain would repeat the old test on a single start day, so it cannot answer whether the model works. Do not run it. The compressed SEC facts that were made for it are kept, because the judge uses them.
 - **Judge result.** `python -m market_predictor.evaluation`, all 21 start days, scores from past data only, $50,000 account, real opening quotes for more than 99.9% of orders, $1 per order plus half the bid-ask spread and market impact, to 2024-05-28. Report: `data/reports/strategy_judging/`.
 

@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Nightly mid-cap research score, honest strategy judging, and a read-only research API."
 requires-python = ">=3.11"
 dependencies = [
-    "cryptography>=43,<50",
+    "cryptography>=50,<51",
     "exchange-calendars>=4.13.2,<5",
     "fastapi>=0.111,<1",
     "joblib>=1.4.2,<2",
@@ -13,7 +13,7 @@ dependencies = [
     "pyarrow>=16.1,<25",
     "pydantic>=2.8.2,<3",
     "pydantic-settings>=2.3.4,<3",
-    "PyJWT[crypto]>=2.13,<3",
+    "PyJWT[crypto]>=2.15,<3",
     "python-dotenv>=1.0.1,<2",
     "requests>=2.32.3,<3",
     "scikit-learn>=1.5.1,<2",
